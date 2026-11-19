@@ -16,12 +16,12 @@
 //     reach it differently:
 //       - `cargo build`/`cargo test` on a dev machine: .git is right there,
 //         so just run `git describe` directly.
-//       - `docker compose build` (scripts/deploy-roc-server.sh, this
+//       - `docker compose build` (scripts/deploy.py roc-server, this
 //         crate's only deploy path): the .dockerignore excludes .git from
 //         the build context entirely (and even on a remote build,
-//         deploy-roc-server.sh's rsync excludes it too before syncing
+//         deploy.py's rsync excludes it too before syncing
 //         source over), so there's no working .git inside the image at
-//         all. deploy-roc-server.sh computes GIT_SHA on the host, where
+//         all. deploy.py computes GIT_SHA on the host, where
 //         git does work, and forwards it in as a Docker build ARG (see
 //         Dockerfile's `ARG GIT_SHA` / `ENV GIT_SHA`) — so this script
 //         only needs to prefer an already-set GIT_SHA over trying to run

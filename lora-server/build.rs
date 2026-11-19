@@ -15,10 +15,10 @@
 //     reach it differently:
 //       - `cargo build`/`cargo test` on a dev machine: .git is right there,
 //         so just run `git describe` directly.
-//       - `cross build` (scripts/deploy.sh, this crate's only deploy path):
+//       - `cross build` (scripts/deploy.py, this crate's only deploy path):
 //         builds inside a Docker container that can't see the worktree's
 //         real .git (a worktree's .git is a file pointing at an absolute
-//         host path the container doesn't have). deploy.sh computes
+//         host path the container doesn't have). deploy.py computes
 //         GIT_SHA on the host, where git does work, and forwards it in via
 //         Cross.toml's `[build.env] passthrough` — so this script only
 //         needs to prefer an already-set GIT_SHA over trying to run git

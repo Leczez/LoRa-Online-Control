@@ -11,7 +11,7 @@ COPY sx127x sx127x
 COPY lora-server lora-server
 COPY roc-server roc-server
 # The build context excludes .git (see ../.dockerignore) and
-# deploy-roc-server.sh's rsync excludes it too, so roc-server/build.rs has
+# deploy.py's rsync excludes it too, so roc-server/build.rs has
 # no working .git to run `git describe` against in here — the caller
 # (docker build --build-arg / docker-compose's build.args) computes it on
 # the host instead and passes it through. Defaults to "unknown" for a plain
