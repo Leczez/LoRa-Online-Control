@@ -118,6 +118,32 @@ impl NodeConfig {
     }
 }
 
+const KEY_TX_POWER: &str = "txpower";
+
+/// TX power range the radio supports (PA_BOOST path, see
+/// sx127x::Config::tx_power_dbm) — anything outside is clamped into it.
+pub const TX_POWER_RANGE_DBM: core::ops::RangeInclusive<i8> = 2..=20;
+
+/// TX power is persisted on its own, outside `NodeConfig`: it's changed
+/// live by `Setting::TxPowerDbm` (no settings mode, no post-boot
+/// verification/revert) because a bad value can't strand the node — the
+/// base station's own downlink power is unaffected, so the node still hears
+/// a corrective command even if its acks don't get through. Returns
+/// `default` when nothing was saved yet; a saved value outside
+/// TX_POWER_RANGE_DBM (corrupt/older data) is clamped.
+pub fn load_tx_power(nvs: &EspNvs<NvsDefault>, default: i8) -> i8 {
+    match nvs.get_u8(KEY_TX_POWER).ok().flatten() {
+        Some(v) => (v.min(i8::MAX as u8) as i8).clamp(*TX_POWER_RANGE_DBM.start(), *TX_POWER_RANGE_DBM.end()),
+        None => default,
+    }
+}
+
+pub fn save_tx_power(nvs: &mut EspNvs<NvsDefault>, dbm: i8) -> anyhow::Result<()> {
+    let dbm = dbm.clamp(*TX_POWER_RANGE_DBM.start(), *TX_POWER_RANGE_DBM.end());
+    nvs.set_u8(KEY_TX_POWER, dbm as u8)?;
+    Ok(())
+}
+
 pub fn open_nvs() -> anyhow::Result<EspNvs<NvsDefault>> {
     use esp_idf_svc::nvs::EspDefaultNvsPartition;
     let partition = EspDefaultNvsPartition::take()?;

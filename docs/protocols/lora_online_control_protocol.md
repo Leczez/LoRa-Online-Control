@@ -283,7 +283,10 @@ scheme above.
   command with no ack gets retried, not assumed to have landed.
 - **Two tiers, split by whether a bad value can strand the node.**
   `HeartbeatIntervalSecs`/`TxPowerDbm` apply immediately, any time — worst
-  case is a weaker signal or a noisier log, not a lost link. Everything
+  case is a weaker signal or a noisier log, not a lost link. A
+  `TxPowerDbm` change is also saved to the node's NVS (clamped to
+  2-20dBm), so extra power raised in the field survives a reboot;
+  `HeartbeatIntervalSecs` is not saved and resets on reboot. Everything
   that affects reachability itself — `Addr`/`Dest`/`FreqHz`/`SyncWord`/
   `Sf`/`BwHz`/`Cr` — only applies inside a **settings-mode session**:
     - The base station sends `Setting::SettingsMode(true)` to a target

@@ -221,15 +221,14 @@ fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<A
 /// physically re-flashing it to find out.
 const VERSION: &str = concat!(env!("SEMVER"), "+", env!("GIT_SHA"));
 
-// TX power is the one modem parameter that stays outside NodeConfig/NVS
-// rather than a persisted field — it's commandable live over LoRa via
+// TX power stays outside NodeConfig: it's commandable live over LoRa via
 // `Setting::TxPowerDbm` (see "Command Packets" in
 // docs/protocols/lora_online_control_protocol.md and main()'s Command
-// dispatch), same as heartbeat interval: applied immediately, not
-// persisted, resets to this default on reboot. Unlike SF/BW/CR/freq/
-// sync_word/addr/dest, which can strand a node if misapplied and so are
-// gated behind settings mode instead (see Setting's doc comment in
-// protocol.rs).
+// dispatch) — applied immediately, no settings mode — unlike SF/BW/CR/freq/
+// sync_word/addr/dest, which can strand a node if misapplied (see Setting's
+// doc comment in protocol.rs). It IS persisted, under its own NVS key (see
+// config::load_tx_power), so a power raised in the field survives a
+// reboot. This default applies until a command first sets one.
 const DEFAULT_TX_POWER_DBM: i8 = 10;
 
 /// How often the main loop reads back the radio's settings — see the
@@ -378,8 +377,9 @@ fn main() -> anyhow::Result<()> {
     let mut radio = Sx127xSpi::new(spi, reset, Delay::new_default());
 
     // Live-changeable via Setting::TxPowerDbm (see main loop's Command
-    // dispatch) — not persisted, resets to DEFAULT_TX_POWER_DBM on reboot.
-    let mut tx_power_dbm: i8 = DEFAULT_TX_POWER_DBM;
+    // dispatch), saved to NVS on change, restored here on boot.
+    let mut tx_power_dbm: i8 = config::load_tx_power(&nvs.lock().unwrap(), DEFAULT_TX_POWER_DBM);
+    log::info!("TX power {}dBm", tx_power_dbm);
 
     // current.bw_hz/cr fall back to the same 125kHz/4:5 defaults on an
     // unrecognized value (e.g. a NodeConfig saved by older firmware) — see
@@ -622,11 +622,23 @@ fn main() -> anyhow::Result<()> {
                                     log::info!("heartbeat interval changed to {}s by command from {:#06x}", secs, src_addr);
                                     true
                                 }
-                                Setting::TxPowerDbm(dbm) => {
-                                    tx_power_dbm = dbm;
-                                    radio_config.tx_power_dbm = tx_power_dbm;
-                                    recover_radio(&mut radio, &radio_config);
-                                    log::info!("TX power changed to {}dBm by command from {:#06x}", dbm, src_addr);
+                                Setting::TxPowerDbm(requested) => {
+                                    let dbm = requested.clamp(*config::TX_POWER_RANGE_DBM.start(), *config::TX_POWER_RANGE_DBM.end());
+                                    if dbm != requested {
+                                        log::warn!("TX power {}dBm out of range, using {}dBm", requested, dbm);
+                                    }
+                                    // The commander resends until it sees an ack, so
+                                    // the same value can arrive several times — only
+                                    // reconfigure and write flash on a real change.
+                                    if dbm != tx_power_dbm {
+                                        tx_power_dbm = dbm;
+                                        radio_config.tx_power_dbm = tx_power_dbm;
+                                        recover_radio(&mut radio, &radio_config);
+                                        if let Err(e) = config::save_tx_power(&mut nvs.lock().unwrap(), dbm) {
+                                            log::warn!("TX power applied but not saved: {:?}", e);
+                                        }
+                                        log::info!("TX power changed to {}dBm (saved) by command from {:#06x}", dbm, src_addr);
+                                    }
                                     true
                                 }
                                 Setting::SettingsMode(true) => {
