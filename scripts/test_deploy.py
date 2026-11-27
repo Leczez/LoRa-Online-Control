@@ -12,28 +12,48 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deploy
 
-VALID = deploy.update_env(deploy.ENV_TEMPLATE, {"LORA_COMPETITION_ID": "test-2026"})
+LORA_VALID = deploy.update_env(deploy.LORA_ENV_TEMPLATE, {"LORA_COMPETITION_ID": "test-2026"})
+ROC_VALID = deploy.update_env(deploy.ROC_ENV_TEMPLATE, {"ROC_SERVER_COMPETITION_ID": "test-2026"})
 
 
-def errors_for(**overrides: str) -> list[str]:
-    values = deploy.parse_env(VALID) | overrides
-    return deploy.validate_env(values)[0]
+def lora_errors(**overrides: str) -> list[str]:
+    return deploy.validate_lora_env(deploy.parse_env(LORA_VALID) | overrides)[0]
 
 
-def warnings_for(**overrides: str) -> list[str]:
-    values = deploy.parse_env(VALID) | overrides
-    return deploy.validate_env(values)[1]
+def lora_warnings(**overrides: str) -> list[str]:
+    return deploy.validate_lora_env(deploy.parse_env(LORA_VALID) | overrides)[1]
 
 
-def test_template_is_valid_apart_from_placeholder_competition_id():
-    errors, warnings = deploy.validate_env(deploy.parse_env(deploy.ENV_TEMPLATE))
-    assert len(errors) == 1 and "LORA_COMPETITION_ID" in errors[0]
+def roc_errors(**overrides: str) -> list[str]:
+    return deploy.validate_roc_env(deploy.parse_env(ROC_VALID) | overrides)[0]
+
+
+# ── Templates ──
+
+
+@pytest.mark.parametrize("spec", [deploy.LORA_ENV, deploy.ROC_ENV])
+def test_template_is_valid_apart_from_placeholder_competition_id(spec):
+    errors, warnings = spec.validate(deploy.parse_env(spec.template))
+    assert len(errors) == 1 and "COMPETITION_ID" in errors[0]
     assert warnings == []
-    assert deploy.validate_env(deploy.parse_env(VALID)) == ([], [])
 
 
-def test_template_defines_every_required_key():
-    assert set(deploy.REQUIRED_KEYS) <= set(deploy.parse_env(deploy.ENV_TEMPLATE))
+def test_filled_in_templates_are_valid():
+    assert deploy.validate_lora_env(deploy.parse_env(LORA_VALID)) == ([], [])
+    assert deploy.validate_roc_env(deploy.parse_env(ROC_VALID)) == ([], [])
+
+
+def test_lora_template_defines_every_required_key():
+    assert set(deploy.LORA_ENV.required) <= set(deploy.parse_env(deploy.LORA_ENV_TEMPLATE))
+
+
+def test_templates_point_the_services_at_each_other_on_localhost():
+    lora, roc = deploy.parse_env(deploy.LORA_ENV_TEMPLATE), deploy.parse_env(deploy.ROC_ENV_TEMPLATE)
+    assert lora["LORA_PUSH_TO"] == "http://127.0.0.1:8080/punches"
+    assert roc["ROC_SERVER_LORA_HEALTH_URL"] == "http://127.0.0.1:8081/health"
+
+
+# ── Parsing / patching ──
 
 
 def test_parse_env_ignores_comments_and_commented_out_keys():
@@ -47,28 +67,31 @@ def test_update_env_rewrites_in_place_and_appends_new_keys():
     assert out == "# keep me\nLORA_FREQ=433.92\nLORA_SF=11\n# Added by scripts/deploy.py\nLORA_CR=5\n"
 
 
+# ── lora-server validation ──
+
+
 def test_frequency_in_hz_is_rejected_with_a_hint():
     # The exact mistake made on the Pi on 2026-11-18.
-    errors = errors_for(LORA_FREQ="433920000")
+    errors = lora_errors(LORA_FREQ="433920000")
     assert len(errors) == 1
     assert "looks like Hz" in errors[0] and "LORA_FREQ=433.92" in errors[0]
 
 
 def test_whole_mhz_frequency_still_accepted():
-    assert errors_for(LORA_FREQ="433") == []
+    assert lora_errors(LORA_FREQ="433") == []
 
 
 @pytest.mark.parametrize("freq", ["300", "500", "1000", "abc"])
 def test_out_of_band_or_garbage_frequency_rejected(freq):
-    assert any("LORA_FREQ" in e for e in errors_for(LORA_FREQ=freq))
+    assert any("LORA_FREQ" in e for e in lora_errors(LORA_FREQ=freq))
 
 
 def test_433_band_edge_and_power_warnings():
-    assert any("outside the EU" in w for w in warnings_for(LORA_FREQ="433"))
-    assert any("over the EU 10dBm" in w for w in warnings_for(LORA_POWER="20"))
-    assert warnings_for(LORA_FREQ="433.92", LORA_POWER="10") == []
+    assert any("outside the EU" in w for w in lora_warnings(LORA_FREQ="433"))
+    assert any("over the EU 10dBm" in w for w in lora_warnings(LORA_POWER="20"))
+    assert lora_warnings(LORA_FREQ="433.92", LORA_POWER="10") == []
     # 868MHz has different rules — no 433-band warnings there.
-    assert warnings_for(LORA_FREQ="869.525", LORA_POWER="20") == []
+    assert lora_warnings(LORA_FREQ="869.525", LORA_POWER="20") == []
 
 
 @pytest.mark.parametrize("key,value", [
@@ -76,40 +99,103 @@ def test_433_band_edge_and_power_warnings():
     ("LORA_SYNC_WORD", "0x12"), ("LORA_BW_HZ", "100000"), ("LORA_ADDR", "70000"),
 ])
 def test_out_of_range_values_rejected(key, value):
-    assert any(key in e for e in errors_for(**{key: value}))
+    assert any(key in e for e in lora_errors(**{key: value}))
 
 
 def test_placeholder_or_missing_competition_id_rejected():
-    assert any("LORA_COMPETITION_ID" in e for e in errors_for(LORA_COMPETITION_ID="your-competition-id"))
-    values = deploy.parse_env(VALID)
+    assert any("LORA_COMPETITION_ID" in e for e in lora_errors(LORA_COMPETITION_ID="your-competition-id"))
+    values = deploy.parse_env(LORA_VALID)
     del values["LORA_COMPETITION_ID"]
-    assert any("LORA_COMPETITION_ID" in e for e in deploy.validate_env(values)[0])
+    assert any("LORA_COMPETITION_ID" in e for e in deploy.validate_lora_env(values)[0])
+
+
+# ── roc-server validation ──
+
+
+@pytest.mark.parametrize("listen", ["8080", "0.0.0.0:", "0.0.0.0:99999", "host:port"])
+def test_roc_bad_listen_rejected(listen):
+    assert any("ROC_SERVER_LISTEN" in e for e in roc_errors(ROC_SERVER_LISTEN=listen))
+
+
+def test_roc_bad_health_url_rejected():
+    assert any("HEALTH_URL" in e for e in roc_errors(ROC_SERVER_LORA_HEALTH_URL="127.0.0.1:8081/health"))
+
+
+def test_roc_placeholder_competition_id_rejected():
+    assert any("ROC_SERVER_COMPETITION_ID" in e for e in roc_errors(ROC_SERVER_COMPETITION_ID="your-competition-id"))
+
+
+def test_listen_port():
+    assert deploy.listen_port({"ROC_SERVER_LISTEN": "0.0.0.0:9000"}) == 9000
+    assert deploy.listen_port({}) == 8080
+
+
+# ── Planning ──
 
 
 def test_plan_unchanged_env_is_left_alone():
-    plan = deploy.plan_env(VALID, {})
-    assert not plan.changed and not plan.created and plan.new_text == VALID
+    plan = deploy.plan_env(deploy.LORA_ENV, LORA_VALID, {})
+    assert not plan.changed and not plan.created and plan.new_text == LORA_VALID
 
 
 def test_plan_adds_missing_required_keys_and_applies_sets():
     existing = "LORA_FREQ=433\nLORA_POWER=22\nLORA_COMPETITION_ID=test-2026\n"
-    plan = deploy.plan_env(existing, {"LORA_FREQ": "433.92", "LORA_POWER": "10"})
-    values = deploy.parse_env(plan.new_text)
+    plan = deploy.plan_env(deploy.LORA_ENV, existing, {"LORA_FREQ": "433.92", "LORA_POWER": "10"})
     assert plan.changed and not plan.created
-    assert values["LORA_FREQ"] == "433.92" and values["LORA_POWER"] == "10"
-    assert "LORA_SF" in plan.added_keys and values["LORA_SF"] == "11"
+    assert plan.values["LORA_FREQ"] == "433.92" and plan.values["LORA_POWER"] == "10"
+    assert "LORA_SF" in plan.added_keys and plan.values["LORA_SF"] == "11"
     assert plan.errors == []
 
 
 def test_plan_without_existing_file_uses_template():
-    plan = deploy.plan_env(None, {"LORA_COMPETITION_ID": "spring-cup"})
+    plan = deploy.plan_env(deploy.LORA_ENV, None, {"LORA_COMPETITION_ID": "spring-cup"})
     assert plan.created and plan.changed and plan.errors == []
-    assert deploy.parse_env(plan.new_text)["LORA_COMPETITION_ID"] == "spring-cup"
+    assert plan.values["LORA_COMPETITION_ID"] == "spring-cup"
 
 
-def test_parse_sets_validation():
-    assert deploy.parse_sets(["LORA_POWER=10"]) == {"LORA_POWER": "10"}
+def test_new_roc_env_is_seeded_but_set_wins():
+    seed = {"ROC_SERVER_COMPETITION_ID": "test-2026"}
+    plan = deploy.plan_env(deploy.ROC_ENV, None, {}, seed)
+    assert plan.created and plan.errors == [] and plan.values["ROC_SERVER_COMPETITION_ID"] == "test-2026"
+    plan = deploy.plan_env(deploy.ROC_ENV, None, {"ROC_SERVER_COMPETITION_ID": "spring-cup"}, seed)
+    assert plan.values["ROC_SERVER_COMPETITION_ID"] == "spring-cup"
+
+
+def test_seed_never_touches_an_existing_roc_env():
+    existing = deploy.update_env(deploy.ROC_ENV_TEMPLATE, {"ROC_SERVER_COMPETITION_ID": "old-event"})
+    plan = deploy.plan_env(deploy.ROC_ENV, existing, {}, {"ROC_SERVER_COMPETITION_ID": "test-2026"})
+    assert not plan.changed and plan.values["ROC_SERVER_COMPETITION_ID"] == "old-event"
+
+
+def test_competition_id_mismatch():
+    lora, roc = {"LORA_COMPETITION_ID": "a"}, {"ROC_SERVER_COMPETITION_ID": "b"}
+    assert "differ" in deploy.competition_id_mismatch(lora, roc)
+    assert deploy.competition_id_mismatch(lora, {"ROC_SERVER_COMPETITION_ID": "a"}) is None
+    # The other service isn't on this host: nothing to compare.
+    assert deploy.competition_id_mismatch(lora, None) is None
+
+
+# ── --set ──
+
+
+def test_parse_sets_routes_by_prefix():
+    sets = deploy.parse_sets(["LORA_POWER=10", "ROC_SERVER_LISTEN=0.0.0.0:9000"], ["lora-server", "roc-server"])
+    assert sets == {"lora-server": {"LORA_POWER": "10"}, "roc-server": {"ROC_SERVER_LISTEN": "0.0.0.0:9000"}}
+
+
+def test_parse_sets_rejects_bad_or_out_of_scope_keys():
     with pytest.raises(deploy.DeployError):
-        deploy.parse_sets(["LORA_POWER"])
+        deploy.parse_sets(["LORA_POWER"], ["lora-server"])
     with pytest.raises(deploy.DeployError):
-        deploy.parse_sets(["PATH=/tmp"])
+        deploy.parse_sets(["PATH=/tmp"], ["lora-server"])
+    with pytest.raises(deploy.DeployError, match="doesn't include"):
+        deploy.parse_sets(["ROC_SERVER_LISTEN=0.0.0.0:9000"], ["lora-server"])
+
+
+# ── Compose files ──
+
+
+def test_compose_files_exist():
+    for name in deploy.COMPOSE_FILES.values():
+        assert (deploy.WORKSPACE_ROOT / "compose" / name).is_file()
+    assert (deploy.WORKSPACE_ROOT / deploy.LORA_IMAGE_CONTEXT / "Containerfile").is_file()

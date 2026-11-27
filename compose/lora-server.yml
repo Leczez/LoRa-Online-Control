@@ -1,0 +1,52 @@
+# lora-server on its own: the LoRa radio daemon, for the Raspberry Pi whose
+# SPI/GPIO pins the radio module is wired to. compose/all.yml runs it
+# together with roc-server on one machine.
+#
+# Deployed by scripts/deploy.py, which cross-compiles the binaries into
+# lora-server/container/ and validates /etc/lora-server/env first. By hand,
+# on the Pi from /opt/lora-online-control:
+#   sudo podman-compose -f compose/lora-server.yml up -d --build
+#
+# Rootful on purpose (sudo): the hardware access below needs root.
+name: lora-online-control
+
+# Plain containers rather than a podman-compose pod, so each service can be
+# deployed, recreated or stopped on its own.
+x-podman:
+  in_pod: false
+
+services:
+  lora-server:
+    build:
+      context: ../lora-server/container
+    image: localhost/lora-server:latest
+    container_name: lora-server
+    # A tiny init as PID 1 that forwards signals: PID 1 gets no default
+    # SIGTERM handling, so without it a stop waits out the timeout and
+    # then SIGKILLs the server (possibly mid-write to its database).
+    init: true
+    # Restarts after a crash; at boot, podman-restart.service starts every
+    # `restart: always` container (deploy.py enables it).
+    restart: always
+    # Host networking: the health (8081) and dashboard (8082) ports and
+    # roc-server at 127.0.0.1:8080 work exactly as without a container, and
+    # lora-tui on the host still attaches to 127.0.0.1:8082. It's also what
+    # lets udev's hot-plug notifications reach the container.
+    network_mode: host
+    # SPI (/dev/spidev0.0), GPIO (/dev/gpiochip*, /dev/gpiomem*) and the SI
+    # reader's USB serial port. The reader is hot-plugged, so a fixed device
+    # list can't work: /dev is bind-mounted so new device nodes appear, and
+    # privileged lets them be opened. /run/udev is the device database the
+    # serialport/udev crates read to recognize the reader.
+    privileged: true
+    volumes:
+      - /dev:/dev
+      - /run/udev:/run/udev:ro
+      # Punch buffer (LORA_PUNCH_DB defaults to /var/lib/lora-server/punches.db).
+      - /var/lib/lora-server:/var/lib/lora-server
+    # Every lora-server flag also reads a LORA_* env var, so the env file is
+    # the whole configuration. Override the path for a local test run.
+    env_file: ${LORA_SERVER_ENV_FILE:-/etc/lora-server/env}
+    # Into the system journal: journalctl CONTAINER_NAME=lora-server
+    logging:
+      driver: journald

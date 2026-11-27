@@ -174,10 +174,10 @@ originally shipped) meant a daemon stuck retrying "SPI module not
 responding" forever looked identical from outside to the process not
 running at all — `/health` simply wasn't listening yet during that window.
 
-If both processes run on the same host (e.g. the planned Pi 5
-consolidation) and `roc-server` runs in Docker, see the `extra_hosts` note
-in `roc-server/docker-compose.yml` — a container's own `localhost` won't
-reach a native process on the same machine.
+Both run as podman-compose containers (`compose/lora-server.yml`,
+`compose/roc-server.yml`, or `compose/all.yml` for both on one host, the
+usual Pi setup) with host networking, so on one host they reach each other
+at `127.0.0.1` exactly as two native processes would.
 
 ## lora-server web API (dashboard + lora-tui transport)
 

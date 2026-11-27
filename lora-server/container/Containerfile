@@ -1,0 +1,14 @@
+# Runtime image for lora-server + lora-tui. The binaries are cross-compiled
+# on the deploying machine (scripts/deploy.py, via `cross`) and copied into
+# this directory before the build, so building the image only copies files —
+# seconds even on a Pi. To build by hand: put aarch64 (or native, for a
+# local test) lora-server and lora-tui binaries next to this file, then
+#   podman build -t localhost/lora-server:latest lora-server/container
+FROM debian:trixie-slim
+# libudev: SI reader hot-plug detection (serialport + udev crates). Nothing
+# else is needed beyond glibc — rustls/webpki-roots and SQLite are built in.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libudev1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY lora-server lora-tui /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/lora-server"]

@@ -1,0 +1,24 @@
+# Every service on one machine — the usual base-station setup. Each service
+# also has its own file here, for running it on its own:
+#   lora-server.yml   radio daemon (needs the Pi's SPI/GPIO)
+#   roc-server.yml    punch server for MEOS
+#
+# Kept in one folder on purpose: relative paths in an included file then
+# resolve the same way whether it's used alone or included (podman-compose
+# resolves them against the including file's folder, unlike the Compose
+# spec). All three share one project name, so a container is the same
+# container whichever file started it.
+#
+# Deployed by scripts/deploy.py (`all`). By hand, on the Pi from
+# /opt/lora-online-control:
+#   sudo podman-compose -f compose/all.yml up -d --build
+name: lora-online-control
+
+# Plain containers rather than a podman-compose pod, so each service can be
+# deployed, recreated or stopped on its own.
+x-podman:
+  in_pod: false
+
+include:
+  - lora-server.yml
+  - roc-server.yml
