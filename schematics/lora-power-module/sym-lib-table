@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "power-module")(type "KiCad")(uri "${KIPRJMOD}/power-module.kicad_sym")(options "")(descr "Project symbols (MAX17048)"))
+)
