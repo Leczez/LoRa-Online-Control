@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "lora-node")(type "KiCad")(uri "${KIPRJMOD}/lora-node.kicad_sym")(options "")(descr "Project symbols (Ra-01S)"))
+)
