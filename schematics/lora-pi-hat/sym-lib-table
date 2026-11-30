@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "lora-hat")(type "KiCad")(uri "${KIPRJMOD}/lora-hat.kicad_sym")(options "")(descr "Project symbols (Ra-01S, CAT24C32)"))
+)
