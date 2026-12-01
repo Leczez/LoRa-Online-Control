@@ -5,6 +5,351 @@
 	(uuid "89b38aab-240f-4b68-84b7-1a4df6576a81")
 	(paper "A3")
 	(lib_symbols
+(symbol "Connector_Generic:Conn_01x03"
+		(pin_names
+			(offset 1.016)
+			(hide yes)
+		)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(duplicate_pin_numbers_are_jumpers no)
+		(property "Reference" "J"
+			(at 0 5.08 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "Conn_01x03"
+			(at 0 -5.08 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Generic connector, single row, 01x03, script generated (kicad-library-utils/schlib/autogen/connector/)"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_keywords" "connector"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_fp_filters" "Connector*:*_1x??_*"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(symbol "Conn_01x03_1_1"
+			(rectangle
+				(start -1.27 3.81)
+				(end 1.27 -3.81)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type background)
+				)
+			)
+			(rectangle
+				(start -1.27 2.667)
+				(end 0 2.413)
+				(stroke
+					(width 0.1524)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(rectangle
+				(start -1.27 0.127)
+				(end 0 -0.127)
+				(stroke
+					(width 0.1524)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(rectangle
+				(start -1.27 -2.413)
+				(end 0 -2.667)
+				(stroke
+					(width 0.1524)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(pin passive line
+				(at -5.08 2.54 0)
+				(length 3.81)
+				(name "Pin_1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin passive line
+				(at -5.08 0 0)
+				(length 3.81)
+				(name "Pin_2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin passive line
+				(at -5.08 -2.54 0)
+				(length 3.81)
+				(name "Pin_3"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "3"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+		)
+		(embedded_fonts no)
+	)
+(symbol "Connector_Generic:Conn_01x02"
+		(pin_names
+			(offset 1.016)
+			(hide yes)
+		)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(duplicate_pin_numbers_are_jumpers no)
+		(property "Reference" "J"
+			(at 0 2.54 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "Conn_01x02"
+			(at 0 -5.08 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Generic connector, single row, 01x02, script generated (kicad-library-utils/schlib/autogen/connector/)"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_keywords" "connector"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_fp_filters" "Connector*:*_1x??_*"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(symbol "Conn_01x02_1_1"
+			(rectangle
+				(start -1.27 1.27)
+				(end 1.27 -3.81)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type background)
+				)
+			)
+			(rectangle
+				(start -1.27 0.127)
+				(end 0 -0.127)
+				(stroke
+					(width 0.1524)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(rectangle
+				(start -1.27 -2.413)
+				(end 0 -2.667)
+				(stroke
+					(width 0.1524)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(pin passive line
+				(at -5.08 0 0)
+				(length 3.81)
+				(name "Pin_1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin passive line
+				(at -5.08 -2.54 0)
+				(length 3.81)
+				(name "Pin_2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+		)
+		(embedded_fonts no)
+	)
 		(symbol "Device:C"
 			(pin_numbers
 				(hide yes)
@@ -4944,6 +5289,104 @@
 	)
 	(wire
 		(pts
+			(xy 129.54 45.72) (xy 132.08 45.72)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "e3898017-f311-4d5c-8709-00c9a477a42a")
+	)
+	(wire
+		(pts
+			(xy 129.54 48.26) (xy 134.62 48.26)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "9f4cb3f8-237a-45c2-971a-65987cb67e37")
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 129.54 50.8 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "1e93cb12-8fce-4d06-8dce-cc05ceda1df4")
+		(property "Reference" "#PWR56"
+			(at 129.54 57.15 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 129.54 54.61 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 129.54 50.8 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 129.54 50.8 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Power symbol creates a global label with name \"GND\" , ground"
+			(at 80.01 30.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "b13d897b-a5dd-47cd-8226-d75e752aa3ff")
+		)
+		(instances
+			(project "lora-esp32-s3-node"
+				(path "/89b38aab-240f-4b68-84b7-1a4df6576a81"
+					(reference "#PWR56")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
 			(xy 80.01 22.86) (xy 90.17 22.86)
 		)
 		(stroke
@@ -5650,7 +6093,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+		(property "Footprint" "Capacitor_SMD:C_0805_2012Metric"
 			(at 79.0448 22.86 0)
 			(hide yes)
 			(show_name no)
@@ -5810,7 +6253,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Resistor_SMD:R_0603_1608Metric"
 			(at 99.822 40.64 90)
 			(hide yes)
 			(show_name no)
@@ -5892,7 +6335,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
 			(at 51.7652 54.61 0)
 			(hide yes)
 			(show_name no)
@@ -6134,7 +6577,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Resistor_SMD:R_0603_1608Metric"
 			(at 36.322 38.1 90)
 			(hide yes)
 			(show_name no)
@@ -6372,7 +6815,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
 			(at 91.1352 30.48 0)
 			(hide yes)
 			(show_name no)
@@ -7088,7 +7531,7 @@
 		)
 		(uuid "3bb3c119-6d89-5d31-90ab-a64f08b35333")
 	)
-	(text "POWER IN (XT30 2+2) + 3.3V + I2C"
+	(text "POWER IN (XT30) + I2C (JST-PH) + 3.3V"
 		(exclude_from_sim no)
 		(at 115.57 13.97 0)
 		(effects
@@ -7101,8 +7544,8 @@
 		(uuid "8ffd7ac7-015d-53dd-8291-322ab474bc10")
 	)
 	(symbol
-		(lib_id "Connector_Generic:Conn_01x04")
-		(at 124.46 30.48 0)
+		(lib_id "Connector_Generic:Conn_01x02")
+		(at 124.46 27.94 0)
 		(mirror y)
 		(unit 1)
 		(body_style 1)
@@ -7113,7 +7556,7 @@
 		(dnp no)
 		(uuid "bc7dbc71-2d10-5cc7-acb4-cb36061bbd53")
 		(property "Reference" "J2"
-			(at 119.38 22.86 0)
+			(at 119.38 24.13 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7123,8 +7566,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" "XT30PW(2+2)-M"
-			(at 129.54 43.18 0)
+		(property "Value" "XT30PW-M"
+			(at 124.46 35.56 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7134,8 +7577,8 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
-			(at 124.46 30.48 0)
+		(property "Footprint" "Connector_AMASS:AMASS_XT30PW-M_1x02_P2.50mm_Horizontal"
+			(at 124.46 27.94 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7146,7 +7589,7 @@
 			)
 		)
 		(property "Datasheet" "~"
-			(at 124.46 30.48 0)
+			(at 124.46 27.94 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7156,8 +7599,8 @@
 				)
 			)
 		)
-		(property "Description" "Generic connector, single row, 01x04, script generated (kicad-library-utils/schlib/autogen/connector/)"
-			(at 124.46 30.48 0)
+		(property "Description" "Generic connector, single row, 01x02, script generated (kicad-library-utils/schlib/autogen/connector/)"
+			(at 124.46 27.94 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7173,16 +7616,95 @@
 		(pin "2"
 			(uuid "7f0f9da5-7827-5285-ba42-0493601560ef")
 		)
-		(pin "3"
-			(uuid "10e177d7-6209-5d66-bd7c-68fed4cc5698")
-		)
-		(pin "4"
-			(uuid "d5547647-ec8a-5278-8224-8119058d4483")
-		)
 		(instances
 			(project "lora-esp32-s3-node"
 				(path "/89b38aab-240f-4b68-84b7-1a4df6576a81"
 					(reference "J2")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Connector_Generic:Conn_01x03")
+		(at 124.46 48.26 0)
+		(mirror y)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "247bbaa7-7354-42b3-b69d-5e9e866870c3")
+		(property "Reference" "J6"
+			(at 119.38 41.91 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "JST-PH 3P"
+			(at 125.73 55.88 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Connector_JST:JST_PH_S3B-PH-K_1x03_P2.00mm_Horizontal"
+			(at 124.46 48.26 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 124.46 48.26 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Generic connector, single row, 01x03, script generated (kicad-library-utils/schlib/autogen/connector/)"
+			(at 124.46 48.26 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "35165c89-8742-4c04-a497-3b1a6389dceb")
+		)
+		(pin "2"
+			(uuid "380e8908-3187-4700-9b4e-fff90fc82d23")
+		)
+		(pin "3"
+			(uuid "ee52572b-d722-4f0f-819f-ecc1bc69285e")
+		)
+		(instances
+			(project "lora-esp32-s3-node"
+				(path "/89b38aab-240f-4b68-84b7-1a4df6576a81"
+					(reference "J6")
 					(unit 1)
 				)
 			)
@@ -7724,7 +8246,7 @@
 	)
 	(symbol
 		(lib_id "power:GND")
-		(at 129.54 35.56 0)
+		(at 129.54 30.48 0)
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
@@ -7734,7 +8256,7 @@
 		(dnp no)
 		(uuid "9409f04f-65fc-58f2-abab-cb7dd4004fa0")
 		(property "Reference" "#PWR10"
-			(at 129.54 31.75 0)
+			(at 129.54 36.83 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7745,7 +8267,7 @@
 			)
 		)
 		(property "Value" "GND"
-			(at 129.54 40.005 0)
+			(at 129.54 34.29 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -7755,7 +8277,7 @@
 			)
 		)
 		(property "Footprint" ""
-			(at 129.54 35.56 0)
+			(at 129.54 30.48 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7766,7 +8288,7 @@
 			)
 		)
 		(property "Datasheet" "~"
-			(at 129.54 35.56 0)
+			(at 129.54 30.48 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8872,17 +9394,7 @@
 	)
 	(wire
 		(pts
-			(xy 129.54 30.48) (xy 132.08 30.48)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "6ff0bd9d-de8b-5d26-b4c0-318067249046")
-	)
-	(wire
-		(pts
-			(xy 132.08 30.48) (xy 132.08 60.96)
+			(xy 132.08 45.72) (xy 132.08 60.96)
 		)
 		(stroke
 			(width 0)
@@ -8902,17 +9414,7 @@
 	)
 	(wire
 		(pts
-			(xy 129.54 33.02) (xy 134.62 33.02)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "2ab21e60-eed2-52c7-9a3f-1708f0e57700")
-	)
-	(wire
-		(pts
-			(xy 134.62 33.02) (xy 134.62 63.5)
+			(xy 134.62 48.26) (xy 134.62 63.5)
 		)
 		(stroke
 			(width 0)
@@ -12719,7 +13221,7 @@
 		)
 		(uuid "4c553720-59c3-57f3-a1bd-3c8df004926c")
 	)
-	(text "NODE NOTES\n- Power: 5V from the power module over XT30(2+2) -> LM66100 ideal diode -> +5V. A PC on USB-C can also\n  power the board through D2 (Schottky). Neither source can feed back into the other. AP7361C makes +3V3.\n- I2C (IO8 SDA / IO18 SCL): to the power module's MAX17048 fuel gauge (0x36) over the XT30 signal pins,\n  and to the OLED header (0x3C). 4.7k pull-ups and ESD protection are here on the node.\n- USB-C: 5.1k on CC1/CC2 = device role towards a PC (programming). For the SI master (via a USB-C to A\n  adapter) the firmware first checks VBUS_DET (IO4): no VBUS = no PC, so it enables VBUS_EN (IO5) to\n  power the SI master and switches the USB to host mode. TPS2051C: 0.5A current limit, blocks reverse\n  current, VBUS_FLT (IO6) low = overcurrent. VBUS capacitance kept at 10uF (USB device limit).\n- LoRa: Ra-01S (SX1268): SPI on IO9-IO13 as the current firmware, DIO1 (IRQ) on IO7, BUSY on IO14.\n  Needs an SX126x driver (sync word 0x12 <-> 0x1424 on the air).\n- J2 footprint: XT30PW(2+2)-M.G.B, LCSC C19268030 — not in KiCad's library, see the chat for how to\n  download it. J3 (OLED) and J2 footprints are left empty on purpose."
+	(text "NODE NOTES\n- Power: 5V from the power module over J2 (XT30, 1 = +5V, 2 = GND) -> LM66100 ideal diode -> +5V. A PC on USB-C can also\n  power the board through D2 (Schottky). Neither source can feed back into the other. AP7361C makes +3V3.\n- I2C (IO8 SDA / IO18 SCL): to the power module's MAX17048 fuel gauge (0x36) over J6 (JST-PH 3P: 1 = SDA, 2 = SCL, 3 = GND),\n  and to the OLED header (0x3C). 4.7k pull-ups and ESD protection are here on the node.\n- USB-C: 5.1k on CC1/CC2 = device role towards a PC (programming). For the SI master (via a USB-C to A\n  adapter) the firmware first checks VBUS_DET (IO4): no VBUS = no PC, so it enables VBUS_EN (IO5) to\n  power the SI master and switches the USB to host mode. TPS2051C: 0.5A current limit, blocks reverse\n  current, VBUS_FLT (IO6) low = overcurrent. VBUS capacitance kept at 10uF (USB device limit).\n- LoRa: Ra-01S (SX1268): SPI on IO9-IO13 as the current firmware, DIO1 (IRQ) on IO7, BUSY on IO14.\n  Needs an SX126x driver (sync word 0x12 <-> 0x1424 on the air).\n- J6 is a different connector type than J2 on purpose: the two plugs can't be swapped (5V on SDA/SCL\n  would kill the ESP32 and the gauge). No I2C cable = no gauge = no battery data; the node still runs.\n  J3 (OLED) footprint is left empty until the display's mounting is decided."
 		(exclude_from_sim no)
 		(at 114.3 157.48 0)
 		(effects
