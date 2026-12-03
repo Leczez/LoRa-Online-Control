@@ -259,7 +259,8 @@ same underlying commands.
 The `dashboard` service (default port 8090, `compose/dashboard.yml`) fetches
 lora-server's and roc-server's `/status.json` server-side and serves one
 monitoring page. `GET /api/status` returns both payloads (or the error for a
-service that didn't answer within 2 s), the configured URLs, and `problems`:
+service that didn't answer within 5 s — longer than lora-server's own 2 s
+check of roc-server, so a roc-server outage can't make lora-server look down), the configured URLs, and `problems`:
 `{level: "warn"|"alarm", key, message}`, alarms first. Keys: `node:<addr>`,
 `lora`, `radio`, `roc`, `push`, `meos:poll`, `meos:rejected`,
 `meos:unfetched`. Thresholds come from `DASHBOARD_*_SECS` env vars.

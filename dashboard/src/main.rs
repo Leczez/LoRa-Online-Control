@@ -16,7 +16,10 @@ use std::time::{Duration, SystemTime};
 use tiny_http::{Header, Method, Response, Server};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longer than lora-server's own 2 s live check of roc-server inside its
+/// /status.json, so an unreachable roc-server can't make lora-server look
+/// down too.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser, Debug)]
 #[command(name = "dashboard", about = "Race monitoring dashboard for lora-server and roc-server")]
@@ -212,6 +215,10 @@ mod tests {
     /// A stand-in upstream: answers GET /status.json with `status_json` and
     /// records every POST body it gets.
     fn fake_upstream(status_json: &'static str) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        fake_upstream_with_delay(status_json, Duration::ZERO)
+    }
+
+    fn fake_upstream_with_delay(status_json: &'static str, delay: Duration) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let listen = free_listen_addr();
         let posts = Arc::new(Mutex::new(Vec::new()));
         let server = tiny_http::Server::http(&listen).unwrap();
@@ -225,6 +232,7 @@ mod tests {
                     posts_for_thread.lock().unwrap().push((url, body));
                     let _ = req.respond(tiny_http::Response::from_string("set a test card number first").with_status_code(400));
                 } else {
+                    std::thread::sleep(delay);
                     let _ = req.respond(tiny_http::Response::from_string(status_json));
                 }
             }
@@ -276,6 +284,21 @@ mod tests {
         assert!(v["lora"].is_null());
         assert!(v["lora_error"].is_string());
         assert_eq!(v["problems"][0]["key"], "lora");
+    }
+
+    /// lora-server's /status.json checks roc-server live with a 2 s timeout,
+    /// so when a remote roc-server is unreachable it answers slowly. The
+    /// dashboard must still wait for it — otherwise a roc-server outage
+    /// shows up as "lora-server not answering" and every node goes unknown.
+    #[test]
+    fn slow_lora_server_answer_is_still_used() {
+        let (lora_url, _) = fake_upstream_with_delay(LORA, Duration::from_millis(2500));
+        let (roc_url, _) = fake_upstream(ROC);
+        let base = start(lora_url, roc_url);
+        let v: serde_json::Value =
+            serde_json::from_str(&ureq::get(&format!("{base}/api/status")).call().unwrap().into_string().unwrap()).unwrap();
+        assert!(v["lora_error"].is_null(), "lora_error: {}", v["lora_error"]);
+        assert_eq!(v["lora"]["nodes"][0]["addr"], 10);
     }
 
     #[test]
