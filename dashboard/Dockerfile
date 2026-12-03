@@ -12,6 +12,7 @@ COPY sx127x sx127x
 COPY lora-server lora-server
 COPY roc-server roc-server
 COPY dashboard dashboard
+COPY monitor-rules monitor-rules
 # No .git in the build context — the caller passes the version in (see
 # roc-server/Dockerfile and dashboard/build.rs).
 ARG GIT_SHA=unknown

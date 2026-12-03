@@ -344,6 +344,7 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
+ "monitor-rules",
  "serde",
  "serde_json",
  "tiny_http",
@@ -966,6 +967,13 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "monitor-rules"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

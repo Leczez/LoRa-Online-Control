@@ -60,7 +60,7 @@ COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml
 # What the host needs from the repo: compose files, the lora-server image
 # context, and everything roc-server's Dockerfile builds from.
 SYNC_PATHS = ["Cargo.toml", "Cargo.lock", "VERSION", ".dockerignore", "compose", "sx127x", "lora-server", "roc-server",
-              "dashboard"]
+              "dashboard", "monitor-rules"]
 LORA_IMAGE_CONTEXT = "lora-server/container"
 LEGACY_LORA_UNIT = "/etc/systemd/system/lora-server.service"
 LEGACY_LORA_ENV = "/etc/lora-cli/env"

@@ -11,6 +11,7 @@ COPY sx127x sx127x
 COPY lora-server lora-server
 COPY roc-server roc-server
 COPY dashboard dashboard
+COPY monitor-rules monitor-rules
 # The build context excludes .git (see ../.dockerignore) and
 # scripts/deploy.py's rsync excludes it too, so roc-server/build.rs has
 # no working .git to run `git describe` against in here — the caller

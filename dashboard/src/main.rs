@@ -5,9 +5,9 @@
 // problem list (rules.rs), and serves a static page that polls /api/status.
 // The only action it takes is forwarding a node test punch to lora-server.
 
-mod rules;
-mod status;
 mod version;
+
+use monitor_rules::{rules, status};
 
 use anyhow::Result;
 use clap::Parser;
@@ -122,7 +122,7 @@ fn api_status(cfg: &Config) -> ApiStatus {
     });
     let problems = rules::problems(
         lora_parsed.as_ref().map_err(|e| e.as_str()),
-        roc_parsed.as_ref().map_err(|e| e.as_str()),
+        Some(roc_parsed.as_ref().map_err(|e| e.as_str())),
         &cfg.thresholds,
     );
     ApiStatus {

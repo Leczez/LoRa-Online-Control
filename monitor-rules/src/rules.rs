@@ -80,10 +80,13 @@ fn level_for(age: u64, warn: u64, alarm: u64) -> Option<Level> {
 
 /// Every current problem, alarms first. `Err` = that service didn't answer
 /// the dashboard (the text is the error, not shown in the banner).
-pub fn problems(lora: Result<&LoraStatus, &str>, roc: Result<&RocStatus, &str>, t: &Thresholds) -> Vec<Problem> {
+/// `roc` is `None` where no roc-server data is available at all (lora-tui):
+/// the MeOS and competition-mismatch rules are skipped, and roc-server
+/// reachability comes only from lora-server's own check.
+pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, &str>>, t: &Thresholds) -> Vec<Problem> {
     let mut out = Vec::new();
     let mut add = |level: Level, key: String, message: String| out.push(Problem { level, key, message });
-    let mut roc_unreachable = roc.is_err();
+    let mut roc_unreachable = matches!(roc, Some(Err(_)));
 
     match lora {
         // Without lora-server there's nothing to judge the nodes by — they
@@ -130,14 +133,14 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Result<&RocStatus, &str>, 
 
     // lora-server tags every punch with its ID and roc-server rejects any
     // other, so a difference stops all punches.
-    if let (Ok(LoraStatus { competition_id: Some(l), .. }), Ok(RocStatus { competition_id: Some(r), .. })) = (lora, roc) {
+    if let (Ok(LoraStatus { competition_id: Some(l), .. }), Some(Ok(RocStatus { competition_id: Some(r), .. }))) = (lora, roc) {
         if l != r {
             add(Level::Alarm, "competition".into(), format!("lora-server uses competition ID \"{l}\", roc-server \"{r}\""));
         }
     }
 
     // An older roc-server without MeOS data: nothing to judge, stay quiet.
-    if let Ok(roc @ RocStatus { meos: Some(meos), .. }) = roc {
+    if let Some(Ok(roc @ RocStatus { meos: Some(meos), .. })) = roc {
         match meos.last_poll_secs_ago {
             None => add(Level::Alarm, "meos:poll".into(), "MeOS hasn't polled since roc-server started".into()),
             Some(age) => {
@@ -211,15 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn rules_without_roc_data_skips_roc_rules() {
+        let mut lora = lora_ok();
+        lora.competition_id = Some("anything".into());
+        assert!(problems(Ok(&lora), None, &t()).is_empty(), "no MeOS or competition rules without roc data");
+        lora.roc_reachable = Some(false);
+        assert_eq!(keys(&problems(Ok(&lora), None, &t())), vec![(Level::Alarm, "roc".into())]);
+        lora.roc_reachable = Some(true);
+        lora.nodes = vec![node(12, 301)];
+        assert_eq!(keys(&problems(Ok(&lora), None, &t())), vec![(Level::Alarm, "node:12".into())]);
+    }
+
+    #[test]
     fn all_ok_is_empty() {
-        assert!(problems(Ok(&lora_ok()), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora_ok()), Some(Ok(&roc_ok())), &t()).is_empty());
     }
 
     #[test]
     fn rules_node_silent_warn_and_alarm() {
         let mut lora = lora_ok();
         lora.nodes = vec![node(10, 149), node(11, 151), node(12, 301)];
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "node:12".into()), (Level::Warn, "node:11".into())]);
         assert_eq!(p[0].message, "Node 12 silent for 5 min");
     }
@@ -229,9 +244,9 @@ mod tests {
         let mut lora = lora_ok();
         lora.expected_nodes = vec![14];
         lora.started_secs_ago = Some(299);
-        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora), Some(Ok(&roc_ok())), &t()).is_empty());
         lora.started_secs_ago = Some(301);
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "node:14".into())]);
         assert_eq!(p[0].message, "Node 14 not heard since start");
     }
@@ -241,12 +256,12 @@ mod tests {
         let mut lora = lora_ok();
         lora.expected_nodes = vec![10];
         lora.nodes = vec![node(10, 5), node(99, 5)];
-        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora), Some(Ok(&roc_ok())), &t()).is_empty());
     }
 
     #[test]
     fn rules_lora_down_marks_nodes_unknown_not_silent() {
-        let p = problems(Err("connection refused"), Ok(&roc_ok()), &t());
+        let p = problems(Err("connection refused"), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "lora".into())]);
         assert_eq!(p[0].message, "lora-server not answering");
     }
@@ -255,19 +270,19 @@ mod tests {
     fn rules_radio_not_ready() {
         let mut lora = lora_ok();
         lora.radio_ready = Some(false);
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "radio".into())]);
         assert_eq!(p[0].message, "Radio not ready");
     }
 
     #[test]
     fn rules_roc_unreachable() {
-        let p = problems(Ok(&lora_ok()), Err("timeout"), &t());
+        let p = problems(Ok(&lora_ok()), Some(Err("timeout")), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "roc".into())]);
         assert_eq!(p[0].message, "roc-server unreachable");
         let mut lora = lora_ok();
         lora.roc_reachable = Some(false);
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "roc".into())], "reported once, from lora-server's view");
     }
 
@@ -275,11 +290,11 @@ mod tests {
     fn rules_push_backlog() {
         let mut lora = lora_ok();
         lora.push = Some(LoraPush { unsent: 3, oldest_unsent_secs_ago: Some(14) });
-        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora), Some(Ok(&roc_ok())), &t()).is_empty());
         lora.push = Some(LoraPush { unsent: 3, oldest_unsent_secs_ago: Some(16) });
-        assert_eq!(keys(&problems(Ok(&lora), Ok(&roc_ok()), &t())), vec![(Level::Warn, "push".into())]);
+        assert_eq!(keys(&problems(Ok(&lora), Some(Ok(&roc_ok())), &t())), vec![(Level::Warn, "push".into())]);
         lora.push = Some(LoraPush { unsent: 3, oldest_unsent_secs_ago: Some(61) });
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "push".into())]);
         assert_eq!(p[0].message, "3 punch(es) waiting to reach roc-server for 61 s");
     }
@@ -289,7 +304,7 @@ mod tests {
         let mut roc = roc_ok();
         roc.meos = Some(Meos::default());
         roc.store = Some(RocStore::default());
-        let p = problems(Ok(&lora_ok()), Ok(&roc), &t());
+        let p = problems(Ok(&lora_ok()), Some(Ok(&roc)), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:poll".into())]);
         assert_eq!(p[0].message, "MeOS hasn't polled since roc-server started");
     }
@@ -298,9 +313,9 @@ mod tests {
     fn rules_meos_poll_age() {
         let mut roc = roc_ok();
         roc.meos = Some(Meos { last_poll_secs_ago: Some(46), ..Default::default() });
-        assert_eq!(keys(&problems(Ok(&lora_ok()), Ok(&roc), &t())), vec![(Level::Warn, "meos:poll".into())]);
+        assert_eq!(keys(&problems(Ok(&lora_ok()), Some(Ok(&roc)), &t())), vec![(Level::Warn, "meos:poll".into())]);
         roc.meos = Some(Meos { last_poll_secs_ago: Some(360), ..Default::default() });
-        let p = problems(Ok(&lora_ok()), Ok(&roc), &t());
+        let p = problems(Ok(&lora_ok()), Some(Ok(&roc)), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:poll".into())]);
         assert_eq!(p[0].message, "MeOS hasn't polled for 6 min");
     }
@@ -313,20 +328,20 @@ mod tests {
             last_rejected_secs_ago: Some(119),
             last_rejected_competition_id: Some("abc".into()),
         });
-        let p = problems(Ok(&lora_ok()), Ok(&roc), &t());
+        let p = problems(Ok(&lora_ok()), Some(Ok(&roc)), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:rejected".into())]);
         assert_eq!(p[0].message, "MeOS is polling with competition ID \"abc\", expected \"evt\"");
         roc.meos.as_mut().unwrap().last_rejected_secs_ago = Some(121);
-        assert!(problems(Ok(&lora_ok()), Ok(&roc), &t()).is_empty());
+        assert!(problems(Ok(&lora_ok()), Some(Ok(&roc)), &t()).is_empty());
     }
 
     #[test]
     fn rules_unfetched() {
         let mut roc = roc_ok();
         roc.store = Some(RocStore { unfetched: Some(3), oldest_unfetched_secs_ago: Some(31) });
-        assert_eq!(keys(&problems(Ok(&lora_ok()), Ok(&roc), &t())), vec![(Level::Warn, "meos:unfetched".into())]);
+        assert_eq!(keys(&problems(Ok(&lora_ok()), Some(Ok(&roc)), &t())), vec![(Level::Warn, "meos:unfetched".into())]);
         roc.store = Some(RocStore { unfetched: Some(3), oldest_unfetched_secs_ago: Some(130) });
-        let p = problems(Ok(&lora_ok()), Ok(&roc), &t());
+        let p = problems(Ok(&lora_ok()), Some(Ok(&roc)), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:unfetched".into())]);
         assert_eq!(p[0].message, "MeOS hasn't fetched 3 punch(es) for 2 min");
     }
@@ -335,27 +350,27 @@ mod tests {
     fn rules_competition_ids_differ() {
         let mut lora = lora_ok();
         lora.competition_id = Some("evt".into());
-        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora), Some(Ok(&roc_ok())), &t()).is_empty());
         lora.competition_id = Some("10".into());
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "competition".into())]);
         assert_eq!(p[0].message, "lora-server uses competition ID \"10\", roc-server \"evt\"");
         // Unknown on either side (older version): quiet.
         lora.competition_id = None;
-        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        assert!(problems(Ok(&lora), Some(Ok(&roc_ok())), &t()).is_empty());
     }
 
     #[test]
     fn rules_old_roc_without_meos_data_is_quiet() {
         let roc = RocStatus { competition_id: None, meos: None, store: None };
-        assert!(problems(Ok(&lora_ok()), Ok(&roc), &t()).is_empty());
+        assert!(problems(Ok(&lora_ok()), Some(Ok(&roc)), &t()).is_empty());
     }
 
     #[test]
     fn rules_unfetched_none_is_not_a_problem() {
         let mut roc = roc_ok();
         roc.store = Some(RocStore { unfetched: None, oldest_unfetched_secs_ago: Some(1000) });
-        assert!(problems(Ok(&lora_ok()), Ok(&roc), &t()).is_empty());
+        assert!(problems(Ok(&lora_ok()), Some(Ok(&roc)), &t()).is_empty());
     }
 
     #[test]
@@ -363,7 +378,7 @@ mod tests {
         let mut lora = lora_ok();
         lora.nodes = vec![node(11, 151), node(12, 301)];
         lora.radio_ready = Some(false);
-        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         let levels: Vec<Level> = p.iter().map(|p| p.level).collect();
         assert_eq!(levels, vec![Level::Alarm, Level::Alarm, Level::Warn]);
     }
