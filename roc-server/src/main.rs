@@ -7,7 +7,7 @@ mod version;
 use anyhow::Result;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Response, Server};
 
 use activity::SharedActivity;
@@ -132,7 +132,9 @@ fn main() -> Result<()> {
         spawn_health_checker(lora_health_url, std::time::Duration::from_secs(args.health_check_interval_secs));
     }
 
-    run_server(&args.listen, store, activity, args.lora_health_url, args.competition_id, args.dashboard_url)
+    let competition_id = initial_competition_id(&store, &args.competition_id);
+    log::info!("competition id {competition_id:?}");
+    run_server(&args.listen, store, activity, args.lora_health_url, competition_id, args.dashboard_url)
 }
 
 /// The actual request-serving loop, pulled out of main() so real end-to-end
@@ -145,6 +147,7 @@ fn run_server(
     lora_health_url: Option<String>, competition_id: String, dashboard_url: Option<String>,
 ) -> Result<()> {
     log::info!("roc-server listening on {}", listen);
+    let competition_id = Mutex::new(competition_id);
     let server = Server::http(listen).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     for mut request in server.incoming_requests() {
@@ -152,15 +155,19 @@ fn run_server(
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or("").to_string();
 
+        // Changeable at runtime (POST /setcompetitionid), so read per request.
+        let current_id = competition_id.lock().unwrap().clone();
+        let competition_id_now = &current_id;
         let response = match (&method, path.as_str()) {
-            (Method::Post, "/punches") => handle_punches(&mut request, &store, &activity, &competition_id),
-            (Method::Get, "/mip") => handle_mip(&request, &url, &store, &activity, &competition_id),
-            (Method::Get, "/roc") => handle_roc(&url, &store, &activity, &competition_id),
+            (Method::Post, "/setcompetitionid") => handle_set_competition_id(&mut request, &store, &activity, &competition_id),
+            (Method::Post, "/punches") => handle_punches(&mut request, &store, &activity, competition_id_now),
+            (Method::Get, "/mip") => handle_mip(&request, &url, &store, &activity, competition_id_now),
+            (Method::Get, "/roc") => handle_roc(&url, &store, &activity, competition_id_now),
             (Method::Get, "/health") => text_response(200, "ok"),
             (Method::Get, "/") => Response::from_string(PAGE_HTML)
                 .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap()),
             (Method::Get, "/status.json") => {
-                handle_status_json(&activity, &lora_health_url, &store, &competition_id, &dashboard_url)
+                handle_status_json(&activity, &lora_health_url, &store, competition_id_now, &dashboard_url)
             }
             _ => text_response(404, "not found"),
         };
@@ -232,12 +239,79 @@ fn handle_punches(
     }
 }
 
+/// Decodes one URL-encoded value ('+' = space, %XX = byte).
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Settings-table key for the competition ID saved from the page.
+const KEY_COMPETITION_ID: &str = "competition_id";
+
+/// The saved competition ID if one was ever set from the page, else the
+/// env/CLI value — so a change made on the page survives a restart.
+fn initial_competition_id(store: &Store, from_args: &str) -> String {
+    match store.get_setting(KEY_COMPETITION_ID) {
+        Ok(Some(saved)) if !saved.trim().is_empty() => saved,
+        Ok(_) => from_args.to_string(),
+        Err(e) => {
+            log::error!("failed to read the saved competition ID, using ROC_SERVER_COMPETITION_ID: {e}");
+            from_args.to_string()
+        }
+    }
+}
+
+/// POST /setcompetitionid (form `competition_id`): saves, then applies.
+fn handle_set_competition_id(
+    request: &mut tiny_http::Request, store: &Store, activity: &SharedActivity, competition_id: &Mutex<String>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    let value = body
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "competition_id")
+        .map(|(_, v)| url_decode(v).trim().to_string())
+        .unwrap_or_default();
+    if value.is_empty() {
+        return text_response(400, "missing/empty competition_id");
+    }
+    if let Err(e) = store.set_setting(KEY_COMPETITION_ID, &value) {
+        log::error!("failed to save competition ID: {e}");
+        return text_response(500, &format!("failed to save: {e}"));
+    }
+    let old = std::mem::replace(&mut *competition_id.lock().unwrap(), value.clone());
+    log::info!("competition id changed from {old:?} to {value:?}");
+    activity.lock().unwrap().push_log(format!("competition ID changed to {value:?}"));
+    Response::from_string("")
+        .with_status_code(303)
+        .with_header(Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap())
+}
+
 fn query_param(url: &str, key: &str) -> Option<String> {
     let (_, query) = url.split_once('?')?;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
-                return Some(v.to_string());
+                return Some(url_decode(v));
             }
         }
     }
@@ -525,6 +599,44 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn saved_competition_id_wins_over_the_env_value() {
+        let store = Store::open(":memory:").unwrap();
+        assert_eq!(initial_competition_id(&store, "evt-42"), "evt-42");
+        store.set_setting(KEY_COMPETITION_ID, "10").unwrap();
+        assert_eq!(initial_competition_id(&store, "evt-42"), "10");
+    }
+
+    /// POST /setcompetitionid saves the new ID, applies it at once (polls
+    /// with the old ID are now rejected), and refuses an empty one.
+    #[test]
+    fn competition_id_can_be_changed_live_and_is_saved() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        store.record(1, 31, 100, "10", "evt-42").unwrap();
+        let activity = activity::new_shared();
+        let listen = free_listen_addr();
+        let (l, st, ac) = (listen.clone(), Arc::clone(&store), Arc::clone(&activity));
+        std::thread::spawn(move || {
+            let _ = run_server(&l, st, ac, None, "evt-42".to_string(), None);
+        });
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let ok = agent.post(&format!("{base_url}/setcompetitionid")).send_form(&[("competition_id", "spring cup")]).unwrap();
+        assert_eq!(ok.status(), 303);
+        assert_eq!(store.get_setting(KEY_COMPETITION_ID).unwrap().as_deref(), Some("spring cup"));
+        assert!(matches!(ureq::get(&format!("{base_url}/roc?unitId=evt-42&lastId=0")).call(), Err(ureq::Error::Status(403, _))));
+        assert!(ureq::get(&format!("{base_url}/roc?unitId=spring%20cup&lastId=0")).call().is_ok());
+        let v: serde_json::Value =
+            serde_json::from_str(&ureq::get(&format!("{base_url}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["competition_id"], "spring cup");
+        assert!(matches!(
+            agent.post(&format!("{base_url}/setcompetitionid")).send_form(&[("competition_id", " ")]),
+            Err(ureq::Error::Status(400, _))
+        ));
     }
 
     #[test]

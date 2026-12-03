@@ -7,7 +7,7 @@
 
     scripts/deploy.py all lora-base-station
     scripts/deploy.py lora-server lora-base-station --set LORA_POWER=10
-    scripts/deploy.py roc-server some-other-host --set ROC_SERVER_COMPETITION_ID=spring-cup
+    scripts/deploy.py roc-server some-other-host --set ROC_SERVER_COMPETITION_ID=spring-cup  (first install only)
     scripts/deploy.py all lora-base-station --dry-run
 
 Each target uses its own compose file in compose/ (lora-server.yml,
@@ -104,8 +104,9 @@ LORA_HEALTH_CHECK_INTERVAL_SECS=30
 LORA_ROC_HEALTH_URL=http://127.0.0.1:8080/health
 LORA_PUSH_TO=http://127.0.0.1:8080/punches
 # Mandatory — the daemon refuses to start without it. Must equal roc-server's
-# ROC_SERVER_COMPETITION_ID and MEOS's Online Input setting.
-# Changeable live from the web dashboard or lora-tui's /competitionid.
+# and MEOS's Online Input setting. Only the starting value: once the ID is
+# changed on the status page or the competition monitor, the saved value
+# wins and this is ignored.
 LORA_COMPETITION_ID=your-competition-id
 # Optional: the competition monitor's address, linked from the status page.
 #LORA_DASHBOARD_URL=http://lora-base-station:8090
@@ -118,9 +119,10 @@ ROC_SERVER_LISTEN=0.0.0.0:8080
 # lora-server's /health, for the mutual reachability check. 127.0.0.1 when
 # lora-server runs on this same host; comment out to disable the check.
 ROC_SERVER_LORA_HEALTH_URL=http://127.0.0.1:8081/health
-# Mandatory. Must equal lora-server's LORA_COMPETITION_ID and MEOS's Online
-# Input setting; only punches tagged with it are served. Use a fresh value
-# for every event.
+# Mandatory. Must equal lora-server's and MEOS's Online Input setting; only
+# punches tagged with it are served. Only the starting value: once the ID is
+# changed on the status page or the competition monitor (do that for every
+# event), the saved value wins and this is ignored.
 ROC_SERVER_COMPETITION_ID=your-competition-id
 # Optional: the competition monitor's address, linked from the status page.
 #ROC_SERVER_DASHBOARD_URL=http://lora-base-station:8090

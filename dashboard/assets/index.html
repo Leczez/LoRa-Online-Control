@@ -130,6 +130,11 @@ button:disabled { border-color: var(--rule); color: var(--muted); background: va
 .punches td.no { color: var(--muted); }
 @media (max-width: 420px) { .punches th:nth-child(4), .punches td:nth-child(4) { display: none; } }
 
+.comp { background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; padding: 12px 14px; }
+.comp p:first-child { margin-top: 0; }
+.comp .tp-form input { width: 12em; }
+#comp-msg.err { color: var(--alarm); font-weight: 600; }
+#comp-msg.ok { color: var(--ok); font-weight: 600; }
 footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex; gap: 16px; flex-wrap: wrap; }
 @media (prefers-reduced-motion: no-preference) {
   .banner { transition: background-color .3s, border-color .3s; }
@@ -156,6 +161,18 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
 
   <h2>Recent punches</h2>
   <div id="punches"></div>
+
+  <h2>Competition</h2>
+  <div class="comp">
+    <p id="comp-now"></p>
+    <form class="tp-form" id="comp-form">
+      <label>New competition ID <input name="competition_id" required autocomplete="off"></label>
+      <button type="submit">Change on both servers</button>
+    </form>
+    <p class="note">MeOS's Online Input must use the same ID. Punches sent with an older ID stay out of
+      this competition.</p>
+    <p class="note" id="comp-msg" role="status"></p>
+  </div>
 
   <footer>
     <span>Settings:</span>
@@ -235,6 +252,7 @@ function render() {
   renderNodes();
   renderCourse();
   renderPunches();
+  renderCompetition();
 }
 
 function renderBanner() {
@@ -392,7 +410,7 @@ function renderCourse() {
     svg.append(e);
   };
   // Legs (lines between controls), dashed red where the link is broken.
-  add("line", { x1: 64, y1: 40, x2: 158, y2: 40, class: "leg" + (keys.has("roc") || keys.has("push") ? " broken" : "") });
+  add("line", { x1: 64, y1: 40, x2: 158, y2: 40, class: "leg" + (keys.has("roc") || keys.has("push") || keys.has("competition") ? " broken" : "") });
   add("line", { x1: 202, y1: 40, x2: 292, y2: 40, class: "leg" + (keys.has("meos:poll") || keys.has("meos:rejected") || keys.has("meos:unfetched") ? " broken" : "") });
   // Start triangle, control circle, finish double circle.
   add("polygon", { points: "44,18 66,56 22,56", class: "mark " + loraCls });
@@ -413,6 +431,36 @@ function renderCourse() {
   if (store && store.unfetched != null) parts.push(store.unfetched + " not yet fetched by MeOS");
   $("course").replaceChildren(svg, parts.length ? el("p", { class: "waiting" }, parts.join(", ")) : "");
 }
+
+function renderCompetition() {
+  const l = last.lora && last.lora.competition_id, r = last.roc && last.roc.competition_id;
+  const now = $("comp-now");
+  if (l && r && l === r) now.replaceChildren("Both servers use ", el("strong", {}, l), ".");
+  else now.replaceChildren(
+    "lora-server: ", el("strong", {}, l || "unknown"), ", roc-server: ", el("strong", {}, r || "unknown"),
+    l && r ? ". They differ, so no punches reach MeOS." : ".");
+}
+
+$("comp-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const value = new FormData(e.target).get("competition_id").trim();
+  if (!value || !confirm('Change the competition ID to "' + value + '" on lora-server and roc-server?')) return;
+  const msg = $("comp-msg");
+  msg.className = "note"; msg.textContent = "Changing…";
+  try {
+    const r = await fetch("/api/competition", { method: "POST", body: new URLSearchParams({ competition_id: value }) });
+    const res = r.headers.get("content-type") === "application/json" ? await r.json() : { lora: await r.text(), roc: null };
+    const failed = [["lora-server", res.lora], ["roc-server", res.roc]].filter(([, err]) => err);
+    msg.className = "note " + (failed.length ? "err" : "ok");
+    msg.textContent = failed.length
+      ? failed.map(([name, err]) => name + " didn't take it: " + err).join(". ")
+      : 'Changed to "' + value + '" on both servers.';
+    if (!failed.length) e.target.reset();
+  } catch (x) {
+    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+  }
+  poll();
+});
 
 function renderPunches() {
   const list = (last.roc && last.roc.recent_punches) || [];

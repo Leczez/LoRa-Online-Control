@@ -379,6 +379,11 @@ fn setup_punch_pipeline(
         std::fs::create_dir_all(parent).ok();
     }
     let buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(&args.punch_db)?);
+    // A competition ID saved from a page wins over LORA_COMPETITION_ID —
+    // set before the pusher starts, so no punch goes out with the old one.
+    let initial = crate::settings::initial_competition_id(&buffer, &args.competition_id);
+    log::info!("competition id {:?}", initial);
+    *competition_id.lock().unwrap() = initial;
 
     if let Some(push_to) = &args.push_to {
         crate::pusher::spawn(

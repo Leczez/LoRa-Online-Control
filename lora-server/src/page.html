@@ -83,8 +83,9 @@ summary { cursor: pointer; }
       </form>
       <p class="hint">Must match roc-server and MeOS's Online Input. Change it at the start of each event.</p>
       <details><summary>More</summary>Sent with every punch to roc-server, which rejects a mismatch. The previous
-        event's punches never reach a different competition ID. Takes effect immediately; resets to
-        LORA_COMPETITION_ID on restart.</details>
+        event's punches never reach a different competition ID. Takes effect immediately and is saved,
+        so a restart keeps it (LORA_COMPETITION_ID only applies until one is saved). The competition
+        monitor can set it here and on roc-server in one go.</details>
       <p class="msg" role="status"></p>
     </div>
     <div class="setting-block">

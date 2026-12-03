@@ -10,6 +10,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LoraStatus {
+    pub competition_id: Option<String>,
     pub radio_ready: Option<bool>,
     pub roc_reachable: Option<bool>,
     pub nodes: Vec<LoraNode>,

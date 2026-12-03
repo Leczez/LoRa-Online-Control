@@ -169,6 +169,75 @@ fn forward_test_punch(cfg: &Config, addr: &str, body: &str) -> Response<std::io:
     }
 }
 
+#[derive(Serialize)]
+struct CompetitionResult {
+    /// null = saved on that service, else what went wrong.
+    lora: Option<String>,
+    roc: Option<String>,
+}
+
+/// POST one form value to a service; Ok for any 2xx/3xx (both answer 303).
+fn post_form(url: &str, key: &str, value: &str) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(UPSTREAM_TIMEOUT).build();
+    match agent.post(url).send_form(&[(key, value)]) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => {
+            drop(r);
+            Ok(())
+        }
+        Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
+        Err(e) => Err(format!("not answering: {e}")),
+    }
+}
+
+/// POST /api/competition (form `competition_id`): sets the ID on both
+/// services, each saving it. 200 when both took it, else 502 saying which
+/// didn't — the page shows it, and the mismatch warning stays up.
+fn set_competition(cfg: &Config, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let value = body
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "competition_id")
+        .map(|(_, v)| url_decode(v).trim().to_string())
+        .unwrap_or_default();
+    if value.is_empty() {
+        return Response::from_string("missing/empty competition_id").with_status_code(400);
+    }
+    let result = CompetitionResult {
+        lora: post_form(&format!("{}/setcompetitionid", cfg.lora_url), "competition_id", &value).err(),
+        roc: post_form(&format!("{}/setcompetitionid", cfg.roc_url), "competition_id", &value).err(),
+    };
+    let status = if result.lora.is_none() && result.roc.is_none() { 200 } else { 502 };
+    log::info!("competition id set to {value:?}: lora {:?}, roc {:?}", result.lora, result.roc);
+    Response::from_string(serde_json::to_string(&result).unwrap_or_default())
+        .with_status_code(status)
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+}
+
+/// Decodes one URL-encoded form value ('+' = space, %XX = byte).
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn run_server(listen: &str, cfg: Config) -> Result<()> {
     let server = Server::http(listen).map_err(|e| anyhow::anyhow!("{e}"))?;
     log::info!("dashboard listening on {listen}");
@@ -186,6 +255,11 @@ fn run_server(listen: &str, cfg: Config) -> Result<()> {
                 Response::from_string(body)
                     .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
                     .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap())
+            }
+            (Method::Post, ["api", "competition"]) => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                set_competition(&cfg, &body)
             }
             (Method::Post, ["api", "nodes", addr, "testpunch"]) => {
                 let mut body = String::new();
@@ -229,8 +303,15 @@ mod tests {
                 if *req.method() == tiny_http::Method::Post {
                     let mut body = String::new();
                     let _ = req.as_reader().read_to_string(&mut body);
+                    let resp = if url == "/nodetestpunch" {
+                        tiny_http::Response::from_string("set a test card number first").with_status_code(400)
+                    } else {
+                        tiny_http::Response::from_string("")
+                            .with_status_code(303)
+                            .with_header(tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap())
+                    };
                     posts_for_thread.lock().unwrap().push((url, body));
-                    let _ = req.respond(tiny_http::Response::from_string("set a test card number first").with_status_code(400));
+                    let _ = req.respond(resp);
                 } else {
                     std::thread::sleep(delay);
                     let _ = req.respond(tiny_http::Response::from_string(status_json));
@@ -315,6 +396,36 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].0, "/nodetestpunch");
         assert_eq!(posts[0].1, "addr=10&station=31");
+    }
+
+    #[test]
+    fn competition_id_is_set_on_both_services() {
+        let (lora_url, lora_posts) = fake_upstream(LORA);
+        let (roc_url, roc_posts) = fake_upstream(ROC);
+        let base = start(lora_url, roc_url);
+        let resp = ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "spring cup")]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        assert!(v["lora"].is_null() && v["roc"].is_null(), "both succeeded: {v}");
+        assert_eq!(lora_posts.lock().unwrap()[0], ("/setcompetitionid".to_string(), "competition_id=spring+cup".to_string()));
+        assert_eq!(roc_posts.lock().unwrap()[0], ("/setcompetitionid".to_string(), "competition_id=spring+cup".to_string()));
+    }
+
+    #[test]
+    fn competition_id_reports_which_service_failed() {
+        let (roc_url, _) = fake_upstream(ROC);
+        let dead = format!("http://{}", free_listen_addr());
+        let base = start(dead, roc_url);
+        match ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "10")]) {
+            Err(ureq::Error::Status(502, r)) => {
+                let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+                assert!(v["lora"].is_string() && v["roc"].is_null(), "{v}");
+            }
+            other => panic!("expected 502, got {other:?}"),
+        }
+        assert!(matches!(
+            ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "  ")]),
+            Err(ureq::Error::Status(400, _))
+        ));
     }
 
     #[test]

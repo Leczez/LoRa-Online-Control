@@ -44,7 +44,8 @@ impl Store {
                 source   TEXT NOT NULL,
                 received_at TEXT NOT NULL DEFAULT (datetime('now')),
                 competition_id TEXT NOT NULL DEFAULT ''
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         // Migration for a punches table that already existed before
         // competition_id was added — the CREATE TABLE above already
@@ -99,6 +100,26 @@ impl Store {
         Ok(rows
             .filter_map(|r| r.inspect_err(|e| log::error!("corrupt punch row skipped: {e}")).ok())
             .collect())
+    }
+
+    /// A saved setting (the competition ID), or None if never saved.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )?;
+        Ok(())
     }
 
     /// Newest punch id stored for `competition_id`, if any.
@@ -159,6 +180,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_settings_roundtrip() {
+        let store = Store::open(":memory:").unwrap();
+        assert_eq!(store.get_setting("competition_id").unwrap(), None);
+        store.set_setting("competition_id", "10").unwrap();
+        store.set_setting("competition_id", "11").unwrap();
+        assert_eq!(store.get_setting("competition_id").unwrap().as_deref(), Some("11"));
+    }
 
     #[test]
     fn test_unfetched_counts_after_id_and_scopes_competition() {

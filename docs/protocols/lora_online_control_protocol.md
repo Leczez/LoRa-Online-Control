@@ -267,6 +267,16 @@ check of roc-server, so a roc-server outage can't make lora-server look down), t
 `POST /api/nodes/<addr>/testpunch` (optional form `station`) forwards to
 lora-server's `/nodetestpunch`.
 
+`POST /api/competition` (form `competition_id`) sets the competition ID on
+both services and answers `{lora, roc}` (null = saved, else the error), 502
+if either didn't take it. A `competition` problem is raised whenever the two
+services report different IDs.
+
+Both services save the competition ID (roc-server: `POST /setcompetitionid`,
+form `competition_id`; lora-server: the same route), so a restart keeps it;
+`LORA_COMPETITION_ID` / `ROC_SERVER_COMPETITION_ID` only apply until one is
+saved.
+
 roc-server's `/status.json` adds `competition_id`, `meos` (last accepted
 poll: age, protocol, lastId; last rejected poll: age and the competition ID
 it carried), `store` (`latest_id`, `unfetched` — null until MeOS has polled

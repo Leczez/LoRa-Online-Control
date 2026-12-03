@@ -128,6 +128,14 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Result<&RocStatus, &str>, 
         add(Level::Alarm, "roc".into(), "roc-server unreachable".into());
     }
 
+    // lora-server tags every punch with its ID and roc-server rejects any
+    // other, so a difference stops all punches.
+    if let (Ok(LoraStatus { competition_id: Some(l), .. }), Ok(RocStatus { competition_id: Some(r), .. })) = (lora, roc) {
+        if l != r {
+            add(Level::Alarm, "competition".into(), format!("lora-server uses competition ID \"{l}\", roc-server \"{r}\""));
+        }
+    }
+
     // An older roc-server without MeOS data: nothing to judge, stay quiet.
     if let Ok(roc @ RocStatus { meos: Some(meos), .. }) = roc {
         match meos.last_poll_secs_ago {
@@ -321,6 +329,20 @@ mod tests {
         let p = problems(Ok(&lora_ok()), Ok(&roc), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:unfetched".into())]);
         assert_eq!(p[0].message, "MeOS hasn't fetched 3 punch(es) for 2 min");
+    }
+
+    #[test]
+    fn rules_competition_ids_differ() {
+        let mut lora = lora_ok();
+        lora.competition_id = Some("evt".into());
+        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
+        lora.competition_id = Some("10".into());
+        let p = problems(Ok(&lora), Ok(&roc_ok()), &t());
+        assert_eq!(keys(&p), vec![(Level::Alarm, "competition".into())]);
+        assert_eq!(p[0].message, "lora-server uses competition ID \"10\", roc-server \"evt\"");
+        // Unknown on either side (older version): quiet.
+        lora.competition_id = None;
+        assert!(problems(Ok(&lora), Ok(&roc_ok()), &t()).is_empty());
     }
 
     #[test]

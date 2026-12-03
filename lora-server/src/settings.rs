@@ -9,6 +9,21 @@ use std::sync::{Arc, Mutex};
 /// Keys in the punch database's settings table.
 pub const KEY_EXPECTED_NODES: &str = "expected_nodes";
 pub const KEY_TEST_CARD_ID: &str = "test_card_id";
+pub const KEY_COMPETITION_ID: &str = "competition_id";
+
+/// The competition ID saved from a page (lora-server's own, or the
+/// competition monitor) if there is one, else LORA_COMPETITION_ID — so a
+/// change made at an event survives a restart.
+pub fn initial_competition_id(buffer: &crate::punch_buffer::PunchBuffer, from_args: &str) -> String {
+    match buffer.get_setting(KEY_COMPETITION_ID) {
+        Ok(Some(saved)) if !saved.trim().is_empty() => saved,
+        Ok(_) => from_args.to_string(),
+        Err(e) => {
+            log::error!("failed to read the saved competition ID, using LORA_COMPETITION_ID: {e}");
+            from_args.to_string()
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperatorSettings {
@@ -89,6 +104,14 @@ mod tests {
         buffer.set_setting(KEY_EXPECTED_NODES, "12").unwrap();
         buffer.set_setting(KEY_TEST_CARD_ID, "").unwrap();
         assert_eq!(load(&buffer, "10,11", Some(5)), OperatorSettings { expected_nodes: vec![12], test_card_id: None });
+    }
+
+    #[test]
+    fn saved_competition_id_wins_over_args() {
+        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
+        assert_eq!(initial_competition_id(&buffer, "evt"), "evt");
+        buffer.set_setting(KEY_COMPETITION_ID, "10").unwrap();
+        assert_eq!(initial_competition_id(&buffer, "evt"), "10");
     }
 
     #[test]

@@ -375,9 +375,17 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
                         let form = parse_form(&body);
-                        match form.get("competition_id").filter(|s| !s.is_empty()) {
+                        let id = url_decode(form.get("competition_id").copied().unwrap_or("")).trim().to_string();
+                        match Some(id).filter(|s| !s.is_empty()) {
                             Some(id) => {
-                                *competition_id.lock().unwrap() = id.to_string();
+                                // Saved so a restart keeps it (see
+                                // settings::initial_competition_id).
+                                if let Some(buffer) = &ctx.punch_buffer {
+                                    if let Err(e) = buffer.set_setting(crate::settings::KEY_COMPETITION_ID, &id) {
+                                        log::error!("competition id applied but not saved: {e}");
+                                    }
+                                }
+                                *competition_id.lock().unwrap() = id.clone();
                                 log::info!("competition id changed to {:?}", id);
                                 let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
                                 Response::from_string("<html><body>Saved. <a href=\"/\">Back</a></body></html>").with_header(header)
@@ -710,6 +718,27 @@ mod tests {
         assert!(PAGE_HTML.contains("<title>lora-server</title>"));
         assert!(!PAGE_HTML.contains("http-equiv=\"refresh\""));
         assert!(PAGE_HTML.contains("/status.json"));
+    }
+
+    #[test]
+    fn set_competition_id_is_decoded_and_saved() {
+        let state = crate::daemon_state::new_shared();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let listen = free_listen_addr();
+        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        let competition_id = Arc::clone(&ctx.competition_id);
+        spawn_server(listen.clone(), ctx);
+        let base = format!("http://{listen}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ureq::get(&format!("{base}/status.json")).call().is_err() {
+            assert!(std::time::Instant::now() < deadline, "server never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ureq::post(&format!("{base}/setcompetitionid")).send_form(&[("competition_id", "spring cup")]).unwrap();
+        assert_eq!(*competition_id.lock().unwrap(), "spring cup");
+        assert_eq!(buffer.get_setting(crate::settings::KEY_COMPETITION_ID).unwrap().as_deref(), Some("spring cup"));
     }
 
     /// Real spawn_server() against real HTTP requests: confirms node data
