@@ -576,6 +576,8 @@ fn main() -> anyhow::Result<()> {
     // the one worth pinning off the scarce internal RAM.
     let mut punch_queue: VecDeque<CardReadout, PsramAllocator> = VecDeque::new_in(PsramAllocator);
     let mut pending_punch: Option<PendingPunch> = None;
+    // Last test punch queued by command — see protocol::is_repeat_test_punch.
+    let mut last_test_punch: Option<(u32, u8, u32)> = None;
 
     loop {
         match protocol::receive_raw(&mut radio) {
@@ -696,6 +698,23 @@ fn main() -> anyhow::Result<()> {
                                 }
                                 Setting::Cr(v) if CodingRate::from_denominator(v).is_some() => {
                                     stage_setting(&mut settings_mode, src_addr, |c| c.cr = v)
+                                }
+                                // Applies any time, like TxPowerDbm. Queued
+                                // as a one-punch card readout so it goes out
+                                // through the normal PUNCH/PACK path. A
+                                // repeat (our ack was lost) is re-acked but
+                                // not queued twice.
+                                Setting::TestPunch { card_id, station, time_s } => {
+                                    let key = (card_id, station, time_s);
+                                    if !protocol::is_repeat_test_punch(last_test_punch, key) {
+                                        punch_queue.push_back(CardReadout {
+                                            card_id,
+                                            punches: vec![sportident::ControlPunch { station, time_s }],
+                                        });
+                                        last_test_punch = Some(key);
+                                        log::info!("test punch queued: card {} station {} time {} (command from {:#06x})", card_id, station, time_s, src_addr);
+                                    }
+                                    true
                                 }
                                 _ => {
                                     log::warn!("rejecting {:?} from {:#06x} — invalid value or not in settings mode", setting, src_addr);

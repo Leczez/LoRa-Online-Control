@@ -80,6 +80,9 @@ pub enum Setting {
     Sf(u8),
     BwHz(u32),
     Cr(u8),
+    /// Send a synthetic one-punch card readout through the normal PUNCH
+    /// path — applies immediately, any time. See lora-server's protocol.rs.
+    TestPunch { card_id: u32, station: u8, time_s: u32 },
 }
 
 impl Setting {
@@ -95,6 +98,7 @@ impl Setting {
             Setting::Sf(v) => std::format!("sf={}", v),
             Setting::BwHz(v) => std::format!("bw_hz={}", v),
             Setting::Cr(v) => std::format!("cr={}", v),
+            Setting::TestPunch { card_id, station, time_s } => std::format!("testpunch={}/{}/{}", card_id, station, time_s),
         }
     }
 
@@ -115,9 +119,26 @@ impl Setting {
             "sf" => Some(Setting::Sf(val.parse().ok()?)),
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
+            "testpunch" => {
+                let mut f = val.split('/');
+                let card_id = f.next()?.parse().ok()?;
+                let station = f.next()?.parse().ok()?;
+                let time_s: u32 = f.next()?.parse().ok()?;
+                if f.next().is_some() || time_s >= 86_400 {
+                    return None;
+                }
+                Some(Setting::TestPunch { card_id, station, time_s })
+            }
             _ => None,
         }
     }
+}
+
+/// True when `new` is the same `(card_id, station, time_s)` test punch as the
+/// last one queued — the commander resends a command until it sees the ack,
+/// so a repeat must be re-acked but not queued a second time.
+pub fn is_repeat_test_punch(last: Option<(u32, u8, u32)>, new: (u32, u8, u32)) -> bool {
+    last == Some(new)
 }
 
 /// Parses a `CMD <target> <commander> <key>=<value>` wire payload — must
@@ -160,6 +181,36 @@ pub fn receive_raw<R: sx127x::LoraRadio>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_testpunch_roundtrip() {
+        let s = Setting::TestPunch { card_id: 511764, station: 31, time_s: 43200 };
+        assert_eq!(s.encode(), "testpunch=511764/31/43200");
+        assert_eq!(Setting::parse("testpunch=511764/31/43200"), Some(s));
+    }
+
+    #[test]
+    fn test_testpunch_parse_rejects_bad() {
+        assert_eq!(Setting::parse("testpunch=1/2"), None);
+        assert_eq!(Setting::parse("testpunch=1/300/5"), None);
+        assert_eq!(Setting::parse("testpunch=a/2/3"), None);
+        assert_eq!(Setting::parse("testpunch=1/2/86400"), None);
+    }
+
+    #[test]
+    fn test_command_frame_with_testpunch() {
+        assert_eq!(
+            parse_command("CMD 10 1 testpunch=511764/31/43200"),
+            Some((10, 1, Setting::TestPunch { card_id: 511764, station: 31, time_s: 43200 }))
+        );
+    }
+
+    #[test]
+    fn repeat_test_punch_is_detected() {
+        assert!(!is_repeat_test_punch(None, (1, 2, 3)));
+        assert!(is_repeat_test_punch(Some((1, 2, 3)), (1, 2, 3)));
+        assert!(!is_repeat_test_punch(Some((1, 2, 3)), (1, 2, 4)));
+    }
 
     #[test]
     fn test_parse_punch_ack() {
