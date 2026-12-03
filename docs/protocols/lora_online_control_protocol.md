@@ -366,6 +366,48 @@ scheme above.
   (or the web dashboard's equivalents, `POST /setcfg`) drive this from the
   base station side.
 
+## Node Queries, Ping and Reboot
+
+Operator-driven requests from a base station to one node (never periodic —
+each costs airtime against the 10% duty cycle). All text frames with the
+target or path in the payload; a node without the firmware for them simply
+doesn't answer.
+
+| Purpose | Request | Reply |
+|---|---|---|
+| Ask config | `CFGQUERY <target>` | `CFG <origin> addr=<a> dest=<d> freq_hz=<f> sf=<n> bw_hz=<b> cr=<c> sync_word=<s> tx_power_dbm=<p> hb_interval=<secs>` (live values, all nine keys required) |
+| Ask status | `STATQUERY <target>` | `STAT <origin> bat=<pct>/<mv>\|- si=<0\|1\|-> queue=<n> uptime=<secs>` (`queue` = punches the node still holds; counts as a heartbeat) |
+| Ping | `PING <seq> <path> <rssis>` | `PONG <seq> <path> <rssis>` |
+| Reboot | `CMD <target> <commander> reboot=1` | `ACK …`, then the node restarts |
+
+**Ping / route ping.** `path` is the whole route, originator first, target
+last, comma-separated, 2–5 entries (at most 4 hops; no station twice in a
+row). `rssis` collects the RSSI (dBm) each hop received the packet at, `?`
+for a hop whose radio gave no reading, `-` while empty. A station acts on a
+`PING` only where it appears in `path` right after the radio-layer sender,
+and on a `PONG` only right before it — everything overheard is ignored, so a
+ping can't multiply. It appends its RSSI and passes the packet on; the target
+answers with a `PONG` back along the path, which keeps collecting RSSIs. The
+originator matches `seq` and gets one reading per hop each way plus the
+round-trip time; it gives up after 4 s per hop each way. Forwarding isn't
+retried — the operator pings again. Nodes and lora-server (relay or not) all
+forward and answer pings; this is independent of `--relay`, so links can be
+tested before any relay is configured.
+
+**Reboot** uses the normal command retry path, in the apply-immediately tier.
+The node acks, then restarts. Because the restart can beat the ack, the
+commander also treats the node's boot `VERSION` announcement as confirmation
+and stops retrying — otherwise a retry would reboot it a second time.
+
+lora-server's web API for these: `POST /askconfig` (`addr`), `POST /askstatus`
+(`addr`), `POST /ping` (`path`: the stations after lora-server, e.g. `12` or
+`10,12`), `POST /reboot` (`addr`). Answers appear in `/status.json` per node:
+`config {secs_ago, fields}`, `status {secs_ago, queue, uptime_s}`,
+`pings [{path, state: pending|answered|no_answer, rssis, rtt_ms, secs_ago}]`
+(latest per path), `reboot {state: requested|acked|rebooted|no_answer,
+secs_ago}`. lora-tui uses the same routes (`/askconfig`, `/askstatus`,
+`/ping <addr> [via <a,b>]`, `/reboot`, and the c/s/p/r keys).
+
 ## Version Reporting
 
 Every node and lora-server instance embeds its own build version
