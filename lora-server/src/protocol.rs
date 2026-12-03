@@ -52,6 +52,13 @@ pub enum Setting {
     Sf(u8),
     BwHz(u32),
     Cr(u8),
+    /// Asks the target node to send a synthetic one-punch card readout
+    /// (`card_id` at `station`, `time_s` seconds since local midnight)
+    /// through its normal PUNCH path, so an operator can prove a control
+    /// works end to end. Applies immediately, any time — it can't strand a
+    /// node. The node ignores an identical repeat (the commander resends
+    /// until acked), re-acking it. Wire: `testpunch=<card>/<station>/<time_s>`.
+    TestPunch { card_id: u32, station: u8, time_s: u32 },
 }
 
 impl Setting {
@@ -67,6 +74,7 @@ impl Setting {
             Setting::Sf(v) => format!("sf={}", v),
             Setting::BwHz(v) => format!("bw_hz={}", v),
             Setting::Cr(v) => format!("cr={}", v),
+            Setting::TestPunch { card_id, station, time_s } => format!("testpunch={}/{}/{}", card_id, station, time_s),
         }
     }
 
@@ -87,6 +95,16 @@ impl Setting {
             "sf" => Some(Setting::Sf(val.parse().ok()?)),
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
+            "testpunch" => {
+                let mut f = val.split('/');
+                let card_id = f.next()?.parse().ok()?;
+                let station = f.next()?.parse().ok()?;
+                let time_s: u32 = f.next()?.parse().ok()?;
+                if f.next().is_some() || time_s >= 86_400 {
+                    return None;
+                }
+                Some(Setting::TestPunch { card_id, station, time_s })
+            }
             _ => None,
         }
     }
@@ -217,6 +235,34 @@ pub fn parse_punch_ack(bytes: &[u8]) -> Option<(u16, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_testpunch_roundtrip() {
+        let s = Setting::TestPunch { card_id: 511764, station: 31, time_s: 43200 };
+        assert_eq!(s.encode(), "testpunch=511764/31/43200");
+        assert_eq!(Setting::parse("testpunch=511764/31/43200"), Some(s));
+    }
+
+    #[test]
+    fn test_testpunch_parse_rejects_bad() {
+        assert_eq!(Setting::parse("testpunch=1/2"), None);
+        assert_eq!(Setting::parse("testpunch=1/300/5"), None);
+        assert_eq!(Setting::parse("testpunch=a/2/3"), None);
+        assert_eq!(Setting::parse("testpunch=1/2/86400"), None);
+        assert_eq!(Setting::parse("testpunch=1/2/3/4"), None);
+    }
+
+    #[test]
+    fn test_command_frame_with_testpunch() {
+        assert_eq!(
+            Frame::parse("CMD 10 1 testpunch=511764/31/43200"),
+            Some(Frame::Command {
+                target: 10,
+                commander: 1,
+                setting: Setting::TestPunch { card_id: 511764, station: 31, time_s: 43200 },
+            })
+        );
+    }
 
     #[test]
     fn test_command_round_trips() {

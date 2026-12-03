@@ -286,7 +286,13 @@ scheme above.
   case is a weaker signal or a noisier log, not a lost link. A
   `TxPowerDbm` change is also saved to the node's NVS (clamped to
   2-20dBm), so extra power raised in the field survives a reboot;
-  `HeartbeatIntervalSecs` is not saved and resets on reboot. Everything
+  `HeartbeatIntervalSecs` is not saved and resets on reboot. `TestPunch`
+  (`testpunch=<card>/<station>/<time_s>`, time in seconds since local
+  midnight) is in this same apply-immediately tier: the node acks it and
+  queues a one-punch card readout that is sent through the normal PUNCH/PACK
+  path like a real card, so it proves the whole chain to MeOS. The commander
+  resends until acked, so the node ignores an identical repeat (same card,
+  station and time) and just re-acks it. Everything
   that affects reachability itself — `Addr`/`Dest`/`FreqHz`/`SyncWord`/
   `Sf`/`BwHz`/`Cr` — only applies inside a **settings-mode session**:
     - The base station sends `Setting::SettingsMode(true)` to a target
