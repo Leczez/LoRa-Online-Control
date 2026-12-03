@@ -30,7 +30,7 @@ struct Args {
     #[arg(long, env = "ROC_SERVER_LORA_HEALTH_URL")]
     lora_health_url: Option<String>,
 
-    /// The race dashboard's address, linked from the status page.
+    /// The competition monitor's address, linked from the status page.
     #[arg(long, env = "ROC_SERVER_DASHBOARD_URL")]
     dashboard_url: Option<String>,
 
@@ -363,7 +363,7 @@ struct DashboardView {
     store: StoreView,
     /// The newest punches of this competition, newest first.
     recent_punches: Vec<RecentPunchView>,
-    /// The race dashboard's address, if configured.
+    /// The competition monitor's address, if configured.
     dashboard_url: Option<String>,
 }
 

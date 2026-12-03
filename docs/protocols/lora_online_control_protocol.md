@@ -202,7 +202,7 @@ host.
   `seq` it's seen, and feeds any newer lines through
   `parse_rx_line`/`parse_status_line` — reusing 100% of the existing
   packet/heartbeat/command-ack display logic.
-  It also carries what the race dashboard needs: each node's
+  It also carries what the competition monitor needs: each node's
   `last_heard_secs_ago` and `last_rssi` (heartbeats update it too),
   `started_secs_ago`, `heartbeat_interval_secs`, `push` (punches waiting for
   roc-server and the last push success/error), `expected_nodes`,
@@ -254,7 +254,7 @@ read by the same `run_daemon_loop` dispatch regardless of which endpoint a
 command came in on — a browser form and `lora-tui` are two callers of the
 same underlying commands.
 
-## Race dashboard
+## Competition monitor
 
 The `dashboard` service (default port 8090, `compose/dashboard.yml`) fetches
 lora-server's and roc-server's `/status.json` server-side and serves one

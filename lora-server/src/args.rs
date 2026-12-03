@@ -148,7 +148,7 @@ pub struct Args {
     #[arg(long, env = "LORA_TEST_CARD_ID")]
     pub test_card_id: Option<u32>,
 
-    /// The race dashboard's address, linked from the status page.
+    /// The competition monitor's address, linked from the status page.
     #[arg(long, env = "LORA_DASHBOARD_URL")]
     pub dashboard_url: Option<String>,
 }

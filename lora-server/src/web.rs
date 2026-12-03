@@ -87,7 +87,7 @@ struct StatusView {
     test_card_id: Option<u32>,
     /// The latest test punch commanded per node and how far it got.
     node_test_punches: Vec<NodeTestPunchView>,
-    /// The race dashboard's address, if configured.
+    /// The competition monitor's address, if configured.
     dashboard_url: Option<String>,
 }
 
@@ -137,7 +137,7 @@ pub struct WebContext {
     pub push_stats: SharedPushStats,
     pub heartbeat_interval_secs: u64,
     pub settings: SharedSettings,
-    /// The race dashboard's address, linked from the page (optional).
+    /// The competition monitor's address, linked from the page (optional).
     pub dashboard_url: Option<String>,
 }
 

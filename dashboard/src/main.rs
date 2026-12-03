@@ -1,4 +1,4 @@
-// dashboard: one race-monitoring page over lora-server and roc-server.
+// dashboard: one competition-monitoring page over lora-server and roc-server.
 //
 // Fetches both services' /status.json server-side (so the phone only needs
 // to reach this one address, and no CORS is involved), works out the
@@ -22,7 +22,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser, Debug)]
-#[command(name = "dashboard", about = "Race monitoring dashboard for lora-server and roc-server")]
+#[command(name = "dashboard", about = "Competition monitoring dashboard for lora-server and roc-server")]
 struct Args {
     #[arg(long, env = "DASHBOARD_LISTEN", default_value = "0.0.0.0:8090")]
     listen: String,

@@ -1,4 +1,4 @@
-# The race dashboard on its own: one page over lora-server and roc-server.
+# The competition monitor on its own: one page over lora-server and roc-server.
 # Reaches them by the URLs in /etc/dashboard/env, so it can run on any
 # machine that can reach both. compose/all.yml runs it with the others.
 #

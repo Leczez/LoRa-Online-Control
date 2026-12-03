@@ -107,7 +107,7 @@ LORA_PUSH_TO=http://127.0.0.1:8080/punches
 # ROC_SERVER_COMPETITION_ID and MEOS's Online Input setting.
 # Changeable live from the web dashboard or lora-tui's /competitionid.
 LORA_COMPETITION_ID=your-competition-id
-# Optional: the race dashboard's address, linked from the status page.
+# Optional: the competition monitor's address, linked from the status page.
 #LORA_DASHBOARD_URL=http://lora-base-station:8090
 """
 
@@ -122,12 +122,12 @@ ROC_SERVER_LORA_HEALTH_URL=http://127.0.0.1:8081/health
 # Input setting; only punches tagged with it are served. Use a fresh value
 # for every event.
 ROC_SERVER_COMPETITION_ID=your-competition-id
-# Optional: the race dashboard's address, linked from the status page.
+# Optional: the competition monitor's address, linked from the status page.
 #ROC_SERVER_DASHBOARD_URL=http://lora-base-station:8090
 """
 
 DASHBOARD_ENV_TEMPLATE = """\
-# Race dashboard configuration, read by its container (compose/dashboard.yml).
+# Competition monitor configuration, read by its container (compose/dashboard.yml).
 # Change values with: scripts/deploy.py dashboard <host> --set KEY=VALUE
 DASHBOARD_LISTEN=0.0.0.0:8090
 # Where the dashboard reaches the two services. 127.0.0.1 when they run on
