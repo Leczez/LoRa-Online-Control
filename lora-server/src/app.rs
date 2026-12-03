@@ -109,6 +109,20 @@ pub struct App {
     /// lora-server's latest /status.json and when it arrived (attached mode
     /// only) — what the status line, node table and details are drawn from.
     pub snapshot: Option<(serde_json::Value, std::time::Instant)>,
+    /// Which view the main area shows (attached mode).
+    pub view: View,
+    /// The node selected in the Nodes view.
+    pub selected: Option<u16>,
+    /// A reboot waiting for y/n.
+    pub confirm_reboot: Option<u16>,
+    /// The last command's outcome, shown in the Send line's title.
+    pub flash: Option<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Nodes,
+    Traffic,
 }
 
 impl App {
@@ -123,6 +137,10 @@ impl App {
             nodes: HashMap::new(),
             port_info,
             snapshot: None,
+            view: View::Nodes,
+            selected: None,
+            confirm_reboot: None,
+            flash: None,
         }
     }
 

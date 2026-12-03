@@ -14,7 +14,10 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, List, ListItem, Paragraph},
     Frame, Terminal,
 };
-use crate::app::{App, LogEntry};
+use crate::app::{App, LogEntry, View};
+use crate::tui_view;
+use monitor_rules::rules::Level;
+use ratatui::widgets::{Cell, Row, Table, TableState};
 use crate::backend::Radio;
 
 /// Printed by /help, one entry per line. Kept next to the command dispatch
@@ -32,11 +35,23 @@ const HELP_TEXT: &[&str] = &[
     "  /testpunch <card_id> <station> <time_s>  inject a synthetic test punch",
     "  /clearpunch <id>                     abandon one stuck unsent local punch",
     "  /clearpunches                        abandon every stuck unsent local punch",
+    "  /expected <a,b,...>                  nodes the status line should expect (empty: off)",
+    "  /testcard <card>                     card number test punches use (empty: none)",
+    "  /nodetestpunch <addr> [control]      make a node send a test punch over LoRa",
+    "  /testpunch <card> <control> <HH:MM:SS>  same as above, time may also be seconds",
+    "  /askconfig <addr>  /askstatus <addr> ask a node for its settings / status",
+    "  /ping <addr> [via <a,b,...>]         ping a node, optionally along a path",
+    "  /reboot <addr>                       restart a node (asks y/n)",
+    "  keys (attached, nothing typed): Tab or 1/2 switch views; in Nodes: ↑↓ select,",
+    "    c ask config, s ask status, p ping, t test punch, r reboot; q or Esc quits",
     "  /help                                show this text",
     "  anything else is sent as a raw payload to the current /dest",
 ];
 
 pub fn render(frame: &mut Frame, app: &App) {
+    if app.snapshot.is_some() {
+        return render_attached(frame, app);
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -55,6 +70,172 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_log(frame, app, middle[0]);
     render_nodes(frame, app, middle[1]);
     render_input(frame, app, chunks[2]);
+}
+
+/// Attached to lora-server: status, Nodes/Traffic views, Send line.
+fn render_attached(frame: &mut Frame, app: &App) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Length(1), Constraint::Min(5), Constraint::Length(3)])
+        .split(frame.area());
+    render_status(frame, app, rows[0]);
+    render_tabs(frame, app, rows[1]);
+    match app.view {
+        View::Traffic => render_log(frame, app, rows[2]),
+        View::Nodes => {
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(7)])
+                .split(rows[2]);
+            render_node_table(frame, app, parts[0]);
+            render_details(frame, app, parts[1]);
+        }
+    }
+    render_input(frame, app, rows[3]);
+}
+
+fn level_color(level: Option<Level>) -> Color {
+    match level {
+        Some(Level::Alarm) => Color::Red,
+        Some(Level::Warn) => Color::Yellow,
+        None => Color::Green,
+    }
+}
+
+fn render_status(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    let s = tui_view::status_line(app.snapshot.as_ref(), Instant::now());
+    let mut lines = vec![Line::from(Span::styled(s.summary.clone(), Style::default().fg(Color::White)))];
+    let problem_line = if let Some(age) = s.disconnected {
+        Line::from(Span::styled(
+            format!("lora-server not answering — showing data from {age} s ago"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if s.problems.is_empty() {
+        Line::from(Span::styled("All OK", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)))
+    } else {
+        let mut spans = vec![Span::styled(
+            format!("{} problem{}: ", s.problems.len(), if s.problems.len() == 1 { "" } else { "s" }),
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
+        for (i, (level, msg)) in s.problems.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  |  "));
+            }
+            spans.push(Span::styled(msg.clone(), Style::default().fg(level_color(Some(*level)))));
+        }
+        Line::from(spans)
+    };
+    lines.push(problem_line);
+    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" lora-server ");
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_tabs(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    let tab = |name: &'static str, on: bool| {
+        if on {
+            Span::styled(format!(" {name} "), Style::default().fg(Color::Black).bg(Color::White))
+        } else {
+            Span::styled(format!(" {name} "), Style::default().fg(Color::DarkGray))
+        }
+    };
+    let hint = match app.view {
+        View::Nodes => "  ↑↓ select  c config  s status  p ping  t test  r reboot  Tab /help",
+        View::Traffic => "  ↑↓ scroll  Tab /help",
+    };
+    let line = Line::from(vec![
+        tab("1 Nodes", app.view == View::Nodes),
+        tab("2 Traffic", app.view == View::Traffic),
+        Span::styled(hint, Style::default().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_node_table(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    let Some((snap, _)) = &app.snapshot else { return };
+    let rows = tui_view::node_rows(snap);
+    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" Nodes ");
+    if rows.is_empty() {
+        let p = Paragraph::new("No nodes heard yet. Add the ones you expect: /expected 10,11,12")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block);
+        frame.render_widget(p, area);
+        return;
+    }
+    let header = Row::new(tui_view::NODE_COLUMNS.iter().map(|c| Cell::from(*c)))
+        .style(Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD));
+    let body: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            let color = level_color(r.level);
+            Row::new(r.cells.iter().enumerate().map(|(i, c)| {
+                let style = if i == 0 { Style::default().fg(color).add_modifier(Modifier::BOLD) } else { Style::default() };
+                Cell::from(c.clone()).style(style)
+            }))
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(5), Constraint::Length(7), Constraint::Length(7), Constraint::Length(5),
+        Constraint::Length(3), Constraint::Length(8), Constraint::Min(8), Constraint::Length(11),
+    ];
+    let table = Table::new(body, widths)
+        .header(header)
+        .block(block)
+        .highlight_style(Style::default().bg(Color::DarkGray))
+        .highlight_symbol("> ");
+    let mut state = TableState::default();
+    state.select(app.selected.and_then(|a| rows.iter().position(|r| r.addr == a)).or(Some(0)));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_details(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    let Some((snap, _)) = &app.snapshot else { return };
+    let addr = selected_node(app);
+    let title = addr.map_or(" Details ".to_string(), |a| format!(" Node {a} "));
+    let lines: Vec<Line> = addr
+        .map(|a| tui_view::node_details(snap, a))
+        .unwrap_or_default()
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(title);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The selected node, defaulting to the first row.
+fn selected_node(app: &App) -> Option<u16> {
+    let (snap, _) = app.snapshot.as_ref()?;
+    let rows = tui_view::node_rows(snap);
+    app.selected.filter(|a| rows.iter().any(|r| r.addr == *a)).or_else(|| rows.first().map(|r| r.addr))
+}
+
+/// Moves the selection one row up (-1) or down (+1).
+fn move_selection(app: &mut App, delta: i32) {
+    let Some((snap, _)) = app.snapshot.as_ref() else { return };
+    let rows = tui_view::node_rows(snap);
+    if rows.is_empty() {
+        return;
+    }
+    let cur = selected_node(app).and_then(|a| rows.iter().position(|r| r.addr == a)).unwrap_or(0) as i32;
+    let next = (cur + delta).clamp(0, rows.len() as i32 - 1) as usize;
+    app.selected = Some(rows[next].addr);
+}
+
+/// Sends a configuration/query command to lora-server and reports back.
+fn run_tui_command(app: &mut App, radio: &dyn Radio, cmd: &tui_view::TuiCommand) {
+    let (route, form) = cmd.route_and_form();
+    let form_refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ts = timestamp();
+    match radio.post_form(route, &form_refs) {
+        Ok(_) => {
+            let msg = format!("{route} {}: sent", form.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(" "));
+            app.flash = Some((msg.clone(), true));
+            app.push_log(LogEntry::Info { timestamp: ts, message: msg });
+        }
+        Err(e) => {
+            app.flash = Some((e.to_string(), false));
+            app.push_log(LogEntry::Error { timestamp: ts, message: e.to_string() });
+        }
+    }
 }
 
 fn render_nodes(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
@@ -160,13 +341,21 @@ fn render_log(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    let (title, color) = match (&app.confirm_reboot, &app.flash) {
+        (Some(_), _) => (" Confirm ".to_string(), Color::Yellow),
+        (None, Some((msg, ok))) => (format!(" {msg} "), if *ok { Color::Green } else { Color::Red }),
+        (None, None) => (" Send ".to_string(), Color::White),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::White))
-        .title(" Send ");
+        .border_style(Style::default().fg(color))
+        .title(title);
 
-    let text = format!("> {}_", app.input);
+    let text = match app.confirm_reboot {
+        Some(a) => format!("Reboot node {a}? It drops out for about 30 s. y/n"),
+        None => format!("> {}_", app.input),
+    };
     let para = Paragraph::new(text).block(block);
     frame.render_widget(para, area);
 }
@@ -357,16 +546,73 @@ pub fn run_app(
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+                if key.kind == KeyEventKind::Press && app.confirm_reboot.is_some() {
+                    // Waiting for y/n on a reboot: anything but y cancels.
+                    let addr = app.confirm_reboot.take().unwrap();
+                    if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                        run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::Reboot(addr));
+                    } else {
+                        app.flash = Some((format!("reboot of node {addr} cancelled"), true));
+                    }
+                } else if key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && matches!(
+                    key.code,
+                    KeyCode::Tab | KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('c') | KeyCode::Char('s')
+                        | KeyCode::Char('p') | KeyCode::Char('t') | KeyCode::Char('r')
+                ) || (key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && app.view == View::Nodes
+                    && matches!(key.code, KeyCode::Up | KeyCode::Down))
+                {
+                    // Attached, nothing typed: keys act on views and the selected node.
+                    let node = selected_node(&app);
+                    match (key.code, app.view) {
+                        (KeyCode::Tab, View::Nodes) | (KeyCode::Char('2'), _) => app.view = View::Traffic,
+                        (KeyCode::Tab, View::Traffic) | (KeyCode::Char('1'), _) => app.view = View::Nodes,
+                        (KeyCode::Up, View::Nodes) => move_selection(&mut app, -1),
+                        (KeyCode::Down, View::Nodes) => move_selection(&mut app, 1),
+                        (code, View::Nodes) => {
+                            if let Some(a) = node {
+                                match code {
+                                    KeyCode::Char('c') => run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::AskConfig(a)),
+                                    KeyCode::Char('s') => run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::AskStatus(a)),
+                                    KeyCode::Char('p') => run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::Ping { target: a, via: vec![] }),
+                                    KeyCode::Char('t') => run_tui_command(
+                                        &mut app, radio.as_ref(), &tui_view::TuiCommand::NodeTestPunch { addr: a, station: None },
+                                    ),
+                                    KeyCode::Char('r') => app.confirm_reboot = Some(a),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // Letters in the Traffic view start typing instead.
+                        (KeyCode::Char(c), View::Traffic) => app.input.push(c),
+                        _ => {}
+                    }
+                } else if key.kind == KeyEventKind::Press {
                     match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => {
+                        KeyCode::Esc => {
+                            if app.input.is_empty() {
+                                app.should_quit = true;
+                            } else {
+                                app.input.clear();
+                            }
+                        }
+                        KeyCode::Char('q') if app.input.is_empty() => {
                             app.should_quit = true;
                         }
                         KeyCode::Enter => {
                             if !app.input.is_empty() {
                                 let msg = std::mem::take(&mut app.input);
                                 let ts = timestamp();
-                                if let Some(val) = msg.strip_prefix("/dest ") {
+                                app.flash = None;
+                                if let Some(parsed) = tui_view::parse_command(&msg) {
+                                    match parsed {
+                                        Ok(tui_view::TuiCommand::Reboot(a)) => app.confirm_reboot = Some(a),
+                                        Ok(cmd) => run_tui_command(&mut app, radio.as_ref(), &cmd),
+                                        Err(e) => {
+                                            app.flash = Some((e.clone(), false));
+                                            app.push_log(LogEntry::Error { timestamp: ts, message: e });
+                                        }
+                                    }
+                                } else if let Some(val) = msg.strip_prefix("/dest ") {
                                     match val.trim().parse::<u16>() {
                                         Ok(n) => {
                                             let _ = radio.set_dest(n);
