@@ -1,1 +1,431 @@
-<!doctype html><title>Race monitor</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Race monitor</title>
+<style>
+/* Colours borrow from orienteering maps: course-overprint purple for the
+   punch "course", forest green for OK. System fonts only — the base
+   station may have no internet out in the forest. */
+:root {
+  --paper: #ffffff;
+  --ground: #f2f4ef;
+  --ink: #15191a;
+  --muted: #59625f;
+  --rule: #d5dbd4;
+  --course: #a4168f;
+  --ok: #1f7a3a;
+  --ok-bg: #e3f3e6;
+  --warn: #8a5a00;
+  --warn-bg: #fff1c9;
+  --alarm: #b3141d;
+  --alarm-bg: #fde3e2;
+  --unknown: #6d7471;
+  --unknown-bg: #eceeed;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b2020;
+    --ground: #121616;
+    --ink: #eef2ef;
+    --muted: #a2aca8;
+    --rule: #323a39;
+    --course: #e566d4;
+    --ok: #63d083;
+    --ok-bg: #173323;
+    --warn: #f3c04d;
+    --warn-bg: #3a2f10;
+    --alarm: #ff7a74;
+    --alarm-bg: #45191b;
+    --unknown: #9aa3a0;
+    --unknown-bg: #262c2c;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+main { max-width: 760px; margin: 0 auto; padding: 16px 16px 48px; }
+header.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 1.15rem; margin: 0; letter-spacing: -0.01em; }
+.updated { color: var(--muted); font-size: .85rem; }
+h2 { font-size: 1.05rem; margin: 28px 0 10px; }
+a { color: var(--course); }
+:focus-visible { outline: 3px solid var(--course); outline-offset: 2px; }
+
+/* Banner: the answer to "is everything OK?" */
+.banner { margin-top: 12px; border-radius: 14px; padding: 16px 18px; border: 2px solid; }
+.banner h2 { margin: 0; font-size: 1.6rem; line-height: 1.15; letter-spacing: -0.015em; }
+.banner ul { margin: 10px 0 0; padding: 0; list-style: none; }
+.banner li { padding: 6px 0; border-top: 1px solid currentColor; border-top-color: color-mix(in srgb, currentColor 25%, transparent); font-weight: 600; }
+.banner li.warn::before, .banner li.alarm::before { content: ""; display: inline-block; width: .7em; height: .7em; border-radius: 50%; margin-right: .5em; vertical-align: .05em; }
+.banner li.alarm::before { background: var(--alarm); }
+.banner li.warn::before { background: var(--warn); }
+.s-ok { background: var(--ok-bg); border-color: var(--ok); color: var(--ok); }
+.s-warn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+.s-alarm { background: var(--alarm-bg); border-color: var(--alarm); color: var(--alarm); }
+.s-unknown { background: var(--unknown-bg); border-color: var(--unknown); color: var(--unknown); }
+.banner li { color: var(--ink); }
+
+/* Nodes */
+.nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+.node { background: var(--paper); border: 1px solid var(--rule); border-left: 6px solid var(--ok); border-radius: 10px; padding: 12px 14px; }
+.node.warn { border-left-color: var(--warn); }
+.node.alarm { border-left-color: var(--alarm); }
+.node.unknown { border-left-color: var(--unknown); }
+.node-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.node-name { font-weight: 700; font-size: 1.1rem; }
+.node-state { font-weight: 700; font-size: .9rem; color: var(--ok); }
+.node.warn .node-state { color: var(--warn); }
+.node.alarm .node-state { color: var(--alarm); }
+.node.unknown .node-state { color: var(--unknown); }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0 0; font-size: .92rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.note { color: var(--muted); font-size: .85rem; margin: 6px 0 0; }
+.empty { background: var(--paper); border: 1px dashed var(--rule); border-radius: 10px; padding: 14px; color: var(--muted); }
+
+button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 14px; border: 1.5px solid var(--course); background: var(--paper); color: var(--course); cursor: pointer; min-height: 44px; }
+button.primary { background: var(--course); color: #fff; }
+button:disabled { border-color: var(--rule); color: var(--muted); background: var(--paper); cursor: not-allowed; }
+.tp { margin-top: 10px; }
+.tp-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
+.tp-form label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); }
+.tp-form input { font: inherit; width: 7em; padding: 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); min-height: 44px; }
+.steps { list-style: none; padding: 0; margin: 8px 0 0; font-size: .92rem; }
+.steps li { padding: 2px 0 2px 1.6em; position: relative; color: var(--muted); }
+.steps li::before { content: ""; position: absolute; left: .2em; top: .45em; width: .75em; height: .75em; border-radius: 50%; border: 2px solid var(--rule); }
+.steps li.done { color: var(--ink); }
+.steps li.done::before { background: var(--course); border-color: var(--course); }
+.steps li.failed { color: var(--alarm); font-weight: 600; }
+.steps li.failed::before { border-color: var(--alarm); }
+
+/* The punch chain, drawn as an orienteering course */
+.course { background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 10px 12px; }
+.course svg { display: block; width: 100%; max-width: 440px; height: auto; margin: 0 auto; }
+.course .leg { stroke: var(--course); stroke-width: 3; }
+.course .leg.broken { stroke-dasharray: 6 6; stroke: var(--alarm); }
+.course .mark { fill: none; stroke: var(--course); stroke-width: 3; }
+.course .mark.bad { stroke: var(--alarm); }
+.course .mark.warnm { stroke: var(--warn); }
+.course .mark.unknownm { stroke: var(--unknown); }
+.course text { fill: var(--ink); font: 600 13px system-ui, sans-serif; text-anchor: middle; }
+.course text.sub { fill: var(--muted); font-weight: 400; font-size: 12px; }
+.waiting { margin: 8px 4px 0; font-size: .92rem; color: var(--muted); }
+
+/* Recent punches */
+.punches { width: 100%; border-collapse: collapse; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; font-size: .92rem; }
+.punches th, .punches td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+.punches th { color: var(--muted); font-weight: 600; }
+.punches tr:last-child td { border-bottom: 0; }
+.punches td.yes { color: var(--ok); font-weight: 700; }
+.punches td.no { color: var(--muted); }
+@media (max-width: 420px) { .punches th:nth-child(4), .punches td:nth-child(4) { display: none; } }
+
+footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex; gap: 16px; flex-wrap: wrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .banner { transition: background-color .3s, border-color .3s; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>Race monitor</h1>
+    <span class="updated" id="updated">Connecting…</span>
+  </header>
+
+  <section class="banner s-unknown" id="banner" aria-live="polite">
+    <h2 id="banner-title">Checking…</h2>
+    <ul id="banner-list"></ul>
+  </section>
+
+  <h2>Nodes</h2>
+  <div class="nodes" id="nodes"></div>
+
+  <h2>Punches on their way to MeOS</h2>
+  <div class="course" id="course"></div>
+
+  <h2>Recent punches</h2>
+  <div id="punches"></div>
+
+  <footer>
+    <span>Settings:</span>
+    <a id="lora-link" href="#">lora-server</a>
+    <a id="roc-link" href="#">roc-server</a>
+  </footer>
+</main>
+
+<script>
+"use strict";
+const POLL_MS = 3000;
+const TEST_PUNCH_GIVE_UP_S = 120;
+
+let last = null;            // last good /api/status
+let dashboardDown = false;
+const openForms = new Set();            // node addrs with the test-punch form open
+const testPunches = new Map();          // addr -> {sentAt, error}
+
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) e.append(c);
+  return e;
+}
+function ago(s) {
+  if (s === null || s === undefined) return "never";
+  if (s < 120) return s + " s ago";
+  if (s < 7200) return Math.floor(s / 60) + " min ago";
+  return Math.floor(s / 3600) + " h ago";
+}
+function clock(t) {
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+  return [h, m, s].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/status", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    last = await r.json();
+    dashboardDown = false;
+  } catch (e) {
+    dashboardDown = true;
+  }
+  render();
+}
+
+function render() {
+  if (!last) {
+    $("banner").className = "banner s-unknown";
+    $("banner-title").textContent = dashboardDown ? "Dashboard not answering" : "Checking…";
+    return;
+  }
+  $("updated").textContent = dashboardDown
+    ? "Dashboard not answering — showing the last data"
+    : "Updated " + new Date(last.fetched_at * 1000).toLocaleTimeString();
+  $("lora-link").href = last.lora_url;
+  $("roc-link").href = last.roc_url;
+  renderBanner();
+  renderNodes();
+  renderCourse();
+  renderPunches();
+}
+
+function renderBanner() {
+  const p = last.problems || [];
+  const alarms = p.filter((x) => x.level === "alarm").length;
+  const state = dashboardDown ? "unknown" : alarms ? "alarm" : p.length ? "warn" : "ok";
+  $("banner").className = "banner s-" + state;
+  $("banner-title").textContent = dashboardDown
+    ? "Dashboard not answering"
+    : p.length === 0 ? "All OK" : p.length === 1 ? "1 problem" : p.length + " problems";
+  $("banner-list").replaceChildren(...p.map((x) => el("li", { class: x.level }, x.message)));
+}
+
+function nodeLevel(addr) {
+  if (!last.lora) return "unknown";
+  const mine = (last.problems || []).filter((x) => x.key === "node:" + addr);
+  if (mine.some((x) => x.level === "alarm")) return "alarm";
+  if (mine.length) return "warn";
+  return "ok";
+}
+
+function renderNodes() {
+  const lora = last.lora;
+  const nodes = new Map();
+  for (const n of (lora && lora.nodes) || []) nodes.set(n.addr, n);
+  const expected = (lora && lora.expected_nodes) || [];
+  const addrs = [...new Set([...expected, ...nodes.keys()])];
+  const rank = { alarm: 0, warn: 1, unknown: 2, ok: 3 };
+  addrs.sort((a, b) => rank[nodeLevel(a)] - rank[nodeLevel(b)] || a - b);
+
+  if (!lora) {
+    $("nodes").replaceChildren(el("div", { class: "empty" }, "lora-server isn't answering, so node status is unknown."));
+    return;
+  }
+  if (addrs.length === 0) {
+    $("nodes").replaceChildren(el("div", { class: "empty" },
+      "No nodes heard yet. Add the nodes you expect on the ",
+      el("a", { href: last.lora_url }, "lora-server page"), " so a missing one shows up here."));
+    return;
+  }
+  // Don't rebuild a card whose test-punch form is being typed in.
+  const keep = new Map();
+  for (const card of $("nodes").children) {
+    const a = Number(card.dataset.addr);
+    if (openForms.has(a) && card.contains(document.activeElement)) keep.set(a, card);
+  }
+  $("nodes").replaceChildren(...addrs.map((a) => keep.get(a) || nodeCard(a, nodes.get(a), expected.includes(a))));
+}
+
+function nodeCard(addr, n, isExpected) {
+  const level = nodeLevel(addr);
+  const heard = n ? (n.last_heard_secs_ago ?? n.last_heartbeat_secs_ago) : null;
+  const stateText = { ok: "Working", warn: "Quiet", alarm: n ? "Silent" : "Not heard", unknown: "Unknown" }[level];
+  const facts = !n ? el("p", { class: "note" }, "Not heard since lora-server started.") : el("dl", { class: "facts" },
+    el("dt", {}, "Heard"), el("dd", {}, ago(heard)),
+    el("dt", {}, "Signal"), el("dd", {}, n && n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
+    el("dt", {}, "Battery"), el("dd", {}, n && n.battery_pct != null ? n.battery_pct + " %" : "–"),
+    el("dt", {}, "SI master"), el("dd", {}, n && n.si_present != null ? (n.si_present ? "Connected" : "Not connected") : "–"),
+    el("dt", {}, "Punches"), el("dd", {}, n ? n.punch_count + (n.last_punch_secs_ago != null ? ", last " + ago(n.last_punch_secs_ago) : "") : "–"),
+  );
+  return el("article", { class: "node " + level, "data-addr": addr },
+    el("div", { class: "node-head" },
+      el("span", { class: "node-name" }, "Node " + addr),
+      el("span", { class: "node-state" }, stateText)),
+    facts,
+    !isExpected && (last.lora.expected_nodes || []).length ? el("p", { class: "note" }, "Not in the expected list") : null,
+    testPunchBlock(addr));
+}
+
+function testPunchBlock(addr) {
+  const card = last.lora && last.lora.test_card_id;
+  const box = el("div", { class: "tp" });
+  if (card == null) {
+    box.append(el("button", { disabled: true }, "Send test punch"),
+      el("p", { class: "note" }, "Set a test card number on the lora-server page first."));
+    return box;
+  }
+  if (openForms.has(addr)) {
+    const input = el("input", { type: "number", min: 0, max: 255, value: addr <= 255 ? addr : "", inputmode: "numeric", "aria-label": "Control code" });
+    box.append(el("form", { class: "tp-form", onsubmit: (e) => { e.preventDefault(); sendTestPunch(addr, input.value); } },
+      el("label", {}, "Control code", input),
+      el("button", { class: "primary", type: "submit" }, "Send"),
+      el("button", { type: "button", onclick: () => { openForms.delete(addr); render(); } }, "Cancel")),
+      el("p", { class: "note" }, "Uses test card " + card + ". It reaches MeOS like a real punch."));
+    return box;
+  }
+  box.append(el("button", { onclick: () => { openForms.add(addr); render(); } }, "Send test punch"));
+  const steps = testPunchSteps(addr);
+  if (steps) box.append(steps);
+  return box;
+}
+
+async function sendTestPunch(addr, station) {
+  openForms.delete(addr);
+  const body = new URLSearchParams();
+  if (station !== "") body.set("station", station);
+  let error = null;
+  try {
+    const r = await fetch("/api/nodes/" + addr + "/testpunch", { method: "POST", body });
+    if (!r.ok) error = (await r.text()) || ("HTTP " + r.status);
+  } catch (e) {
+    error = "Dashboard not answering";
+  }
+  testPunches.set(addr, { sentAt: Date.now(), error });
+  render();
+  poll();
+}
+
+function testPunchSteps(addr) {
+  const mine = testPunches.get(addr);
+  if (!mine) return null;
+  if (mine.error) return el("ul", { class: "steps" }, el("li", { class: "failed" }, mine.error));
+  const tp = ((last.lora && last.lora.node_test_punches) || []).find((t) => t.addr === addr);
+  const fresh = tp && tp.secs_ago * 1000 <= Date.now() - mine.sentAt + 5000;
+  const state = fresh ? tp.state : "commanded";
+  const inRoc = fresh && ((last.roc && last.roc.recent_punches) || []).find((p) =>
+    p.card === tp.card_id && p.station === tp.station && p.time_s === tp.time_s && p.source === String(addr));
+  const done = [
+    state === "acked" || state === "received",
+    state === "received",
+    !!inRoc,
+    !!(inRoc && inRoc.fetched),
+  ];
+  const labels = ["Node got the command", "Punch arrived at the base station", "Punch in roc-server", "Fetched by MeOS"];
+  const items = labels.map((l, i) => el("li", { class: done[i] ? "done" : "" }, l));
+  const waited = (Date.now() - mine.sentAt) / 1000;
+  if (state === "failed" || (!done[1] && waited > TEST_PUNCH_GIVE_UP_S)) {
+    items.push(el("li", { class: "failed" }, "No answer from node " + addr + ". Check that it's on and in range."));
+  }
+  return el("ul", { class: "steps", "aria-live": "polite" }, items);
+}
+
+function renderCourse() {
+  const keys = new Set((last.problems || []).map((p) => p.key));
+  const lv = (k) => {
+    const hit = (last.problems || []).filter((p) => p.key === k || p.key.startsWith(k + ":"));
+    if (hit.some((p) => p.level === "alarm")) return "bad";
+    if (hit.length) return "warnm";
+    return "";
+  };
+  const loraCls = last.lora ? (keys.has("radio") ? "bad" : "") : "unknownm";
+  const rocCls = keys.has("roc") ? "bad" : (lv("push") || "");
+  const meosCls = last.roc ? lv("meos") : "unknownm";
+  const meos = last.roc && last.roc.meos;
+  const meosSub = !last.roc ? "unknown" : !meos ? "–" : meos.last_poll_secs_ago == null ? "never polled" : "polled " + ago(meos.last_poll_secs_ago);
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 360 110");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "lora-server to roc-server to MeOS");
+  const add = (tag, attrs, text) => {
+    const e = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    if (text) e.textContent = text;
+    svg.append(e);
+  };
+  // Legs (lines between controls), dashed red where the link is broken.
+  add("line", { x1: 64, y1: 40, x2: 158, y2: 40, class: "leg" + (keys.has("roc") || keys.has("push") ? " broken" : "") });
+  add("line", { x1: 202, y1: 40, x2: 292, y2: 40, class: "leg" + (keys.has("meos:poll") || keys.has("meos:rejected") || keys.has("meos:unfetched") ? " broken" : "") });
+  // Start triangle, control circle, finish double circle.
+  add("polygon", { points: "44,18 66,56 22,56", class: "mark " + loraCls });
+  add("circle", { cx: 180, cy: 40, r: 20, class: "mark " + rocCls });
+  add("circle", { cx: 314, cy: 40, r: 20, class: "mark " + meosCls });
+  add("circle", { cx: 314, cy: 40, r: 13, class: "mark " + meosCls });
+  add("text", { x: 44, y: 82 }, "lora-server");
+  add("text", { x: 44, y: 99, class: "sub" }, last.lora ? (keys.has("radio") ? "radio not ready" : "running") : "not answering");
+  add("text", { x: 180, y: 82 }, "roc-server");
+  add("text", { x: 180, y: 99, class: "sub" }, keys.has("roc") ? "unreachable" : "running");
+  add("text", { x: 314, y: 82 }, "MeOS");
+  add("text", { x: 314, y: 99, class: "sub" }, meosSub);
+
+  const push = last.lora && last.lora.push;
+  const store = last.roc && last.roc.store;
+  const parts = [];
+  if (push) parts.push(push.unsent + " waiting at lora-server");
+  if (store && store.unfetched != null) parts.push(store.unfetched + " not yet fetched by MeOS");
+  $("course").replaceChildren(svg, parts.length ? el("p", { class: "waiting" }, parts.join(", ")) : "");
+}
+
+function renderPunches() {
+  const list = (last.roc && last.roc.recent_punches) || [];
+  if (!last.roc) {
+    $("punches").replaceChildren(el("div", { class: "empty" }, "roc-server isn't answering."));
+    return;
+  }
+  if (list.length === 0) {
+    $("punches").replaceChildren(el("div", { class: "empty" }, "No punches yet for this competition."));
+    return;
+  }
+  const testCard = last.lora && last.lora.test_card_id;
+  const rows = list.slice(0, 15).map((p) => el("tr", {},
+    el("td", {}, String(p.card) + (p.card === testCard ? " (test)" : "")),
+    el("td", {}, String(p.station)),
+    el("td", {}, clock(p.time_s)),
+    el("td", {}, /^\d+$/.test(p.source) ? "Node " + p.source : p.source),
+    el("td", { class: p.fetched ? "yes" : "no" }, p.fetched ? "✓" : "waiting")));
+  $("punches").replaceChildren(el("table", { class: "punches" },
+    el("thead", {}, el("tr", {}, el("th", {}, "Card"), el("th", {}, "Control"), el("th", {}, "Time"), el("th", {}, "From"), el("th", {}, "MeOS"))),
+    el("tbody", {}, rows)));
+}
+
+poll();
+setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>
