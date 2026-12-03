@@ -53,7 +53,59 @@ pub struct NodeStatus {
     /// station punches. Since this daemon process started — not persisted
     /// across restarts, same as the rest of this struct.
     pub punch_count: u64,
+    /// The node's last `CFG` reply: when, and its key=value pairs.
+    pub config: Option<(SystemTime, Vec<(String, String)>)>,
+    /// The node's last `STAT` reply: when, punches still held, uptime (s).
+    pub status: Option<(SystemTime, u32, u64)>,
+    /// The latest ping per distinct path ending at this node.
+    pub pings: Vec<PingResult>,
+    /// The last reboot requested for this node and how far it got.
+    pub reboot: Option<(SystemTime, RebootState)>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PingResult {
+    /// Full route, this station first, the target last.
+    pub path: Vec<u16>,
+    pub seq: u16,
+    pub sent: SystemTime,
+    pub outcome: PingOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PingOutcome {
+    Pending,
+    /// One RSSI per hop received, out and back.
+    Answered { rssis: Vec<Option<i16>>, rtt_ms: u64 },
+    NoAnswer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebootState {
+    Requested,
+    Acked,
+    /// The node announced itself after restarting.
+    Rebooted,
+    /// No ack and no boot announcement after all retries.
+    NoAnswer,
+}
+
+impl RebootState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RebootState::Requested => "requested",
+            RebootState::Acked => "acked",
+            RebootState::Rebooted => "rebooted",
+            RebootState::NoAnswer => "no_answer",
+        }
+    }
+}
+
+/// At SF11 a short frame is ~0.7 s on air; allow 4 s per hop each way.
+pub const PING_TIMEOUT_PER_HOP: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How many distinct ping paths to remember per node.
+const MAX_PINGS_PER_NODE: usize = 8;
 
 /// How far a node test punch has got. Only moves forward: Commanded ->
 /// Acked -> Received, or Commanded -> Failed (no ack after all retries).
@@ -172,6 +224,52 @@ impl DaemonState {
         }
     }
 
+    pub fn record_config(&mut self, node: u16, fields: Vec<(String, String)>) {
+        self.nodes.entry(node).or_default().config = Some((SystemTime::now(), fields));
+    }
+
+    /// A `STAT` reply also counts as a heartbeat: battery, SI master, alive.
+    pub fn record_status(&mut self, node: u16, battery: Option<(u8, u16)>, si_present: Option<bool>, queue: u32, uptime_s: u64) {
+        self.record_heartbeat(node, battery, si_present, None);
+        self.nodes.entry(node).or_default().status = Some((SystemTime::now(), queue, uptime_s));
+    }
+
+    /// A ping along `path` (this station first) has been sent.
+    pub fn ping_sent(&mut self, path: Vec<u16>, seq: u16) {
+        let Some(&target) = path.last() else { return };
+        let pings = &mut self.nodes.entry(target).or_default().pings;
+        pings.retain(|p| p.path != path);
+        pings.insert(0, PingResult { path, seq, sent: SystemTime::now(), outcome: PingOutcome::Pending });
+        pings.truncate(MAX_PINGS_PER_NODE);
+    }
+
+    /// The `PONG` for `seq` came back; ignored if that ping already timed out.
+    pub fn ping_done(&mut self, seq: u16, rssis: Vec<Option<i16>>) {
+        for node in self.nodes.values_mut() {
+            if let Some(p) = node.pings.iter_mut().find(|p| p.seq == seq && p.outcome == PingOutcome::Pending) {
+                let rtt_ms = SystemTime::now().duration_since(p.sent).unwrap_or_default().as_millis() as u64;
+                p.outcome = PingOutcome::Answered { rssis, rtt_ms };
+                return;
+            }
+        }
+    }
+
+    /// Pending pings older than 4 s × 2 × hops become NoAnswer.
+    pub fn expire_pings(&mut self, now: SystemTime) {
+        for node in self.nodes.values_mut() {
+            for p in node.pings.iter_mut().filter(|p| p.outcome == PingOutcome::Pending) {
+                let hops = p.path.len().saturating_sub(1) as u32;
+                if now.duration_since(p.sent).unwrap_or_default() > PING_TIMEOUT_PER_HOP * 2 * hops {
+                    p.outcome = PingOutcome::NoAnswer;
+                }
+            }
+        }
+    }
+
+    pub fn set_reboot(&mut self, node: u16, state: RebootState) {
+        self.nodes.entry(node).or_default().reboot = Some((SystemTime::now(), state));
+    }
+
     pub fn record_version(&mut self, node: u16, version: String) {
         self.nodes.entry(node).or_default().version = Some(version);
     }
@@ -217,6 +315,59 @@ mod tests {
         // reset to 1 just because earlier entries were evicted.
         assert_eq!(state.log.front().unwrap().seq, 6);
         assert_eq!(state.log.back().unwrap().seq, (LOG_CAPACITY + 5) as u64);
+    }
+
+    #[test]
+    fn record_config_and_status_update_node() {
+        let mut state = DaemonState::default();
+        state.record_config(10, vec![("sf".into(), "11".into())]);
+        state.record_status(10, Some((83, 3990)), Some(true), 2, 600);
+        let n = &state.nodes[&10];
+        assert_eq!(n.config.as_ref().unwrap().1, vec![("sf".to_string(), "11".to_string())]);
+        let st = n.status.as_ref().unwrap();
+        assert_eq!((st.1, st.2), (2, 600));
+        assert_eq!((n.battery_pct, n.battery_mv, n.si_present), (Some(83), Some(3990), Some(true)));
+        assert!(n.last_heard().is_some(), "a status reply proves the node is alive");
+    }
+
+    #[test]
+    fn ping_sent_then_done_records_rtt_and_rssis() {
+        let mut state = DaemonState::default();
+        state.ping_sent(vec![1, 10, 12], 7);
+        assert_eq!(state.nodes[&12].pings[0].outcome, PingOutcome::Pending);
+        state.ping_done(7, vec![Some(-72), Some(-104), Some(-101), Some(-70)]);
+        match &state.nodes[&12].pings[0].outcome {
+            PingOutcome::Answered { rssis, .. } => assert_eq!(rssis.len(), 4),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ping_times_out_to_no_answer() {
+        let mut state = DaemonState::default();
+        state.ping_sent(vec![1, 10], 1);
+        state.ping_sent(vec![1, 10, 12], 2);
+        let sent = state.nodes[&12].pings[0].sent;
+        // 1 hop: 8 s; 2 hops: 16 s.
+        state.expire_pings(sent + std::time::Duration::from_secs(9));
+        assert_eq!(state.nodes[&10].pings[0].outcome, PingOutcome::NoAnswer);
+        assert_eq!(state.nodes[&12].pings[0].outcome, PingOutcome::Pending);
+        state.expire_pings(sent + std::time::Duration::from_secs(17));
+        assert_eq!(state.nodes[&12].pings[0].outcome, PingOutcome::NoAnswer);
+        // A late answer doesn't resurrect it.
+        state.ping_done(2, vec![None]);
+        assert_eq!(state.nodes[&12].pings[0].outcome, PingOutcome::NoAnswer);
+    }
+
+    #[test]
+    fn pings_keep_latest_per_path() {
+        let mut state = DaemonState::default();
+        state.ping_sent(vec![1, 12], 1);
+        state.ping_sent(vec![1, 10, 12], 2);
+        state.ping_sent(vec![1, 12], 3);
+        let pings = &state.nodes[&12].pings;
+        assert_eq!(pings.len(), 2);
+        assert!(pings.iter().any(|p| p.path == vec![1, 12] && p.seq == 3));
     }
 
     #[test]

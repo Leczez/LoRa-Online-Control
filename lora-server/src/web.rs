@@ -38,9 +38,61 @@ struct NodeView {
     /// Heartbeat or punch, whichever is newer.
     last_heard_secs_ago: Option<u64>,
     punch_count: u64,
+    /// The node's last answer to "ask config".
+    config: Option<ConfigView>,
+    /// The node's last answer to "ask status".
+    status: Option<NodeStatusView>,
+    /// The latest ping per path ending at this node.
+    pings: Vec<PingView>,
+    /// The last reboot requested and how far it got.
+    reboot: Option<RebootView>,
     /// See daemon_state::NodeStatus::version — null until this node has
     /// reported at least once (boot announcement or a /queryversion reply).
     version: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConfigView {
+    secs_ago: u64,
+    /// addr, dest, freq_hz, sf, bw_hz, cr, sync_word, tx_power_dbm, hb_interval
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct NodeStatusView {
+    secs_ago: u64,
+    /// Punches the node still holds.
+    queue: u32,
+    uptime_s: u64,
+}
+
+#[derive(Serialize)]
+struct PingView {
+    /// This station first, the node last.
+    path: Vec<u16>,
+    /// "pending" | "answered" | "no_answer"
+    state: &'static str,
+    /// dBm per hop received, out then back (null = no reading).
+    rssis: Vec<Option<i16>>,
+    rtt_ms: Option<u64>,
+    secs_ago: u64,
+}
+
+#[derive(Serialize)]
+struct RebootView {
+    /// "requested" | "acked" | "rebooted" | "no_answer"
+    state: &'static str,
+    secs_ago: u64,
+}
+
+fn ping_view(p: &crate::daemon_state::PingResult) -> PingView {
+    use crate::daemon_state::PingOutcome;
+    let (state, rssis, rtt_ms) = match &p.outcome {
+        PingOutcome::Pending => ("pending", Vec::new(), None),
+        PingOutcome::Answered { rssis, rtt_ms } => ("answered", rssis.clone(), Some(*rtt_ms)),
+        PingOutcome::NoAnswer => ("no_answer", Vec::new(), None),
+    };
+    PingView { path: p.path.clone(), state, rssis, rtt_ms, secs_ago: secs_ago(p.sent) }
 }
 
 #[derive(Serialize)]
@@ -204,6 +256,10 @@ fn build_status(ctx: &WebContext) -> StatusView {
             last_punch_secs_ago: s.last_punch.map(secs_ago),
             last_rssi: s.last_rssi,
             last_heard_secs_ago: s.last_heard().map(secs_ago),
+            config: s.config.as_ref().map(|(at, f)| ConfigView { secs_ago: secs_ago(*at), fields: f.iter().cloned().collect() }),
+            status: s.status.map(|(at, queue, uptime_s)| NodeStatusView { secs_ago: secs_ago(at), queue, uptime_s }),
+            pings: s.pings.iter().map(ping_view).collect(),
+            reboot: s.reboot.map(|(at, r)| RebootView { state: r.as_str(), secs_ago: secs_ago(at) }),
             version: s.version.clone(),
             punch_count: s.punch_count,
         })
@@ -774,6 +830,9 @@ mod tests {
         assert!(json.contains("\"last_heard_secs_ago\": 0"), "status.json was: {json}");
         assert!(json.contains("\"heartbeat_interval_secs\": 60"), "status.json was: {json}");
         assert!(json.contains("\"unsent\": 0"), "status.json was: {json}");
+        assert!(json.contains("\"config\": null"), "status.json was: {json}");
+        assert!(json.contains("\"pings\": []"), "status.json was: {json}");
+        assert!(json.contains("\"reboot\": null"), "status.json was: {json}");
         assert!(
             json.contains(&format!("\"version\": \"{}\"", crate::version::VERSION)),
             "status.json was: {json}"

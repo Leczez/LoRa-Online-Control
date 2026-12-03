@@ -596,6 +596,17 @@ fn next_local_batch(buffer: &crate::punch_buffer::PunchBuffer, own_addr: u16, de
 /// a `SET_DEST` first, same as `SEND` already requires — this makes `CMD`
 /// consistent with the rest of the protocol instead of being the one
 /// exception that assumed direct reach.
+/// Sends one text frame straight to `to` and logs it like other sends.
+fn send_text_frame(radio: &mut dyn Radio, state: &crate::daemon_state::SharedState, to: u16, payload: &str) {
+    match radio.send(to, payload.as_bytes()) {
+        Ok(()) => log_event(state, format!("TX {} {}", to, payload)),
+        Err(e) => {
+            log::error!("send to {} failed: {}", to, e);
+            log_event(state, format!("ERR send: {}", e));
+        }
+    }
+}
+
 fn send_command_frame(
     radio: &mut dyn Radio, state: &crate::daemon_state::SharedState,
     dest: u16, target: u16, commander: u16, setting: Setting,
@@ -671,6 +682,8 @@ fn run_daemon_loop(
     let mut last_radio_check = Instant::now();
     let mut dest = dest;
     let mut pending_commands: Vec<PendingCommand> = Vec::new();
+    // Sequence number for pings this daemon originates.
+    let mut ping_seq: u16 = 0;
     let mut pending_punch: Option<PendingPunch> = None;
 
     loop {
@@ -753,6 +766,38 @@ fn run_daemon_loop(
                     },
                     _ => log::error!("NODETESTPUNCH expects <addr> <station> <card>: {:?}", rest),
                 }
+            } else if let Some(rest) = cmd.strip_prefix("CFGQUERY ") {
+                match rest.trim().parse::<u16>() {
+                    Ok(target) => send_text_frame(radio.as_mut(), &state, target, &Frame::ConfigQuery { target }.encode()),
+                    Err(_) => log::error!("CFGQUERY needs a node address: {:?}", rest),
+                }
+            } else if let Some(rest) = cmd.strip_prefix("STATQUERY ") {
+                match rest.trim().parse::<u16>() {
+                    Ok(target) => send_text_frame(radio.as_mut(), &state, target, &Frame::StatusQuery { target }.encode()),
+                    Err(_) => log::error!("STATQUERY needs a node address: {:?}", rest),
+                }
+            } else if let Some(rest) = cmd.strip_prefix("PING ") {
+                // "<hop>,<hop>,…": the stations after this one, target last.
+                let hops: Option<Vec<u16>> = rest.trim().split(',').map(|a| a.trim().parse().ok()).collect();
+                let path: Option<Vec<u16>> = hops.map(|h| std::iter::once(own_addr).chain(h).collect());
+                match path.and_then(|p| Frame::parse(&Frame::Ping { seq: 0, path: p, rssis: vec![] }.encode())) {
+                    Some(Frame::Ping { path, .. }) => {
+                        ping_seq = ping_seq.wrapping_add(1);
+                        let frame = Frame::Ping { seq: ping_seq, path: path.clone(), rssis: vec![] };
+                        state.lock().unwrap().ping_sent(path.clone(), ping_seq);
+                        send_text_frame(radio.as_mut(), &state, path[1], &frame.encode());
+                    }
+                    _ => log::error!("PING needs 1-4 hop addresses, e.g. 12 or 10,12: {:?}", rest),
+                }
+            } else if let Some(rest) = cmd.strip_prefix("REBOOT ") {
+                match rest.trim().parse::<u16>() {
+                    Ok(target) => {
+                        state.lock().unwrap().set_reboot(target, crate::daemon_state::RebootState::Requested);
+                        send_command_frame(radio.as_mut(), &state, dest, target, own_addr, Setting::Reboot);
+                        pending_commands.push(PendingCommand { target, setting: Setting::Reboot, sent_at: Instant::now(), attempts: 1 });
+                    }
+                    Err(_) => log::error!("REBOOT needs a node address: {:?}", rest),
+                }
             } else if let Some(rest) = cmd.strip_prefix("QUERYVERSION ") {
                 if let Ok(target) = rest.trim().parse::<u16>() {
                     // Fire-and-forget, unlike CMD's retry-tracked
@@ -834,6 +879,7 @@ fn run_daemon_loop(
             }
         }
 
+        state.lock().unwrap().expire_pings(std::time::SystemTime::now());
         pending_commands.retain_mut(|cmd| {
             if cmd.sent_at.elapsed() < CMD_RETRY_INTERVAL {
                 return true;
@@ -843,6 +889,9 @@ fn run_daemon_loop(
                 log_event(&state, format!("CMDERR {} {}", cmd.target, cmd.setting.encode()));
                 if matches!(cmd.setting, Setting::TestPunch { .. }) {
                     state.lock().unwrap().test_punch_event(cmd.target, crate::daemon_state::TestPunchEvent::Failed);
+                }
+                if cmd.setting == Setting::Reboot {
+                    state.lock().unwrap().set_reboot(cmd.target, crate::daemon_state::RebootState::NoAnswer);
                 }
                 return false;
             }
@@ -1068,9 +1117,25 @@ fn run_daemon_loop(
                     log::info!("RX from {}: {}{}", pkt.src_addr, payload, rssi_suffix);
                     if let Some(frame) = Frame::parse(&payload) {
                     match frame {
-                        // Queries, reports and pings: handled from Task 4 of the TUI/queries plan on.
-                        Frame::ConfigQuery { .. } | Frame::ConfigReport { .. } | Frame::StatusQuery { .. }
-                        | Frame::StatusReport { .. } | Frame::Ping { .. } | Frame::Pong { .. } => {}
+                        // Only nodes answer config/status queries.
+                        Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
+                        Frame::ConfigReport { origin, fields } => {
+                            state.lock().unwrap().record_config(origin, fields);
+                        }
+                        Frame::StatusReport { origin, battery, si_present, queue, uptime_s } => {
+                            state.lock().unwrap().record_status(origin, battery, si_present, queue, uptime_s);
+                        }
+                        ref ping @ (Frame::Ping { .. } | Frame::Pong { .. }) => {
+                            match crate::protocol::ping_action(ping, own_addr, pkt.src_addr, pkt.rssi) {
+                                crate::protocol::PingAction::Forward { to, frame } | crate::protocol::PingAction::Answer { to, frame } => {
+                                    send_text_frame(radio.as_mut(), &state, to, &frame.encode());
+                                }
+                                crate::protocol::PingAction::Done { seq, rssis, .. } => {
+                                    state.lock().unwrap().ping_done(seq, rssis);
+                                }
+                                crate::protocol::PingAction::Ignore => {}
+                            }
+                        }
                         Frame::Command { target, commander, setting } if target == own_addr => {
                             // Only HeartbeatIntervalSecs is actually
                             // applicable to this daemon itself — the
@@ -1124,6 +1189,9 @@ fn run_daemon_loop(
                                 if matches!(setting, Setting::TestPunch { .. }) {
                                     state.lock().unwrap().test_punch_event(origin, crate::daemon_state::TestPunchEvent::Acked);
                                 }
+                                if setting == Setting::Reboot {
+                                    state.lock().unwrap().set_reboot(origin, crate::daemon_state::RebootState::Acked);
+                                }
                             }
                         }
                         Frame::Ack { commander, .. } if relay => {
@@ -1158,6 +1226,17 @@ fn run_daemon_loop(
                             // it, exactly like battery/SI-master state
                             // already is from any overheard HB.
                             state.lock().unwrap().record_version(origin, version.clone());
+                            // A node announces its version when it boots — so
+                            // after a reboot command this is the proof it
+                            // restarted, even if its ack got lost. Stop
+                            // retrying, or the retry would reboot it again.
+                            let had = pending_commands.len();
+                            pending_commands.retain(|p| !(p.target == origin && p.setting == Setting::Reboot));
+                            if pending_commands.len() < had
+                                || state.lock().unwrap().nodes.get(&origin).and_then(|n| n.reboot).is_some_and(|(_, r)| r == crate::daemon_state::RebootState::Acked)
+                            {
+                                state.lock().unwrap().set_reboot(origin, crate::daemon_state::RebootState::Rebooted);
+                            }
                             log_event(&state, format!("VERSIONRX {} {}", origin, version));
 
                             // Doubles as this base station's answer to "is
@@ -2192,6 +2271,116 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(cmd_tx);
+    }
+
+    type Inbox = Arc<Mutex<std::collections::VecDeque<ReceivedPacket>>>;
+
+    /// Like FakeRadio, but the test can keep delivering packets after the
+    /// loop has started.
+    struct InboxRadio(Inbox);
+
+    impl Radio for InboxRadio {
+        fn send(&mut self, _dest: u16, _payload: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<ReceivedPacket>> {
+            Ok(self.0.lock().unwrap().pop_front())
+        }
+    }
+
+    /// Runs a real daemon loop whose radio first receives `incoming`; more
+    /// packets can be pushed into the returned inbox later.
+    fn run_loop_with(
+        own_addr: u16, incoming: Vec<ReceivedPacket>,
+    ) -> (std::sync::mpsc::Sender<String>, crate::daemon_state::SharedState, Inbox) {
+        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let inbox: Inbox = Arc::new(Mutex::new(incoming.into()));
+        let radio: Box<dyn Radio> = Box::new(InboxRadio(Arc::clone(&inbox)));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+        let (si_tx, si_rx) = std::sync::mpsc::channel();
+        let state = crate::daemon_state::new_shared();
+        let s = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _keep_si_open = si_tx;
+            let _ = run_daemon_loop(
+                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, relay: false },
+                cmd_rx, radio, si_rx, punch_buffer, s,
+            );
+        });
+        (cmd_tx, state, inbox)
+    }
+
+    fn wait_for_log(state: &crate::daemon_state::SharedState, pred: impl Fn(&str) -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if state.lock().unwrap().log.iter().any(|e| pred(&e.line)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never saw: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cfgquery_command_sends_frame() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("CFGQUERY 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 10 CFGQUERY 10", "CFGQUERY sent to 10");
+    }
+
+    #[test]
+    fn ping_command_sends_ping_to_first_hop() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("PING 10,12".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 10 PING 1 2,10,12 -", "PING to first hop");
+        assert_eq!(state.lock().unwrap().nodes[&12].pings[0].outcome, crate::daemon_state::PingOutcome::Pending);
+    }
+
+    #[test]
+    fn incoming_ping_for_me_as_relay_is_forwarded() {
+        let mut p = packet(1, "PING 4 1,2,12 -");
+        p.rssi = Some(-80);
+        let (_cmd_tx, state, _inbox) = run_loop_with(2, vec![p]);
+        wait_for_log(&state, |l| l == "TX 12 PING 4 1,2,12 -80", "PING forwarded to 12");
+    }
+
+    #[test]
+    fn incoming_cfg_and_stat_are_recorded() {
+        let cfg = "CFG 10 addr=10 dest=1 freq_hz=433920000 sf=11 bw_hz=125000 cr=5 sync_word=18 tx_power_dbm=10 hb_interval=60";
+        let (_cmd_tx, state, _inbox) = run_loop_with(1, vec![packet(10, cfg), packet(10, "STAT 10 bat=83/3990 si=1 queue=0 uptime=60")]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let g = state.lock().unwrap();
+            if g.nodes.get(&10).is_some_and(|n| n.config.is_some() && n.status.is_some()) {
+                break;
+            }
+            drop(g);
+            assert!(Instant::now() < deadline, "CFG/STAT never recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn version_report_completes_pending_reboot() {
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("REBOOT 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 reboot=1", "reboot command sent");
+        // The node restarts before its ack gets through, then announces itself.
+        inbox.lock().unwrap().push_back(packet(10, "VERSION 10 0.2.0+x"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let g = state.lock().unwrap();
+            if g.nodes.get(&10).and_then(|n| n.reboot.as_ref()).is_some_and(|r| r.1 == crate::daemon_state::RebootState::Rebooted) {
+                break;
+            }
+            drop(g);
+            assert!(Instant::now() < deadline, "reboot never marked rebooted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // No further reboot commands after the retry interval.
+        std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
+        let resends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 reboot=1").count();
+        assert_eq!(resends, 1, "the reboot must not be re-sent once the node announced itself");
     }
 
     /// SETCFG is the generic counterpart to CMD (see protocol.rs's module
