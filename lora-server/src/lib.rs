@@ -6,6 +6,7 @@ pub mod health;
 pub mod protocol;
 pub mod punch_buffer;
 pub mod pusher;
+pub mod settings;
 pub mod sportident;
 pub mod ui;
 pub mod version;

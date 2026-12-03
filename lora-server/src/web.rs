@@ -21,6 +21,7 @@ use crate::daemon_state::SharedState;
 use crate::health::RadioReady;
 use crate::punch_buffer::PunchBuffer;
 use crate::pusher::SharedPushStats;
+use crate::settings::SharedSettings;
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -80,6 +81,10 @@ struct StatusView {
     heartbeat_interval_secs: u64,
     /// Punches on their way to roc-server.
     push: PushView,
+    /// Nodes the dashboard expects to hear from (empty = not configured).
+    expected_nodes: Vec<u16>,
+    /// Card number test punches use; null = test punches refused.
+    test_card_id: Option<u32>,
 }
 
 #[derive(Serialize, Default)]
@@ -103,6 +108,7 @@ pub struct WebContext {
     pub punch_buffer: Option<Arc<PunchBuffer>>,
     pub push_stats: SharedPushStats,
     pub heartbeat_interval_secs: u64,
+    pub settings: SharedSettings,
 }
 
 fn unix_secs_ago(unix: i64) -> u64 {
@@ -173,6 +179,9 @@ fn build_status(ctx: &WebContext) -> StatusView {
         .as_ref()
         .map(|url| ureq::get(url).timeout(Duration::from_secs(2)).call().is_ok());
 
+    // One lock, taken before the struct literal: a guard created inside it
+    // would live to the end of the statement and deadlock a second lock.
+    let settings = ctx.settings.lock().unwrap().clone();
     StatusView {
         own_addr,
         version: crate::version::VERSION,
@@ -184,7 +193,30 @@ fn build_status(ctx: &WebContext) -> StatusView {
         started_secs_ago,
         heartbeat_interval_secs: ctx.heartbeat_interval_secs,
         push: build_push_view(ctx),
+        expected_nodes: settings.expected_nodes,
+        test_card_id: settings.test_card_id,
     }
+}
+
+/// Saves one operator setting, then applies it via `apply`, then sends the
+/// browser back to the page (303). Without a punch database the value is
+/// applied for this run only.
+fn save_setting(ctx: &WebContext, key: &str, value: &str, apply: impl FnOnce()) -> Response<std::io::Cursor<Vec<u8>>> {
+    if let Some(buffer) = &ctx.punch_buffer {
+        if let Err(e) = buffer.set_setting(key, value) {
+            log::error!("failed to save setting {key}: {e}");
+            return Response::from_string(format!("failed to save: {e}")).with_status_code(500);
+        }
+    }
+    apply();
+    log::info!("setting {key} changed to {value:?}");
+    redirect_home()
+}
+
+fn redirect_home() -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string("")
+        .with_status_code(303)
+        .with_header(Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap())
 }
 
 fn html_escape(s: &str) -> String {
@@ -389,6 +421,32 @@ as synthetic. See docs/protocols/lora_online_control_protocol.md.</p>
     )
 }
 
+/// Decodes one application/x-www-form-urlencoded value ('+' = space,
+/// %XX = byte). parse_form() leaves values raw; fields a person types
+/// freely (lists with commas and spaces) go through this.
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_form(body: &str) -> HashMap<&str, &str> {
     body.split('&').filter_map(|pair| pair.split_once('=')).collect()
 }
@@ -455,6 +513,31 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                                 Response::from_string("<html><body>Saved. <a href=\"/\">Back</a></body></html>").with_header(header)
                             }
                             None => Response::from_string("missing/empty competition_id").with_status_code(400),
+                        }
+                    }
+                    // Saved to the punch database first, then made live —
+                    // nothing changes if the value doesn't parse or the
+                    // save fails.
+                    (Method::Post, "/setexpectednodes") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        match crate::settings::parse_expected_nodes(&url_decode(form.get("expected_nodes").copied().unwrap_or(""))) {
+                            Ok(nodes) => save_setting(&ctx, crate::settings::KEY_EXPECTED_NODES, &crate::settings::format_expected_nodes(&nodes), || {
+                                ctx.settings.lock().unwrap().expected_nodes = nodes.clone();
+                            }),
+                            Err(e) => Response::from_string(e).with_status_code(400),
+                        }
+                    }
+                    (Method::Post, "/settestcard") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        match crate::settings::parse_test_card(&url_decode(form.get("test_card_id").copied().unwrap_or(""))) {
+                            Ok(card) => save_setting(&ctx, crate::settings::KEY_TEST_CARD_ID, &card.map(|c| c.to_string()).unwrap_or_default(), || {
+                                ctx.settings.lock().unwrap().test_card_id = card;
+                            }),
+                            Err(e) => Response::from_string(e).with_status_code(400),
                         }
                     }
                     (Method::Post, "/testpunch") => {
@@ -621,6 +704,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         punch_buffer: None,
         push_stats: Default::default(),
         heartbeat_interval_secs: 60,
+        settings: Default::default(),
     }
 }
 
@@ -639,6 +723,45 @@ mod tests {
     fn test_ctx(state: SharedState, radio_ready: RadioReady, cmd_tx: mpsc::Sender<String>) -> WebContext {
         test_context(10, state, radio_ready, cmd_tx)
     }
+    #[test]
+    fn test_set_expected_nodes_and_test_card_saved_and_shown() {
+        let state = crate::daemon_state::new_shared();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let listen = free_listen_addr();
+        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        spawn_server(listen.clone(), ctx);
+        let base = format!("http://{listen}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ureq::get(&format!("{base}/status.json")).call().is_err() {
+            assert!(std::time::Instant::now() < deadline, "server never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let no_redirect = ureq::AgentBuilder::new().redirects(0).build();
+        let ok = no_redirect.post(&format!("{base}/setexpectednodes")).send_form(&[("expected_nodes", "12, 10")]).unwrap();
+        assert_eq!(ok.status(), 303);
+        let bad = no_redirect.post(&format!("{base}/setexpectednodes")).send_form(&[("expected_nodes", "10 x")]);
+        match bad {
+            Err(ureq::Error::Status(400, resp)) => assert!(resp.into_string().unwrap().contains("x")),
+            other => panic!("expected 400, got {other:?}"),
+        }
+        no_redirect.post(&format!("{base}/settestcard")).send_form(&[("test_card_id", "511764")]).unwrap();
+        let json = ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["expected_nodes"], serde_json::json!([10, 12]));
+        assert_eq!(v["test_card_id"], serde_json::json!(511764));
+        assert_eq!(buffer.get_setting(crate::settings::KEY_EXPECTED_NODES).unwrap().as_deref(), Some("10, 12"));
+    }
+
+    #[test]
+    fn url_decode_handles_plus_percent_and_bad_escapes() {
+        assert_eq!(url_decode("10%2C+12"), "10, 12");
+        assert_eq!(url_decode("a%zz"), "a%zz");
+        assert_eq!(url_decode("50%"), "50%");
+        assert_eq!(url_decode("%C3%A5"), "å");
+    }
+
     /// Real spawn_server() against real HTTP requests: confirms node data
     /// recorded via daemon_state actually surfaces through /status.json,
     /// and that /testpunch really drives the command channel run_daemon_loop

@@ -137,4 +137,14 @@ pub struct Args {
     /// most of the other settings here.
     #[arg(long, env = "LORA_COMPETITION_ID")]
     pub competition_id: String,
+
+    /// Initial expected node addresses ("10,11,12") — only used until a
+    /// list is saved from the web page, which then wins (see settings.rs).
+    #[arg(long, env = "LORA_EXPECTED_NODES", default_value = "")]
+    pub expected_nodes: String,
+
+    /// Initial test card number — only used until one is saved from the
+    /// web page. Without one, test punches are refused.
+    #[arg(long, env = "LORA_TEST_CARD_ID")]
+    pub test_card_id: Option<u32>,
 }

@@ -328,6 +328,7 @@ fn run_spi(args: Args) -> Result<()> {
             punch_buffer: Some(Arc::clone(&punch_buffer)),
             push_stats,
             heartbeat_interval_secs: args.heartbeat_interval,
+            settings: Arc::new(Mutex::new(crate::settings::load(&punch_buffer, &args.expected_nodes, args.test_card_id))),
         },
     );
 

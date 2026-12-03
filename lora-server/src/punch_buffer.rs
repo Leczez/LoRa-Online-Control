@@ -43,6 +43,7 @@ impl PunchBuffer {
         // A buffer from before created_at existed: SQLite can't ADD COLUMN
         // with a non-constant default, so add it as 0 and stamp the old rows
         // with "now" (their real arrival time is unknown).
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
         let has_created_at: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('punches') WHERE name = 'created_at'")?
             .exists([])?;
@@ -128,6 +129,26 @@ impl PunchBuffer {
         Ok((n as usize, oldest))
     }
 
+    /// A saved operator setting (see settings.rs), or None if never set.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )?;
+        Ok(())
+    }
+
     pub fn mark_sent(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("UPDATE punches SET sent = 1 WHERE id = ?1", [id])?;
@@ -164,6 +185,16 @@ impl PunchBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_settings_roundtrip() {
+        let buffer = PunchBuffer::open(":memory:").unwrap();
+        assert_eq!(buffer.get_setting("expected_nodes").unwrap(), None);
+        buffer.set_setting("expected_nodes", "10,12").unwrap();
+        assert_eq!(buffer.get_setting("expected_nodes").unwrap().as_deref(), Some("10,12"));
+        buffer.set_setting("expected_nodes", "11").unwrap();
+        assert_eq!(buffer.get_setting("expected_nodes").unwrap().as_deref(), Some("11"));
+    }
 
     #[test]
     fn test_unsent_stats_counts_and_oldest() {
