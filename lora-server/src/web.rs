@@ -348,6 +348,27 @@ fn testpunch_fields(form: &HashMap<&str, &str>) -> Option<(u32, u8, u32)> {
     Some((card, station, time_s))
 }
 
+/// Daemon command for POST /ping: form `path` = the stations after this
+/// one, target last ("12", "10,12" or "10 12"), 1-4 hops.
+fn ping_command(form: &HashMap<&str, &str>) -> Result<String, String> {
+    let raw = url_decode(form.get("path").copied().unwrap_or(""));
+    let hops: Vec<&str> = raw.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
+    if hops.is_empty() || hops.len() > crate::protocol::MAX_PING_PATH - 1 {
+        return Err(format!("path needs 1-{} node addresses, e.g. 12 or 10,12", crate::protocol::MAX_PING_PATH - 1));
+    }
+    let addrs: Vec<u16> = hops.iter().map(|h| h.parse().map_err(|_| format!("not a node address: {h}"))).collect::<Result<_, _>>()?;
+    Ok(format!("PING {}", addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")))
+}
+
+/// Daemon command "<verb> <addr>" from form `addr`.
+fn addr_command(form: &HashMap<&str, &str>, verb: &str) -> Result<String, String> {
+    let addr: u16 = form
+        .get("addr")
+        .and_then(|a| a.trim().parse().ok())
+        .ok_or_else(|| "missing/invalid addr".to_string())?;
+    Ok(format!("{verb} {addr}"))
+}
+
 /// Decodes one application/x-www-form-urlencoded value ('+' = space,
 /// %XX = byte). parse_form() leaves values raw; fields a person types
 /// freely (lists with commas and spaces) go through this.
@@ -471,6 +492,25 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             Ok(card) => save_setting(&ctx, crate::settings::KEY_TEST_CARD_ID, &card.map(|c| c.to_string()).unwrap_or_default(), || {
                                 ctx.settings.lock().unwrap().test_card_id = card;
                             }),
+                            Err(e) => Response::from_string(e).with_status_code(400),
+                        }
+                    }
+                    // Node queries: answers show up in /status.json's nodes.
+                    (Method::Post, route @ ("/askconfig" | "/askstatus" | "/ping" | "/reboot")) => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        let cmd = match route {
+                            "/askconfig" => addr_command(&form, "CFGQUERY"),
+                            "/askstatus" => addr_command(&form, "STATQUERY"),
+                            "/reboot" => addr_command(&form, "REBOOT"),
+                            _ => ping_command(&form),
+                        };
+                        match cmd {
+                            Ok(cmd) => match cmd_tx.send(cmd) {
+                                Ok(()) => Response::from_string("ok"),
+                                Err(_) => command_channel_down(),
+                            },
                             Err(e) => Response::from_string(e).with_status_code(400),
                         }
                     }
@@ -670,6 +710,16 @@ mod tests {
         format!("127.0.0.1:{port}")
     }
 
+    /// Blocks until the test server answers, so the first request can't
+    /// race its startup (that made some tests fail now and then).
+    fn wait_up(listen: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ureq::get(&format!("http://{listen}/status.json")).call().is_err() {
+            assert!(std::time::Instant::now() < deadline, "server never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn test_ctx(state: SharedState, radio_ready: RadioReady, cmd_tx: mpsc::Sender<String>) -> WebContext {
         test_context(10, state, radio_ready, cmd_tx)
     }
@@ -797,6 +847,52 @@ mod tests {
         assert_eq!(buffer.get_setting(crate::settings::KEY_COMPETITION_ID).unwrap().as_deref(), Some("spring cup"));
     }
 
+    #[test]
+    fn ping_command_accepts_direct_and_via() {
+        assert_eq!(ping_command(&form(&[("path", "12")])), Ok("PING 12".to_string()));
+        assert_eq!(ping_command(&form(&[("path", "10%2C+12")])), Ok("PING 10,12".to_string()));
+        assert_eq!(ping_command(&form(&[("path", "10+12")])), Ok("PING 10,12".to_string()));
+    }
+
+    #[test]
+    fn ping_command_rejects_too_many_hops_and_garbage() {
+        assert!(ping_command(&form(&[("path", "1,2,3,4,5")])).is_err());
+        assert!(ping_command(&form(&[("path", "x")])).is_err());
+        assert!(ping_command(&form(&[("path", "")])).is_err());
+        assert!(ping_command(&form(&[])).is_err());
+    }
+
+    #[test]
+    fn addr_command_builds_and_rejects() {
+        assert_eq!(addr_command(&form(&[("addr", "10")]), "REBOOT"), Ok("REBOOT 10".to_string()));
+        assert!(addr_command(&form(&[("addr", "x")]), "CFGQUERY").is_err());
+        assert!(addr_command(&form(&[]), "STATQUERY").is_err());
+    }
+
+    #[test]
+    fn query_routes_reach_the_daemon() {
+        let state = crate::daemon_state::new_shared();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let listen = free_listen_addr();
+        spawn_server(listen.clone(), test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx));
+        let base = format!("http://{listen}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ureq::get(&format!("{base}/status.json")).call().is_err() {
+            assert!(std::time::Instant::now() < deadline, "server never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (route, body, want) in [
+            ("askconfig", "addr=10", "CFGQUERY 10"),
+            ("askstatus", "addr=10", "STATQUERY 10"),
+            ("ping", "path=10%2C12", "PING 10,12"),
+            ("reboot", "addr=10", "REBOOT 10"),
+        ] {
+            ureq::post(&format!("{base}/{route}")).send_string(body).unwrap();
+            assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), want);
+        }
+        assert!(matches!(ureq::post(&format!("{base}/ping")).send_string("path=x"), Err(ureq::Error::Status(400, _))));
+    }
+
     /// Real spawn_server() against real HTTP requests: confirms node data
     /// recorded via daemon_state actually surfaces through /status.json,
     /// and that /testpunch really drives the command channel run_daemon_loop
@@ -902,6 +998,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
         spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
+        wait_up(&listen);
 
         ureq::post(&format!("http://{listen}/setcfg")).send_string("target=10&setting=sf=11").unwrap();
         assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "SETCFG 10 sf=11");
@@ -922,6 +1019,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
         spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
+        wait_up(&listen);
 
         let resp = ureq::post(&format!("http://{listen}/sendbin")).send_string("0102ff").unwrap();
         assert_eq!(resp.status(), 200);
