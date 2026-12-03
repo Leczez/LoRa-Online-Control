@@ -326,7 +326,7 @@ fn redirect_home() -> Response<std::io::Cursor<Vec<u8>>> {
 const PAGE_HTML: &str = include_str!("page.html");
 
 /// "HH:MM:SS" or "H:MM" -> seconds since midnight.
-fn parse_hms(s: &str) -> Option<u32> {
+pub(crate) fn parse_hms(s: &str) -> Option<u32> {
     let parts: Vec<&str> = s.trim().split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return None;

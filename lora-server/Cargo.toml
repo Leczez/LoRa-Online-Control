@@ -8,6 +8,7 @@ edition = "2021"
 
 [dependencies]
 sx127x = { path = "../sx127x" }
+monitor-rules = { path = "../monitor-rules" }
 anyhow = "1"
 heapless = "0.8"
 # lora-tui's displayed log timestamps (ui.rs::timestamp) — std deliberately

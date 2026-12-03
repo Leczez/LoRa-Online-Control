@@ -911,6 +911,7 @@ dependencies = [
  "heapless",
  "libc",
  "log",
+ "monitor-rules",
  "ratatui",
  "rppal",
  "rusqlite",
