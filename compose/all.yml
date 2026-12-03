@@ -2,6 +2,7 @@
 # also has its own file here, for running it on its own:
 #   lora-server.yml   radio daemon (needs the Pi's SPI/GPIO)
 #   roc-server.yml    punch server for MEOS
+#   dashboard.yml     race monitoring page over both
 #
 # Kept in one folder on purpose: relative paths in an included file then
 # resolve the same way whether it's used alone or included (podman-compose
@@ -22,3 +23,4 @@ x-podman:
 include:
   - lora-server.yml
   - roc-server.yml
+  - dashboard.yml

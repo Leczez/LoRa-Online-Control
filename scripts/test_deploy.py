@@ -199,3 +199,30 @@ def test_compose_files_exist():
     for name in deploy.COMPOSE_FILES.values():
         assert (deploy.WORKSPACE_ROOT / "compose" / name).is_file()
     assert (deploy.WORKSPACE_ROOT / deploy.LORA_IMAGE_CONTEXT / "Containerfile").is_file()
+
+
+# ── Dashboard ──
+
+
+def test_validate_dashboard_env_requires_urls():
+    good = deploy.parse_env(deploy.DASHBOARD_ENV_TEMPLATE)
+    assert deploy.validate_dashboard_env(good) == ([], [])
+    missing = {k: v for k, v in good.items() if k != "DASHBOARD_LORA_URL"}
+    assert any("DASHBOARD_LORA_URL" in e for e in deploy.validate_dashboard_env(missing)[0])
+    bad = good | {"DASHBOARD_ROC_URL": "127.0.0.1:8080"}
+    assert any("DASHBOARD_ROC_URL" in e for e in deploy.validate_dashboard_env(bad)[0])
+    assert deploy.validate_dashboard_env(good | {"DASHBOARD_LISTEN": "nope"})[0]
+
+
+def test_plan_env_dashboard_template():
+    plan = deploy.plan_env(deploy.DASHBOARD_ENV, None, {})
+    assert plan.created and not plan.errors
+    assert plan.values["DASHBOARD_LORA_URL"] == "http://127.0.0.1:8082"
+    assert plan.values["DASHBOARD_ROC_URL"] == "http://127.0.0.1:8080"
+    assert plan.values["DASHBOARD_LISTEN"] == "0.0.0.0:8090"
+    assert "dashboard" in deploy.COMPOSE_FILES and "dashboard" in deploy.SYNC_PATHS
+
+
+def test_listen_port_for_dashboard_key():
+    assert deploy.listen_port({"DASHBOARD_LISTEN": "0.0.0.0:9000"}, default=8090, key="DASHBOARD_LISTEN") == 9000
+    assert deploy.listen_port({}, default=8090, key="DASHBOARD_LISTEN") == 8090

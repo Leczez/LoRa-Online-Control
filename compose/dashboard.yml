@@ -1,0 +1,34 @@
+# The race dashboard on its own: one page over lora-server and roc-server.
+# Reaches them by the URLs in /etc/dashboard/env, so it can run on any
+# machine that can reach both. compose/all.yml runs it with the others.
+#
+# Deployed by scripts/deploy.py, which validates /etc/dashboard/env first.
+# By hand, from the repo (or /opt/lora-online-control on the Pi):
+#   sudo env GIT_SHA=$(git describe --always --dirty=.dirty --abbrev=8) \
+#     podman-compose -f compose/dashboard.yml up -d --build
+name: lora-online-control
+
+x-podman:
+  in_pod: false
+
+services:
+  dashboard:
+    build:
+      # Builds from the repo root: dashboard is a Cargo workspace member.
+      context: ..
+      dockerfile: dashboard/Dockerfile
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: localhost/dashboard:latest
+    container_name: dashboard
+    init: true
+    restart: always
+    # Host networking: listens on the host's port 8090 directly and reaches
+    # services on the same machine at 127.0.0.1.
+    network_mode: host
+    # DASHBOARD_LORA_URL, DASHBOARD_ROC_URL (both required), DASHBOARD_LISTEN,
+    # thresholds. Override the path for a local test run.
+    env_file: ${DASHBOARD_ENV_FILE:-/etc/dashboard/env}
+    # Into the system journal: journalctl CONTAINER_NAME=dashboard
+    logging:
+      driver: journald

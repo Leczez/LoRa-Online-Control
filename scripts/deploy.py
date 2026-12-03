@@ -55,10 +55,12 @@ from pathlib import Path
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
 REMOTE_DIR = "/opt/lora-online-control"
-COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml", "all": "all.yml"}
+COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml", "dashboard": "dashboard.yml",
+                 "all": "all.yml"}
 # What the host needs from the repo: compose files, the lora-server image
 # context, and everything roc-server's Dockerfile builds from.
-SYNC_PATHS = ["Cargo.toml", "Cargo.lock", "VERSION", ".dockerignore", "compose", "sx127x", "lora-server", "roc-server"]
+SYNC_PATHS = ["Cargo.toml", "Cargo.lock", "VERSION", ".dockerignore", "compose", "sx127x", "lora-server", "roc-server",
+              "dashboard"]
 LORA_IMAGE_CONTEXT = "lora-server/container"
 LEGACY_LORA_UNIT = "/etc/systemd/system/lora-server.service"
 LEGACY_LORA_ENV = "/etc/lora-cli/env"
@@ -105,6 +107,8 @@ LORA_PUSH_TO=http://127.0.0.1:8080/punches
 # ROC_SERVER_COMPETITION_ID and MEOS's Online Input setting.
 # Changeable live from the web dashboard or lora-tui's /competitionid.
 LORA_COMPETITION_ID=your-competition-id
+# Optional: the race dashboard's address, linked from the status page.
+#LORA_DASHBOARD_URL=http://lora-base-station:8090
 """
 
 ROC_ENV_TEMPLATE = """\
@@ -118,6 +122,21 @@ ROC_SERVER_LORA_HEALTH_URL=http://127.0.0.1:8081/health
 # Input setting; only punches tagged with it are served. Use a fresh value
 # for every event.
 ROC_SERVER_COMPETITION_ID=your-competition-id
+# Optional: the race dashboard's address, linked from the status page.
+#ROC_SERVER_DASHBOARD_URL=http://lora-base-station:8090
+"""
+
+DASHBOARD_ENV_TEMPLATE = """\
+# Race dashboard configuration, read by its container (compose/dashboard.yml).
+# Change values with: scripts/deploy.py dashboard <host> --set KEY=VALUE
+DASHBOARD_LISTEN=0.0.0.0:8090
+# Where the dashboard reaches the two services. 127.0.0.1 when they run on
+# this same host.
+DASHBOARD_LORA_URL=http://127.0.0.1:8082
+DASHBOARD_ROC_URL=http://127.0.0.1:8080
+# Warning thresholds in seconds (defaults shown), e.g.:
+#DASHBOARD_NODE_WARN_SECS=150
+#DASHBOARD_NODE_ALARM_SECS=300
 """
 
 # Copies an old Docker roc-server's punch database into the podman volume.
@@ -292,6 +311,22 @@ def validate_roc_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
     return errors, []
 
 
+def validate_dashboard_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    listen = values.get("DASHBOARD_LISTEN")
+    if listen is not None:
+        m = LISTEN_RE.match(listen)
+        if not m or not 1 <= int(m[1]) <= 65535:
+            errors.append(f"DASHBOARD_LISTEN={listen} should be address:port, e.g. 0.0.0.0:8090")
+    for key in ("DASHBOARD_LORA_URL", "DASHBOARD_ROC_URL"):
+        url = values.get(key)
+        if not url:
+            errors.append(f"{key} is missing — where the dashboard reaches that service, e.g. http://127.0.0.1:8082")
+        elif not url.startswith(("http://", "https://")):
+            errors.append(f"{key}={url} should be an http:// URL")
+    return errors, []
+
+
 @dataclass(frozen=True)
 class EnvSpec:
     service: str
@@ -311,7 +346,11 @@ LORA_ENV = EnvSpec(
     validate_lora_env,
 )
 ROC_ENV = EnvSpec("roc-server", "/etc/roc-server/env", "ROC_SERVER_", ROC_ENV_TEMPLATE, (), validate_roc_env)
-ENV_SPECS = {s.service: s for s in (LORA_ENV, ROC_ENV)}
+DASHBOARD_ENV = EnvSpec(
+    "dashboard", "/etc/dashboard/env", "DASHBOARD_", DASHBOARD_ENV_TEMPLATE,
+    ("DASHBOARD_LORA_URL", "DASHBOARD_ROC_URL"), validate_dashboard_env,
+)
+ENV_SPECS = {s.service: s for s in (LORA_ENV, ROC_ENV, DASHBOARD_ENV)}
 
 
 @dataclass
@@ -377,8 +416,8 @@ def competition_id_mismatch(lora: dict[str, str] | None, roc: dict[str, str] | N
     return None
 
 
-def listen_port(values: dict[str, str], default: int = 8080) -> int:
-    m = LISTEN_RE.match(values.get("ROC_SERVER_LISTEN", ""))
+def listen_port(values: dict[str, str], default: int = 8080, key: str = "ROC_SERVER_LISTEN") -> int:
+    m = LISTEN_RE.match(values.get(key, ""))
     return int(m[1]) if m else default
 
 
@@ -602,6 +641,18 @@ def verify_roc_server(remote: Remote, port: int, timeout_s: int = 60) -> None:
                       f"check: ssh {remote.host} journalctl CONTAINER_NAME=roc-server")
 
 
+def verify_dashboard(remote: Remote, port: int, timeout_s: int = 60) -> None:
+    info("waiting for the dashboard's /api/status")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if remote.run(f"curl -fsS -o /dev/null http://127.0.0.1:{port}/api/status", check=False).returncode == 0:
+            info(f"dashboard is up on port {port}")
+            return
+        time.sleep(2)
+    raise DeployError(f"the dashboard didn't answer on :{port}/api/status within {timeout_s}s — "
+                      f"check: ssh {remote.host} journalctl CONTAINER_NAME=dashboard")
+
+
 def deploy(remote: Remote, what: str, plans: dict[str, EnvPlan], rust_target: str, sha: str) -> None:
     do_lora, do_roc = "lora-server" in plans, "roc-server" in plans
     compose_file = COMPOSE_FILES[what]
@@ -651,22 +702,25 @@ def deploy(remote: Remote, what: str, plans: dict[str, EnvPlan], rust_target: st
         verify_lora_server(remote, since, sha)
     if do_roc:
         verify_roc_server(remote, listen_port(plans["roc-server"].values))
+    if "dashboard" in plans:
+        verify_dashboard(remote, listen_port(plans["dashboard"].values, default=8090, key="DASHBOARD_LISTEN"))
 
 
 def main(argv: list[str] | None = None) -> int:
     # Keep stdout and stderr lines in order when piped (e.g. into a log).
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("what", choices=list(COMPOSE_FILES), help="which service(s); `all` = both on this host")
+    parser.add_argument("what", choices=list(COMPOSE_FILES), help="which service(s); `all` = all three on this host")
     parser.add_argument("host", help="ssh destination, e.g. lora-base-station or pi@raspberrypi.local")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="change a setting in /etc/lora-server/env (LORA_*) or /etc/roc-server/env "
-                             "(ROC_SERVER_*), repeatable, e.g. --set LORA_POWER=10")
+                        help="change a setting in /etc/lora-server/env (LORA_*), /etc/roc-server/env "
+                             "(ROC_SERVER_*) or /etc/dashboard/env (DASHBOARD_*), repeatable, "
+                             "e.g. --set LORA_POWER=10")
     parser.add_argument("--dry-run", action="store_true",
                         help="only read and validate the host's config and show what would change")
     args = parser.parse_args(argv)
 
-    services = ["lora-server", "roc-server"] if args.what == "all" else [args.what]
+    services = ["lora-server", "roc-server", "dashboard"] if args.what == "all" else [args.what]
     remote = Remote(args.host)
     try:
         sets = parse_sets(args.set, services)
@@ -697,6 +751,8 @@ def main(argv: list[str] | None = None) -> int:
             if lora_values.get("LORA_COMPETITION_ID", PLACEHOLDER_COMPETITION_ID) != PLACEHOLDER_COMPETITION_ID:
                 seed["ROC_SERVER_COMPETITION_ID"] = lora_values["LORA_COMPETITION_ID"]
             plans["roc-server"] = plan_env(ROC_ENV, existing["roc-server"], sets["roc-server"], seed)
+        if "dashboard" in services:
+            plans["dashboard"] = plan_env(DASHBOARD_ENV, existing["dashboard"], sets["dashboard"])
 
         errors = False
         for plan in plans.values():
