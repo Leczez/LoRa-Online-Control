@@ -87,6 +87,8 @@ struct StatusView {
     test_card_id: Option<u32>,
     /// The latest test punch commanded per node and how far it got.
     node_test_punches: Vec<NodeTestPunchView>,
+    /// The race dashboard's address, if configured.
+    dashboard_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +137,8 @@ pub struct WebContext {
     pub push_stats: SharedPushStats,
     pub heartbeat_interval_secs: u64,
     pub settings: SharedSettings,
+    /// The race dashboard's address, linked from the page (optional).
+    pub dashboard_url: Option<String>,
 }
 
 fn unix_secs_ago(unix: i64) -> u64 {
@@ -235,6 +239,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
         expected_nodes: settings.expected_nodes,
         test_card_id: settings.test_card_id,
         node_test_punches,
+        dashboard_url: ctx.dashboard_url.clone(),
     }
 }
 
@@ -259,206 +264,32 @@ fn redirect_home() -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap())
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+
+/// The status page: static, renders itself from /status.json (no full-page
+/// refresh, so a half-typed form survives).
+const PAGE_HTML: &str = include_str!("page.html");
+
+/// "HH:MM:SS" or "H:MM" -> seconds since midnight.
+fn parse_hms(s: &str) -> Option<u32> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let n: Vec<u32> = parts.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let (h, m, sec) = (n[0], n[1], n.get(2).copied().unwrap_or(0));
+    (h < 24 && m < 60 && sec < 60).then_some(h * 3600 + m * 60 + sec)
 }
 
-/// Shared look for this dashboard and roc-server's (see roc-server/src/
-/// main.rs's identical copy — no shared crate between the two binaries to
-/// hang a single definition off of). Kept as its own constant rather than
-/// inline in the format! template below because format! parses `{`/`}` in
-/// its *template* string as placeholders — a raw CSS block full of literal
-/// braces would need every one doubled if it were part of that string
-/// directly. A substituted argument's own contents (this constant) aren't
-/// re-parsed, so no escaping is needed here.
-const DASHBOARD_STYLE: &str = r#"<style>
-:root {
-  --bg: #f5f6f8; --card: #ffffff; --border: #e3e6eb;
-  --text: #1a1d23; --dim: #6b7280;
-  --accent: #2563eb; --good: #16a34a; --bad: #dc2626; --warn: #b45309;
-  --good-bg: #dcfce7; --bad-bg: #fee2e2; --warn-bg: #fef3c7;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0; padding: 2.5rem 1.5rem 4rem; background: var(--bg); color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  line-height: 1.5;
-}
-.wrap { max-width: 880px; margin: 0 auto; }
-h1 { font-size: 1.5rem; margin: 0 0 .2rem; letter-spacing: -0.01em; }
-.subtitle { color: var(--dim); font-size: .875rem; margin: 0 0 2rem; }
-h2 {
-  font-size: .78rem; text-transform: uppercase; letter-spacing: .06em;
-  color: var(--dim); margin: 2rem 0 .6rem; font-weight: 600;
-}
-h2 .note { text-transform: none; letter-spacing: 0; font-weight: 400; }
-.card {
-  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-  padding: 1rem 1.25rem; box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
-}
-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
-th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
-th {
-  font-size: .7rem; text-transform: uppercase; letter-spacing: .04em;
-  color: var(--dim); font-weight: 600; white-space: nowrap;
-}
-tr:last-child td { border-bottom: none; }
-td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.pill {
-  display: inline-block; padding: .15rem .55rem; border-radius: 999px;
-  font-size: .76rem; font-weight: 600; white-space: nowrap;
-}
-.pill-good { background: var(--good-bg); color: var(--good); }
-.pill-bad { background: var(--bad-bg); color: var(--bad); }
-.pill-warn { background: var(--warn-bg); color: var(--warn); }
-p.hint { color: var(--dim); font-size: .85rem; margin: 0 0 1rem; }
-form label { display: block; font-size: .85rem; margin-bottom: .65rem; }
-form input {
-  display: block; margin-top: .3rem; padding: .4rem .55rem; border: 1px solid var(--border);
-  border-radius: 6px; font-size: .9rem; width: 100%; max-width: 220px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-button {
-  background: var(--accent); color: #fff; border: none; padding: .5rem 1.1rem;
-  border-radius: 6px; font-size: .88rem; font-weight: 600; cursor: pointer; margin-top: .3rem;
-}
-button:hover { opacity: .9; }
-pre.log {
-  background: #0b1020; color: #d7dde8; padding: 1rem; border-radius: 10px;
-  font-size: .76rem; line-height: 1.6; overflow: auto; max-height: 440px; margin: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-</style>"#;
-
-fn pill(good: bool, text: &str) -> String {
-    format!("<span class=\"pill {}\">{}</span>", if good { "pill-good" } else { "pill-bad" }, text)
-}
-
-fn render_html(v: &StatusView) -> String {
-    let own_addr = v.own_addr;
-    let version = html_escape(v.version);
-    let competition_id = html_escape(&v.competition_id);
-    let radio_cell = if v.radio_ready {
-        pill(true, "ready")
-    } else {
-        pill(false, "lora module not found")
+/// (card, station, time_s) from a /testpunch form: time as `time_s`
+/// (lora-tui) or `time` = HH:MM[:SS] (the status page).
+fn testpunch_fields(form: &HashMap<&str, &str>) -> Option<(u32, u8, u32)> {
+    let card = form.get("card_id")?.trim().parse().ok()?;
+    let station = form.get("station")?.trim().parse().ok()?;
+    let time_s = match form.get("time_s") {
+        Some(t) => t.trim().parse().ok()?,
+        None => parse_hms(&url_decode(form.get("time")?))?,
     };
-    let roc_cell = match v.roc_reachable {
-        Some(true) => pill(true, "reachable"),
-        Some(false) => pill(false, "unreachable"),
-        None => "<span class=\"pill pill-warn\">not checked (--roc-health-url unset)</span>".to_string(),
-    };
-
-    let mut node_rows = String::new();
-    for n in &v.nodes {
-        let battery = match (n.battery_pct, n.battery_mv) {
-            (Some(pct), Some(mv)) => format!("{pct}% ({mv}mV)"),
-            _ => "-".to_string(),
-        };
-        let si_cell = match n.si_present {
-            Some(true) => pill(true, "connected"),
-            Some(false) => pill(false, "not connected"),
-            None => "-".to_string(),
-        };
-        node_rows.push_str(&format!(
-            "<tr><td class=\"mono\">{:#06x}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>\n",
-            n.addr,
-            n.last_heartbeat_secs_ago.map(|s| format!("{s}s ago")).unwrap_or_else(|| "-".to_string()),
-            battery,
-            si_cell,
-            n.last_punch_secs_ago.map(|s| format!("{s}s ago")).unwrap_or_else(|| "-".to_string()),
-            n.last_rssi.map(|r| format!("{r}dBm")).unwrap_or_else(|| "-".to_string()),
-            n.punch_count,
-            n.version.as_deref().map(html_escape).unwrap_or_else(|| "-".to_string()),
-        ));
-    }
-    if node_rows.is_empty() {
-        node_rows = "<tr><td colspan=\"8\">no nodes heard from yet</td></tr>\n".to_string();
-    }
-
-    let mut log_lines = String::new();
-    for entry in &v.log {
-        log_lines.push_str(&format!("[-{}s] {}\n", entry.secs_ago, html_escape(&entry.line)));
-    }
-    if log_lines.is_empty() {
-        log_lines = "(empty)".to_string();
-    }
-
-    format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="10">
-<title>lora-server status</title>
-{DASHBOARD_STYLE}
-</head>
-<body>
-<div class="wrap">
-<h1>lora-server</h1>
-<p class="subtitle">LoRa daemon status &amp; node health — this node: <span class="mono">{own_addr:#06x}</span> · <span class="mono">{version}</span></p>
-
-<h2>Status</h2>
-<div class="card">
-<table>
-<tr><th>Radio</th><td>{radio_cell}</td></tr>
-<tr><th>roc-server</th><td>{roc_cell}</td></tr>
-<tr><th>Competition</th><td class="mono">{competition_id}</td></tr>
-</table>
-</div>
-
-<h2>Competition ID</h2>
-<div class="card">
-<p class="hint">Sent with every punch pushed to roc-server, which rejects a mismatch
-against its own configured value — must equal whatever MEOS's Online Input dialog
-is configured with. Change this at the start of a new event; the previous
-event's punches (which roc-server keeps around) will never leak into a
-different competition ID's results. Takes effect immediately, no restart needed.</p>
-<form method="POST" action="/setcompetitionid">
-  <label>Competition ID <input type="text" name="competition_id" value="{competition_id}" required></label>
-  <button type="submit">Save</button>
-</form>
-</div>
-
-<h2>Nodes</h2>
-<div class="card">
-<table>
-<tr><th>Addr</th><th>Last heartbeat</th><th>Battery</th><th>SI master</th><th>Last punch</th><th>RSSI</th><th>Punches</th><th>Version</th></tr>
-{node_rows}
-</table>
-</div>
-
-<h2>Query node version</h2>
-<div class="card">
-<p class="hint">Asks a node to report its firmware version right now, rather than
-waiting for its next boot (nodes also report once, unprompted, on every boot —
-see the Version column above). Reply lands asynchronously; refresh to see it.</p>
-<form method="POST" action="/queryversion">
-  <label>Target address <input type="number" name="target" required></label>
-  <button type="submit">Query version</button>
-</form>
-</div>
-
-<h2>Send test punch</h2>
-<div class="card">
-<p class="hint">Recorded with source="test" — flows through the real send/retry/ack
-pipeline and on to roc-server/MEOS like a genuine punch, but stays tagged
-as synthetic. See docs/protocols/lora_online_control_protocol.md.</p>
-<form method="POST" action="/testpunch">
-  <label>Card ID <input type="number" name="card_id" required></label>
-  <label>Station <input type="number" name="station" required></label>
-  <label>Time (s since midnight) <input type="number" name="time_s" required></label>
-  <button type="submit">Send test punch</button>
-</form>
-</div>
-
-<h2>Packet log <span class="note">(newest first, auto-refreshes)</span></h2>
-<pre class="log">{log_lines}</pre>
-</div>
-</body>
-</html>"#
-    )
+    Some((card, station, time_s))
 }
 
 /// Decodes one application/x-www-form-urlencoded value ('+' = space,
@@ -532,9 +363,8 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         Response::from_string(body).with_header(header)
                     }
                     (Method::Get, "/") => {
-                        let v = build_status(&ctx);
                         let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
-                        Response::from_string(render_html(&v)).with_header(header)
+                        Response::from_string(PAGE_HTML).with_header(header)
                     }
                     // Runtime-changeable without a restart, unlike most of
                     // this daemon's other settings — see
@@ -599,8 +429,8 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
                         let form = parse_form(&body);
-                        match (form.get("card_id"), form.get("station"), form.get("time_s")) {
-                            (Some(c), Some(s), Some(t)) => {
+                        match testpunch_fields(&form) {
+                            Some((c, s, t)) => {
                                 match cmd_tx.send(format!("TESTPUNCH {} {} {}", c, s, t)) {
                                     Ok(()) => {
                                         let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
@@ -609,7 +439,7 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                                     Err(_) => command_channel_down(),
                                 }
                             }
-                            _ => Response::from_string("missing card_id/station/time_s").with_status_code(400),
+                            None => Response::from_string("missing/invalid card_id, station, or time_s/time").with_status_code(400),
                         }
                     }
                     // Raw text body, not form-encoded — a radio payload can
@@ -760,6 +590,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         push_stats: Default::default(),
         heartbeat_interval_secs: 60,
         settings: Default::default(),
+        dashboard_url: None,
     }
 }
 
@@ -848,6 +679,39 @@ mod tests {
         assert!(node_test_punch_command(&form(&[]), Some(1)).is_err());
     }
 
+    #[test]
+    fn parse_hms_accepts_hms_and_hm() {
+        assert_eq!(parse_hms("14:32:05"), Some(52325));
+        assert_eq!(parse_hms("7:05"), Some(25500));
+        assert_eq!(parse_hms("00:00:00"), Some(0));
+        assert_eq!(parse_hms(" 23:59:59 "), Some(86399));
+    }
+
+    #[test]
+    fn parse_hms_rejects_out_of_range() {
+        assert_eq!(parse_hms("24:00:00"), None);
+        assert_eq!(parse_hms("12:60:00"), None);
+        assert_eq!(parse_hms("12:00:60"), None);
+        assert_eq!(parse_hms(""), None);
+        assert_eq!(parse_hms("12"), None);
+        assert_eq!(parse_hms("a:b"), None);
+    }
+
+    #[test]
+    fn testpunch_form_accepts_time_field() {
+        assert_eq!(testpunch_fields(&form(&[("card_id", "1"), ("station", "31"), ("time", "14%3A32%3A05")])), Some((1, 31, 52325)));
+        assert_eq!(testpunch_fields(&form(&[("card_id", "1"), ("station", "31"), ("time_s", "100")])), Some((1, 31, 100)));
+        assert_eq!(testpunch_fields(&form(&[("card_id", "1"), ("station", "31")])), None);
+        assert_eq!(testpunch_fields(&form(&[("card_id", "x"), ("station", "31"), ("time_s", "1")])), None);
+    }
+
+    #[test]
+    fn page_is_static_and_does_not_meta_refresh() {
+        assert!(PAGE_HTML.contains("<title>lora-server</title>"));
+        assert!(!PAGE_HTML.contains("http-equiv=\"refresh\""));
+        assert!(PAGE_HTML.contains("/status.json"));
+    }
+
     /// Real spawn_server() against real HTTP requests: confirms node data
     /// recorded via daemon_state actually surfaces through /status.json,
     /// and that /testpunch really drives the command channel run_daemon_loop
@@ -888,10 +752,10 @@ mod tests {
         assert!(json.contains("\"version\": \"0.1.0+deadbeef\""), "status.json was: {json}");
 
         let html = ureq::get(&format!("http://{listen}/")).call().unwrap().into_string().unwrap();
-        assert!(html.contains("0x000a") || html.contains("0xa"), "HTML was: {html}");
-        assert!(html.contains("RX 10 -80 HB 77 3850"), "HTML was: {html}");
-        assert!(html.contains("connected"), "HTML was: {html}");
-        assert!(html.contains("0.1.0+deadbeef"), "HTML was: {html}");
+        // The page is static and renders node data from /status.json
+        // (asserted above), so here it just has to be the page.
+        assert_eq!(html, PAGE_HTML);
+        assert!(json.contains("RX 10 -80 HB 77 3850"), "status.json was: {json}");
 
         ureq::post(&format!("http://{listen}/testpunch"))
             .send_string("card_id=555&station=9&time_s=1234")

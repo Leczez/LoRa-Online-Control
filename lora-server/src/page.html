@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lora-server</title>
+<style>
+/* Same palette as the race dashboard (dashboard/assets/index.html). */
+:root {
+  --paper: #ffffff; --ground: #f2f4ef; --ink: #15191a; --muted: #59625f; --rule: #d5dbd4;
+  --course: #a4168f; --ok: #1f7a3a; --ok-bg: #e3f3e6; --warn: #8a5a00; --warn-bg: #fff1c9;
+  --alarm: #b3141d; --alarm-bg: #fde3e2; color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b2020; --ground: #121616; --ink: #eef2ef; --muted: #a2aca8; --rule: #323a39;
+    --course: #e566d4; --ok: #63d083; --ok-bg: #173323; --warn: #f3c04d; --warn-bg: #3a2f10;
+    --alarm: #ff7a74; --alarm-bg: #45191b; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums; }
+main { max-width: 760px; margin: 0 auto; padding: 16px 16px 48px; }
+header.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 1.15rem; margin: 0; }
+.sub { color: var(--muted); font-size: .85rem; }
+h2 { font-size: 1.05rem; margin: 28px 0 10px; }
+a { color: var(--course); }
+:focus-visible { outline: 3px solid var(--course); outline-offset: 2px; }
+.panel { background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; padding: 12px 14px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: .95rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.good { color: var(--ok); font-weight: 600; }
+.bad { color: var(--alarm); font-weight: 600; }
+.nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+.node-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+.node-name { font-weight: 700; font-size: 1.05rem; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+form.setting { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
+label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); gap: 2px; }
+input { font: inherit; padding: 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); min-height: 44px; min-width: 0; }
+input.wide { width: 14em; max-width: 100%; }
+input.narrow { width: 7em; }
+button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 14px; border: 1.5px solid var(--course); background: var(--paper); color: var(--course); cursor: pointer; min-height: 44px; }
+button.primary { background: var(--course); color: #fff; }
+button:disabled { border-color: var(--rule); color: var(--muted); cursor: not-allowed; }
+.hint { color: var(--muted); font-size: .88rem; margin: 6px 0 0; }
+details { margin-top: 4px; font-size: .88rem; color: var(--muted); }
+summary { cursor: pointer; }
+.msg { font-size: .9rem; margin: 6px 0 0; min-height: 1.3em; }
+.msg.ok { color: var(--ok); }
+.msg.err { color: var(--alarm); }
+.setting-block + .setting-block { border-top: 1px solid var(--rule); margin-top: 14px; padding-top: 14px; }
+.log { margin: 0; padding: 10px 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
+  font: .82rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>lora-server</h1>
+    <span class="sub" id="ident">Connecting…</span>
+  </header>
+  <p class="hint" id="dash-link-row" hidden><a id="dash-link" href="#">Open the race dashboard</a></p>
+
+  <h2>Status</h2>
+  <div class="panel"><dl class="facts" id="status"></dl></div>
+
+  <h2>Nodes</h2>
+  <div class="nodes" id="nodes"></div>
+  <p class="msg" id="node-msg" role="status"></p>
+
+  <h2>Settings</h2>
+  <div class="panel">
+    <div class="setting-block">
+      <form class="setting" data-action="/setcompetitionid">
+        <label>Competition ID <input class="wide" name="competition_id" required></label>
+        <button type="submit">Save</button>
+      </form>
+      <p class="hint">Must match roc-server and MeOS's Online Input. Change it at the start of each event.</p>
+      <details><summary>More</summary>Sent with every punch to roc-server, which rejects a mismatch. The previous
+        event's punches never reach a different competition ID. Takes effect immediately; resets to
+        LORA_COMPETITION_ID on restart.</details>
+      <p class="msg" role="status"></p>
+    </div>
+    <div class="setting-block">
+      <form class="setting" data-action="/setexpectednodes">
+        <label>Expected nodes <input class="wide" name="expected_nodes" placeholder="10, 11, 12" inputmode="numeric"></label>
+        <button type="submit">Save</button>
+      </form>
+      <p class="hint">The dashboard flags any of these that isn't heard. Leave empty to turn this off.</p>
+      <p class="msg" role="status"></p>
+    </div>
+    <div class="setting-block">
+      <form class="setting" data-action="/settestcard">
+        <label>Test card number <input class="narrow" name="test_card_id" inputmode="numeric"></label>
+        <button type="submit">Save</button>
+      </form>
+      <p class="hint">Used for every test punch. Pick a number no runner has: test punches reach MeOS.</p>
+      <p class="msg" role="status"></p>
+    </div>
+  </div>
+
+  <h2>Test punch from the base station</h2>
+  <div class="panel">
+    <form class="setting" data-action="/testpunch">
+      <label>Card <input class="narrow" name="card_id" required inputmode="numeric"></label>
+      <label>Control code <input class="narrow" name="station" required inputmode="numeric"></label>
+      <label>Time <input class="narrow" name="time" required placeholder="14:32:05"></label>
+      <button type="submit">Send test punch</button>
+    </form>
+    <p class="hint">Goes from here to roc-server and MeOS without using the radio. To test a node's radio
+      link too, use the button on its card above.</p>
+    <p class="msg" role="status"></p>
+  </div>
+
+  <h2>Packet log</h2>
+  <pre class="log" id="log"></pre>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let first = true;
+let last = null;
+
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) e.append(c);
+  return e;
+}
+const ago = (s) => s == null ? "never" : s < 120 ? s + " s ago" : s < 7200 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago";
+const now = () => new Date().toTimeString().slice(0, 8);
+
+async function post(action, body) {
+  const r = await fetch(action, { method: "POST", body: new URLSearchParams(body), redirect: "manual" });
+  // A 303 back to the page counts as success.
+  if (r.type === "opaqueredirect" || r.ok) return null;
+  return (await r.text()) || ("HTTP " + r.status);
+}
+
+document.querySelectorAll("form[data-action]").forEach((form) => {
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = form.parentElement.querySelector(".msg");
+    msg.className = "msg"; msg.textContent = "Sending…";
+    let err;
+    try { err = await post(form.dataset.action, new FormData(form)); } catch (x) { err = "lora-server not answering"; }
+    msg.className = "msg " + (err ? "err" : "ok");
+    msg.textContent = err ? err : "Saved " + now();
+    if (!err && form.dataset.action === "/testpunch") msg.textContent = "Sent " + now();
+    refresh();
+  });
+});
+
+async function nodeAction(action, body, text) {
+  const msg = $("node-msg");
+  let err;
+  try { err = await post(action, body); } catch (x) { err = "lora-server not answering"; }
+  msg.className = "msg " + (err ? "err" : "ok");
+  msg.textContent = err ? err : text;
+}
+
+function setIfIdle(name, value) {
+  const input = document.querySelector(`input[name="${name}"]`);
+  if (input && document.activeElement !== input && (first || input.value === "")) input.value = value ?? "";
+}
+
+function render(v) {
+  $("ident").textContent = "Node " + v.own_addr + ", version " + v.version;
+  if (v.dashboard_url) { $("dash-link").href = v.dashboard_url; $("dash-link-row").hidden = false; }
+  const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
+  $("status").replaceChildren(
+    ...fact("Radio", v.radio_ready ? "Ready" : "Not found", v.radio_ready ? "good" : "bad"),
+    ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
+      v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
+    ...fact("Competition", v.competition_id),
+    ...fact("Waiting for roc-server", v.push ? v.push.unsent + (v.push.unsent ? ", oldest " + ago(v.push.oldest_unsent_secs_ago) : "") : "–",
+      v.push && v.push.unsent && v.push.oldest_unsent_secs_ago > 60 ? "bad" : ""),
+  );
+
+  const nodes = v.nodes || [];
+  $("nodes").replaceChildren(...(nodes.length ? nodes.map((n) => el("article", { class: "panel" },
+    el("div", { class: "node-head" }, el("span", { class: "node-name" }, "Node " + n.addr),
+      el("span", { class: "sub" }, (v.expected_nodes || []).includes(n.addr) || !(v.expected_nodes || []).length ? "" : "not expected")),
+    el("dl", { class: "facts" },
+      ...fact("Heard", ago(n.last_heard_secs_ago ?? n.last_heartbeat_secs_ago)),
+      ...fact("Signal", n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
+      ...fact("Battery", n.battery_pct != null ? n.battery_pct + " %" : "–"),
+      ...fact("SI master", n.si_present == null ? "–" : n.si_present ? "Connected" : "Not connected"),
+      ...fact("Punches", n.punch_count + (n.last_punch_secs_ago != null ? ", last " + ago(n.last_punch_secs_ago) : "")),
+      ...fact("Version", n.version || "–")),
+    el("div", { class: "row" },
+      el("button", { disabled: v.test_card_id == null, title: v.test_card_id == null ? "Set a test card number first" : "",
+        onclick: () => nodeAction("/nodetestpunch", { addr: n.addr }, "Test punch requested from node " + n.addr + ".") }, "Send test punch"),
+      el("button", { onclick: () => nodeAction("/queryversion", { target: n.addr }, "Asked node " + n.addr + " for its version.") }, "Ask version")),
+  )) : [el("p", { class: "empty" }, "No nodes heard since lora-server started.")]));
+
+  setIfIdle("competition_id", v.competition_id);
+  setIfIdle("expected_nodes", (v.expected_nodes || []).join(", "));
+  setIfIdle("test_card_id", v.test_card_id);
+  setIfIdle("card_id", v.test_card_id);
+  setIfIdle("station", "");
+  const t = document.querySelector('input[name="time"]');
+  if (document.activeElement !== t && !t.dataset.touched) t.value = now();
+  first = false;
+
+  $("log").textContent = (v.log || []).map((l) => "[" + ago(l.secs_ago) + "] " + l.line).join("\n") || "Nothing yet.";
+}
+document.querySelector('input[name="time"]').addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
+
+async function refresh() {
+  try {
+    const r = await fetch("/status.json", { cache: "no-store" });
+    last = await r.json();
+    render(last);
+  } catch (e) {
+    $("ident").textContent = "lora-server not answering";
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
