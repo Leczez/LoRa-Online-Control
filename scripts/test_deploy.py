@@ -226,3 +226,15 @@ def test_plan_env_dashboard_template():
 def test_listen_port_for_dashboard_key():
     assert deploy.listen_port({"DASHBOARD_LISTEN": "0.0.0.0:9000"}, default=8090, key="DASHBOARD_LISTEN") == 9000
     assert deploy.listen_port({}, default=8090, key="DASHBOARD_LISTEN") == 8090
+
+
+def test_compose_build_uses_host_network():
+    # A running Docker daemon on the host drops forwarded traffic from
+    # podman's build bridge (no DNS inside the build), so builds use the
+    # host's network directly.
+    build = deploy.compose_command("all.yml", "build", "abc123")
+    assert "--podman-build-args=--network=host" in build
+    assert build.endswith("-f all.yml build")
+    up = deploy.compose_command("all.yml", "up -d --no-build --force-recreate", "abc123")
+    assert "--podman-build-args" not in up
+    assert "GIT_SHA=abc123" in up

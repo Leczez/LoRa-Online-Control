@@ -598,11 +598,20 @@ def write_env(remote: Remote, plan: EnvPlan) -> None:
     info(f"wrote {path}" + ("" if plan.created else f" (previous version saved as {path}.bak-{stamp})"))
 
 
-def compose(remote: Remote, compose_file: str, args: str, sha: str) -> None:
+def compose_command(compose_file: str, args: str, sha: str) -> str:
     # podman-compose 1.3 changes into the compose file's folder and then opens
     # the file by the name it was given — so run from that folder.
-    remote.sudo(f"cd {REMOTE_DIR}/compose && env GIT_SHA={shlex.quote(sha)} podman-compose -f {compose_file} {args}",
-                stream=True)
+    # Builds use the host's network: a Docker daemon on the same host sets
+    # the FORWARD policy to DROP, which silently blocks podman's build
+    # bridge (apt-get in the Dockerfile then can't resolve anything). The
+    # running containers already use host networking, so only builds need it.
+    build_net = "--podman-build-args=--network=host " if args.split()[0] == "build" else ""
+    return (f"cd {REMOTE_DIR}/compose && env GIT_SHA={shlex.quote(sha)} "
+            f"podman-compose {build_net}-f {compose_file} {args}")
+
+
+def compose(remote: Remote, compose_file: str, args: str, sha: str) -> None:
+    remote.sudo(compose_command(compose_file, args, sha), stream=True)
 
 
 def verify_lora_server(remote: Remote, since_epoch: str, sha: str, timeout_s: int = 40) -> None:
