@@ -125,6 +125,17 @@ pub trait Radio: Send {
     fn set_dest(&mut self, _dest: u16) -> Result<()> { Ok(()) }
     fn poll_status(&mut self) -> Vec<StatusEvent> { Vec::new() }
 
+    /// The attached lora-server's latest `/status.json` and when it was
+    /// fetched (kept, with its old time, while lora-server isn't answering).
+    /// None for direct radio backends, which have no lora-server.
+    fn snapshot(&self) -> Option<(serde_json::Value, Instant)> { None }
+
+    /// POSTs a form to one of lora-server's routes (e.g. /settestcard) and
+    /// returns its reply, or an error carrying lora-server's message.
+    fn post_form(&self, route: &str, _form: &[(&str, &str)]) -> Result<String> {
+        Err(anyhow::anyhow!("{} needs lora-tui attached to lora-server", route))
+    }
+
     /// Ask the node at `target` to change its heartbeat interval, as
     /// `commander` (this node's own address). Direct hardware backends send
     /// this as a single, untracked frame — a human watching the TUI can
@@ -1407,45 +1418,62 @@ struct HttpRadio {
     own_addr: u16,
     events: std::sync::mpsc::Receiver<ReceivedPacket>,
     status_events: std::sync::mpsc::Receiver<StatusEvent>,
+    /// The latest /status.json and when it arrived — see Radio::snapshot.
+    snapshot: Arc<Mutex<Option<(serde_json::Value, Instant)>>>,
 }
 
 impl HttpRadio {
     fn new(base_url: String) -> Result<Self> {
         let status_url = format!("{}/status.json", base_url);
-        let initial: HttpStatusResponse = ureq::get(&status_url)
+        let initial_value: serde_json::Value = ureq::get(&status_url)
             .call()
             .map_err(|e| anyhow::anyhow!("cannot reach lora-server at {}: {}", base_url, e))?
             .into_json()
             .map_err(|e| anyhow::anyhow!("bad /status.json from {}: {}", base_url, e))?;
+        let initial: HttpStatusResponse = serde_json::from_value(initial_value.clone())
+            .map_err(|e| anyhow::anyhow!("bad /status.json from {}: {}", base_url, e))?;
 
-        // log is newest-first (see web.rs::build_status) — start from the
-        // highest seq already present so a freshly attached client doesn't
-        // replay the whole history, only ever showing live traffic from the
-        // point it attaches (see app.rs's NodeStatus doc comment).
-        let mut last_seq = initial.log.first().map(|e| e.seq).unwrap_or(0);
+        // Start from seq 0 so the first poll replays the history lora-server
+        // still holds: lora-tui shows recent traffic and node health right
+        // away instead of an empty screen until the next heartbeat.
+        let mut last_seq = 0;
         let own_addr = initial.own_addr;
+        let snapshot = Arc::new(Mutex::new(Some((initial_value, Instant::now()))));
+        let snapshot_for_thread = Arc::clone(&snapshot);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let (status_tx, status_rx) = std::sync::mpsc::channel();
         let poll_url = status_url.clone();
 
+        let mut first = true;
         std::thread::spawn(move || loop {
-            std::thread::sleep(HTTP_POLL_INTERVAL);
+            if !first {
+                std::thread::sleep(HTTP_POLL_INTERVAL);
+            }
+            first = false;
 
-            let resp = match ureq::get(&poll_url).call() {
+            let resp = match ureq::get(&poll_url).timeout(Duration::from_secs(3)).call() {
                 Ok(r) => r,
                 Err(e) => {
                     log::warn!("status poll of {} failed: {}", poll_url, e);
                     continue;
                 }
             };
-            let parsed: HttpStatusResponse = match resp.into_json() {
+            let value: serde_json::Value = match resp.into_json() {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("bad /status.json from {}: {}", poll_url, e);
+                    continue;
+                }
+            };
+            let parsed: HttpStatusResponse = match serde_json::from_value(value.clone()) {
                 Ok(p) => p,
                 Err(e) => {
                     log::warn!("bad /status.json from {}: {}", poll_url, e);
                     continue;
                 }
             };
+            *snapshot_for_thread.lock().unwrap() = Some((value, Instant::now()));
 
             let mut new_entries: Vec<&HttpLogLine> = parsed.log.iter().filter(|e| e.seq > last_seq).collect();
             if new_entries.is_empty() {
@@ -1467,7 +1495,7 @@ impl HttpRadio {
             last_seq = new_entries.last().unwrap().seq;
         });
 
-        Ok(Self { base_url, own_addr, events: rx, status_events: status_rx })
+        Ok(Self { base_url, own_addr, events: rx, status_events: status_rx, snapshot })
     }
 }
 
@@ -1501,6 +1529,24 @@ impl Radio for HttpRadio {
 
     fn poll_status(&mut self) -> Vec<StatusEvent> {
         self.status_events.try_iter().collect()
+    }
+
+    fn snapshot(&self) -> Option<(serde_json::Value, Instant)> {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    fn post_form(&self, route: &str, form: &[(&str, &str)]) -> Result<String> {
+        match ureq::post(&format!("{}{}", self.base_url, route)).timeout(Duration::from_secs(5)).send_form(form) {
+            Ok(r) => Ok(r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => {
+                drop(r);
+                Ok(String::new())
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                Err(anyhow::anyhow!("{} ({}): {}", route, code, r.into_string().unwrap_or_default().trim()))
+            }
+            Err(e) => Err(anyhow::anyhow!("{}: lora-server not answering: {}", route, e)),
+        }
     }
 
     fn send_command(&mut self, _commander: u16, target: u16, heartbeat_interval_secs: u32) -> Result<()> {
@@ -1771,6 +1817,58 @@ mod tests {
 
         let cmd = cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(cmd, "CMD 5 30");
+    }
+
+    #[test]
+    fn http_radio_snapshot_has_nodes() {
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().record_heartbeat(10, Some((80, 3900)), Some(true), Some(-70));
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<String>();
+        let listen = free_test_listen_addr();
+        crate::web::spawn_server(listen.clone(), crate::web::test_context(5, Arc::clone(&state), Arc::new(std::sync::atomic::AtomicBool::new(true)), cmd_tx));
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+
+        let radio = HttpRadio::new(base_url).unwrap();
+        let (snap, _at) = radio.snapshot().expect("a snapshot right after attach");
+        assert_eq!(snap["nodes"][0]["addr"], 10);
+        assert_eq!(snap["nodes"][0]["last_rssi"], -70);
+    }
+
+    #[test]
+    fn http_radio_replays_existing_log_on_attach() {
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().push_log("HBRX 5 77 3900 1".to_string());
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<String>();
+        let listen = free_test_listen_addr();
+        crate::web::spawn_server(listen.clone(), crate::web::test_context(5, Arc::clone(&state), Arc::new(std::sync::atomic::AtomicBool::new(true)), cmd_tx));
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+
+        let mut radio = HttpRadio::new(base_url).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if radio.poll_status().iter().any(|e| matches!(e, StatusEvent::HeartbeatRx { node: 5, .. })) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the heartbeat logged before attach was never replayed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn http_radio_post_form_returns_server_error_text() {
+        let state = crate::daemon_state::new_shared();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<String>();
+        let listen = free_test_listen_addr();
+        crate::web::spawn_server(listen.clone(), crate::web::test_context(5, state, Arc::new(std::sync::atomic::AtomicBool::new(true)), cmd_tx));
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+
+        let radio = HttpRadio::new(base_url).unwrap();
+        let err = radio.post_form("/settestcard", &[("test_card_id", "x")]).unwrap_err().to_string();
+        assert!(err.contains("not a card number"), "{err}");
+        assert!(radio.post_form("/settestcard", &[("test_card_id", "511764")]).is_ok());
     }
 
     /// Confirms the other half of HttpRadio: log lines pushed into

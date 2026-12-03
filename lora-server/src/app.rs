@@ -106,6 +106,9 @@ pub struct App {
     pub scroll_offset: usize,
     pub nodes: HashMap<u16, NodeStatus>,
     port_info: String,
+    /// lora-server's latest /status.json and when it arrived (attached mode
+    /// only) — what the status line, node table and details are drawn from.
+    pub snapshot: Option<(serde_json::Value, std::time::Instant)>,
 }
 
 impl App {
@@ -119,6 +122,7 @@ impl App {
             scroll_offset: 0,
             nodes: HashMap::new(),
             port_info,
+            snapshot: None,
         }
     }
 

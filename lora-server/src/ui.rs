@@ -351,6 +351,7 @@ pub fn run_app(
     // terminal-restore step below, instead of leaving the shell in raw/alt-screen mode.
     let result: anyhow::Result<()> = (|| {
     loop {
+        app.snapshot = radio.snapshot();
         terminal.draw(|f| render(f, &app))?;
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
