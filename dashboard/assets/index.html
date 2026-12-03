@@ -191,6 +191,18 @@ function ago(s) {
   if (s < 7200) return Math.floor(s / 60) + " min ago";
   return Math.floor(s / 3600) + " h ago";
 }
+// The service URLs are what the dashboard server uses to reach them —
+// usually 127.0.0.1 on the base station. A browser on a phone needs the
+// base station's own address instead, i.e. the host this page came from.
+function browserUrl(u) {
+  try {
+    const url = new URL(u);
+    if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname)) url.hostname = location.hostname;
+    return url.href;
+  } catch (e) {
+    return u;
+  }
+}
 function clock(t) {
   const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
   return [h, m, s].map((n) => String(n).padStart(2, "0")).join(":");
@@ -217,8 +229,8 @@ function render() {
   $("updated").textContent = dashboardDown
     ? "Dashboard not answering — showing the last data"
     : "Updated " + new Date(last.fetched_at * 1000).toLocaleTimeString();
-  $("lora-link").href = last.lora_url;
-  $("roc-link").href = last.roc_url;
+  $("lora-link").href = browserUrl(last.lora_url);
+  $("roc-link").href = browserUrl(last.roc_url);
   renderBanner();
   renderNodes();
   renderCourse();
@@ -260,7 +272,7 @@ function renderNodes() {
   if (addrs.length === 0) {
     $("nodes").replaceChildren(el("div", { class: "empty" },
       "No nodes heard yet. Add the nodes you expect on the ",
-      el("a", { href: last.lora_url }, "lora-server page"), " so a missing one shows up here."));
+      el("a", { href: browserUrl(last.lora_url) }, "lora-server page"), " so a missing one shows up here."));
     return;
   }
   // Don't rebuild a card whose test-punch form is being typed in.
