@@ -19,6 +19,9 @@ use tiny_http::{Header, Method, Response, Server};
 use crate::backend::SharedCompetitionId;
 use crate::daemon_state::SharedState;
 use crate::health::RadioReady;
+use crate::punch_buffer::PunchBuffer;
+use crate::pusher::SharedPushStats;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 struct NodeView {
@@ -31,6 +34,8 @@ struct NodeView {
     si_present: Option<bool>,
     last_punch_secs_ago: Option<u64>,
     last_rssi: Option<i16>,
+    /// Heartbeat or punch, whichever is newer.
+    last_heard_secs_ago: Option<u64>,
     punch_count: u64,
     /// See daemon_state::NodeStatus::version — null until this node has
     /// reported at least once (boot announcement or a /queryversion reply).
@@ -67,6 +72,62 @@ struct StatusView {
     roc_reachable: Option<bool>,
     nodes: Vec<NodeView>,
     log: Vec<LogLineView>,
+    /// Seconds since this daemon started (the dashboard's grace period for
+    /// expected nodes not heard yet).
+    started_secs_ago: u64,
+    /// The heartbeat interval nodes are expected to keep (this daemon's own
+    /// configured value).
+    heartbeat_interval_secs: u64,
+    /// Punches on their way to roc-server.
+    push: PushView,
+}
+
+#[derive(Serialize, Default)]
+struct PushView {
+    unsent: usize,
+    oldest_unsent_secs_ago: Option<u64>,
+    last_push_ok_secs_ago: Option<u64>,
+    last_push_error: Option<String>,
+    last_push_error_secs_ago: Option<u64>,
+}
+
+/// Everything the web server needs from the daemon.
+pub struct WebContext {
+    pub own_addr: u16,
+    pub state: SharedState,
+    pub radio_ready: RadioReady,
+    pub roc_health_url: Option<String>,
+    pub cmd_tx: Sender<String>,
+    pub competition_id: SharedCompetitionId,
+    /// None when the daemon runs without a punch buffer (tests).
+    pub punch_buffer: Option<Arc<PunchBuffer>>,
+    pub push_stats: SharedPushStats,
+    pub heartbeat_interval_secs: u64,
+}
+
+fn unix_secs_ago(unix: i64) -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    (now - unix).max(0) as u64
+}
+
+fn build_push_view(ctx: &WebContext) -> PushView {
+    let mut v = PushView::default();
+    if let Some(buffer) = &ctx.punch_buffer {
+        match buffer.unsent_stats() {
+            Ok((n, oldest)) => {
+                v.unsent = n;
+                v.oldest_unsent_secs_ago = oldest.map(unix_secs_ago);
+            }
+            Err(e) => log::error!("failed to read punch buffer stats: {}", e),
+        }
+    }
+    let stats = ctx.push_stats.lock().unwrap().clone();
+    v.last_push_ok_secs_ago = stats.last_ok.map(secs_ago);
+    if let Some((at, err)) = stats.last_error {
+        v.last_push_error_secs_ago = Some(secs_ago(at));
+        v.last_push_error = Some(err);
+    }
+    v
 }
 
 fn secs_ago(t: SystemTime) -> u64 {
@@ -77,11 +138,11 @@ fn secs_ago(t: SystemTime) -> u64 {
 /// background checker thread's state here too — avoids two different
 /// notions of "reachable" needing to agree, at the cost of a sub-second
 /// HTTP round trip per dashboard load.
-fn build_status(
-    own_addr: u16, state: &SharedState, radio_ready: &RadioReady, roc_health_url: &Option<String>,
-    competition_id: &SharedCompetitionId,
-) -> StatusView {
+fn build_status(ctx: &WebContext) -> StatusView {
+    let WebContext { own_addr, state, radio_ready, roc_health_url, competition_id, .. } = ctx;
+    let own_addr = *own_addr;
     let guard = state.lock().unwrap();
+    let started_secs_ago = secs_ago(guard.started);
     let mut nodes: Vec<NodeView> = guard
         .nodes
         .iter()
@@ -93,6 +154,7 @@ fn build_status(
             si_present: s.si_present,
             last_punch_secs_ago: s.last_punch.map(secs_ago),
             last_rssi: s.last_rssi,
+            last_heard_secs_ago: s.last_heard().map(secs_ago),
             version: s.version.clone(),
             punch_count: s.punch_count,
         })
@@ -119,6 +181,9 @@ fn build_status(
         roc_reachable,
         nodes,
         log,
+        started_secs_ago,
+        heartbeat_interval_secs: ctx.heartbeat_interval_secs,
+        push: build_push_view(ctx),
     }
 }
 
@@ -341,10 +406,9 @@ fn command_channel_down() -> Response<std::io::Cursor<Vec<u8>>> {
 /// whatever `--roc-health-url` was configured with (may be the same value
 /// health::spawn_checker already uses) — `None` means "don't check,
 /// roc-server reachability just won't be shown."
-pub fn spawn_server(
-    listen: String, own_addr: u16, state: SharedState, radio_ready: RadioReady, roc_health_url: Option<String>,
-    cmd_tx: Sender<String>, competition_id: SharedCompetitionId,
-) {
+pub fn spawn_server(listen: String, ctx: WebContext) {
+    let cmd_tx = ctx.cmd_tx.clone();
+    let competition_id = Arc::clone(&ctx.competition_id);
     std::thread::Builder::new()
         .name("web-server".into())
         .spawn(move || {
@@ -364,13 +428,13 @@ pub fn spawn_server(
 
                 let response = match (&method, path.as_str()) {
                     (Method::Get, "/status.json") => {
-                        let v = build_status(own_addr, &state, &radio_ready, &roc_health_url, &competition_id);
+                        let v = build_status(&ctx);
                         let body = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string());
                         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                         Response::from_string(body).with_header(header)
                     }
                     (Method::Get, "/") => {
-                        let v = build_status(own_addr, &state, &radio_ready, &roc_health_url, &competition_id);
+                        let v = build_status(&ctx);
                         let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
                         Response::from_string(render_html(&v)).with_header(header)
                     }
@@ -543,6 +607,23 @@ pub fn spawn_server(
         .expect("failed to spawn web dashboard thread");
 }
 
+/// A WebContext with no punch buffer and competition ID "evt-1", for tests
+/// here and in backend.rs.
+#[cfg(test)]
+pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: RadioReady, cmd_tx: Sender<String>) -> WebContext {
+    WebContext {
+        own_addr,
+        state,
+        radio_ready,
+        roc_health_url: None,
+        cmd_tx,
+        competition_id: Arc::new(std::sync::Mutex::new("evt-1".to_string())),
+        punch_buffer: None,
+        push_stats: Default::default(),
+        heartbeat_interval_secs: 60,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +636,9 @@ mod tests {
         format!("127.0.0.1:{port}")
     }
 
+    fn test_ctx(state: SharedState, radio_ready: RadioReady, cmd_tx: mpsc::Sender<String>) -> WebContext {
+        test_context(10, state, radio_ready, cmd_tx)
+    }
     /// Real spawn_server() against real HTTP requests: confirms node data
     /// recorded via daemon_state actually surfaces through /status.json,
     /// and that /testpunch really drives the command channel run_daemon_loop
@@ -562,7 +646,7 @@ mod tests {
     #[test]
     fn test_status_json_and_testpunch_against_real_server() {
         let state = crate::daemon_state::new_shared();
-        state.lock().unwrap().record_heartbeat(10, Some((77, 3850)), Some(true));
+        state.lock().unwrap().record_heartbeat(10, Some((77, 3850)), Some(true), Some(-72));
         state.lock().unwrap().record_version(10, "0.1.0+deadbeef".to_string());
         state.lock().unwrap().push_log("RX 10 -80 HB 77 3850".to_string());
 
@@ -570,7 +654,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
 
-        spawn_server(listen.clone(), 10, Arc::clone(&state), radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(Arc::clone(&state), radio_ready, cmd_tx));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let json = loop {
@@ -584,6 +668,10 @@ mod tests {
         assert!(json.contains("\"battery_pct\": 77"), "status.json was: {json}");
         assert!(json.contains("\"si_present\": true"), "status.json was: {json}");
         assert!(json.contains("\"radio_ready\": true"), "status.json was: {json}");
+        assert!(json.contains("\"last_rssi\": -72"), "status.json was: {json}");
+        assert!(json.contains("\"last_heard_secs_ago\": 0"), "status.json was: {json}");
+        assert!(json.contains("\"heartbeat_interval_secs\": 60"), "status.json was: {json}");
+        assert!(json.contains("\"unsent\": 0"), "status.json was: {json}");
         assert!(
             json.contains(&format!("\"version\": \"{}\"", crate::version::VERSION)),
             "status.json was: {json}"
@@ -617,7 +705,7 @@ mod tests {
         let radio_ready = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        spawn_server(listen.clone(), 10, Arc::clone(&state), radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(Arc::clone(&state), radio_ready, cmd_tx));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let json = loop {
@@ -652,7 +740,7 @@ mod tests {
         let radio_ready = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        spawn_server(listen.clone(), 10, state, radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
 
         ureq::post(&format!("http://{listen}/setcfg")).send_string("target=10&setting=sf=11").unwrap();
         assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "SETCFG 10 sf=11");
@@ -672,7 +760,7 @@ mod tests {
         let radio_ready = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        spawn_server(listen.clone(), 10, state, radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
 
         let resp = ureq::post(&format!("http://{listen}/sendbin")).send_string("0102ff").unwrap();
         assert_eq!(resp.status(), 200);
@@ -697,7 +785,9 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
         let competition_id = Arc::new(std::sync::Mutex::new("evt-1".to_string()));
-        spawn_server(listen.clone(), 10, state, radio_ready, None, cmd_tx, Arc::clone(&competition_id));
+        let mut ctx = test_ctx(state, radio_ready, cmd_tx);
+        ctx.competition_id = Arc::clone(&competition_id);
+        spawn_server(listen.clone(), ctx);
         let base_url = format!("http://{listen}");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -729,7 +819,7 @@ mod tests {
         let radio_ready = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        spawn_server(listen.clone(), 10, state, radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -758,7 +848,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         drop(cmd_rx); // simulates the daemon loop having died
         let listen = free_listen_addr();
-        spawn_server(listen.clone(), 10, state, radio_ready, None, cmd_tx, Arc::new(std::sync::Mutex::new("evt-1".to_string())));
+        spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {

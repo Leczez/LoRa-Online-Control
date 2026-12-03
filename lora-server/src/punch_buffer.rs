@@ -36,9 +36,22 @@ impl PunchBuffer {
                 station  INTEGER NOT NULL,
                 time_s   INTEGER NOT NULL,
                 source   TEXT NOT NULL,
-                sent     INTEGER NOT NULL DEFAULT 0
+                sent     INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
             );",
         )?;
+        // A buffer from before created_at existed: SQLite can't ADD COLUMN
+        // with a non-constant default, so add it as 0 and stamp the old rows
+        // with "now" (their real arrival time is unknown).
+        let has_created_at: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('punches') WHERE name = 'created_at'")?
+            .exists([])?;
+        if !has_created_at {
+            conn.execute_batch(
+                "ALTER TABLE punches ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+                 UPDATE punches SET created_at = CAST(strftime('%s','now') AS INTEGER);",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -46,7 +59,8 @@ impl PunchBuffer {
     pub fn record(&self, card_id: u32, station: u8, time_s: u32, source: &str) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO punches (card_id, station, time_s, source) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO punches (card_id, station, time_s, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, CAST(strftime('%s','now') AS INTEGER))",
             (card_id, station, time_s, source),
         )?;
         Ok(conn.last_insert_rowid())
@@ -104,6 +118,16 @@ impl PunchBuffer {
             .collect())
     }
 
+    /// How many punches are still waiting to be pushed, and when the oldest
+    /// of them was recorded (unix seconds) — for the dashboard's "punches
+    /// stuck on the way to roc-server" warning.
+    pub fn unsent_stats(&self) -> Result<(usize, Option<i64>)> {
+        let conn = self.conn.lock().unwrap();
+        let (n, oldest): (i64, Option<i64>) =
+            conn.query_row("SELECT COUNT(*), MIN(created_at) FROM punches WHERE sent = 0", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((n as usize, oldest))
+    }
+
     pub fn mark_sent(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("UPDATE punches SET sent = 1 WHERE id = ?1", [id])?;
@@ -140,6 +164,41 @@ impl PunchBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unsent_stats_counts_and_oldest() {
+        let buffer = PunchBuffer::open(":memory:").unwrap();
+        assert_eq!(buffer.unsent_stats().unwrap(), (0, None));
+        let a = buffer.record(1, 31, 100, "10").unwrap();
+        let b = buffer.record(2, 32, 200, "10").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let (n, oldest) = buffer.unsent_stats().unwrap();
+        assert_eq!(n, 2);
+        let oldest = oldest.unwrap();
+        assert!(oldest <= now && oldest > now - 60, "oldest {oldest} now {now}");
+        buffer.mark_sent(a).unwrap();
+        buffer.mark_sent(b).unwrap();
+        assert_eq!(buffer.unsent_stats().unwrap(), (0, None));
+    }
+
+    #[test]
+    fn test_open_migrates_old_schema() {
+        let path = std::env::temp_dir().join(format!("pb-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE punches (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL,
+                 station INTEGER NOT NULL, time_s INTEGER NOT NULL, source TEXT NOT NULL,
+                 sent INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO punches (card_id, station, time_s, source) VALUES (1, 2, 3, '10');",
+            )
+            .unwrap();
+        }
+        let buffer = PunchBuffer::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(buffer.unsent_stats().unwrap().0, 1);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn test_record_and_read_unsent() {

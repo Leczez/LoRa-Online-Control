@@ -55,11 +55,27 @@ pub struct NodeStatus {
     pub punch_count: u64,
 }
 
-#[derive(Default)]
 pub struct DaemonState {
     pub log: VecDeque<LogEntry>,
     pub nodes: HashMap<u16, NodeStatus>,
     next_seq: u64,
+    /// When this daemon started — the dashboard's grace period for an
+    /// expected node that hasn't been heard yet counts from here.
+    pub started: SystemTime,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self { log: VecDeque::new(), nodes: HashMap::new(), next_seq: 0, started: SystemTime::now() }
+    }
+}
+
+impl NodeStatus {
+    /// The newer of the last heartbeat and the last punch — any packet from
+    /// the node proves it's alive.
+    pub fn last_heard(&self) -> Option<SystemTime> {
+        self.last_heartbeat.max(self.last_punch)
+    }
 }
 
 impl DaemonState {
@@ -71,9 +87,12 @@ impl DaemonState {
         self.log.push_back(LogEntry { seq: self.next_seq, at: SystemTime::now(), line });
     }
 
-    pub fn record_heartbeat(&mut self, node: u16, battery: Option<(u8, u16)>, si_present: Option<bool>) {
+    pub fn record_heartbeat(&mut self, node: u16, battery: Option<(u8, u16)>, si_present: Option<bool>, rssi: Option<i16>) {
         let entry = self.nodes.entry(node).or_default();
         entry.last_heartbeat = Some(SystemTime::now());
+        if rssi.is_some() {
+            entry.last_rssi = rssi;
+        }
         if let Some((pct, mv)) = battery {
             entry.battery_pct = Some(pct);
             entry.battery_mv = Some(mv);
@@ -90,7 +109,9 @@ impl DaemonState {
     pub fn record_punch(&mut self, node: u16, rssi: Option<i16>) {
         let entry = self.nodes.entry(node).or_default();
         entry.last_punch = Some(SystemTime::now());
-        entry.last_rssi = rssi;
+        if rssi.is_some() {
+            entry.last_rssi = rssi;
+        }
         entry.punch_count += 1;
     }
 }
@@ -129,10 +150,33 @@ mod tests {
     }
 
     #[test]
+    fn test_record_heartbeat_updates_rssi() {
+        let mut state = DaemonState::default();
+        state.record_heartbeat(5, None, None, Some(-72));
+        assert_eq!(state.nodes[&5].last_rssi, Some(-72));
+        state.record_heartbeat(5, None, None, None);
+        assert_eq!(state.nodes[&5].last_rssi, Some(-72));
+    }
+
+    #[test]
+    fn test_last_heard_is_newest_of_heartbeat_and_punch() {
+        let t1 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let mut n = NodeStatus::default();
+        assert_eq!(n.last_heard(), None);
+        n.last_heartbeat = Some(t1);
+        assert_eq!(n.last_heard(), Some(t1));
+        n.last_punch = Some(t2);
+        assert_eq!(n.last_heard(), Some(t2));
+        n.last_heartbeat = Some(t2 + std::time::Duration::from_secs(1));
+        assert_eq!(n.last_heard(), n.last_heartbeat);
+    }
+
+    #[test]
     fn test_record_heartbeat_preserves_battery_when_not_resent() {
         let mut state = DaemonState::default();
-        state.record_heartbeat(5, Some((80, 3900)), None);
-        state.record_heartbeat(5, None, None); // bare "HB", no battery data this time
+        state.record_heartbeat(5, Some((80, 3900)), None, None);
+        state.record_heartbeat(5, None, None, None); // bare "HB", no battery data this time
         let node = &state.nodes[&5];
         assert_eq!(node.battery_pct, Some(80));
         assert_eq!(node.battery_mv, Some(3900));
@@ -141,23 +185,23 @@ mod tests {
     #[test]
     fn test_record_heartbeat_preserves_si_present_when_not_resent() {
         let mut state = DaemonState::default();
-        state.record_heartbeat(5, None, Some(true));
-        state.record_heartbeat(5, None, None); // a later heartbeat that didn't report SI status
+        state.record_heartbeat(5, None, Some(true), None);
+        state.record_heartbeat(5, None, None, None); // a later heartbeat that didn't report SI status
         assert_eq!(state.nodes[&5].si_present, Some(true));
     }
 
     #[test]
     fn test_record_heartbeat_updates_si_present_when_it_changes() {
         let mut state = DaemonState::default();
-        state.record_heartbeat(5, None, Some(true));
-        state.record_heartbeat(5, None, Some(false));
+        state.record_heartbeat(5, None, Some(true), None);
+        state.record_heartbeat(5, None, Some(false), None);
         assert_eq!(state.nodes[&5].si_present, Some(false));
     }
 
     #[test]
     fn test_record_version_tracks_separately_from_heartbeat() {
         let mut state = DaemonState::default();
-        state.record_heartbeat(5, Some((80, 3900)), None);
+        state.record_heartbeat(5, Some((80, 3900)), None, None);
         state.record_version(5, "0.1.0+a1b2c3d4".to_string());
         let node = &state.nodes[&5];
         assert_eq!(node.version.as_deref(), Some("0.1.0+a1b2c3d4"));

@@ -9,8 +9,17 @@
 use crate::backend::SharedCompetitionId;
 use crate::punch_buffer::PunchBuffer;
 use serde::Serialize;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// Outcome of the most recent push attempts, for /status.json.
+#[derive(Debug, Default, Clone)]
+pub struct PushStats {
+    pub last_ok: Option<SystemTime>,
+    pub last_error: Option<(SystemTime, String)>,
+}
+
+pub type SharedPushStats = Arc<Mutex<PushStats>>;
 
 #[derive(Serialize)]
 struct PunchPush<'a> {
@@ -30,7 +39,10 @@ struct PunchPush<'a> {
 
 /// Spawns the pusher thread. `push_url` is the output server's ingestion
 /// endpoint, e.g. `http://100.x.y.z:8080/punches`.
-pub fn spawn(buffer: Arc<PunchBuffer>, push_url: String, poll_interval: Duration, competition_id: SharedCompetitionId) {
+pub fn spawn(
+    buffer: Arc<PunchBuffer>, push_url: String, poll_interval: Duration, competition_id: SharedCompetitionId,
+    stats: SharedPushStats,
+) {
     std::thread::Builder::new()
         .name("punch-pusher".into())
         .spawn(move || loop {
@@ -50,11 +62,13 @@ pub fn spawn(buffer: Arc<PunchBuffer>, push_url: String, poll_interval: Duration
                             .send_json(&body)
                         {
                             Ok(_) => {
+                                stats.lock().unwrap().last_ok = Some(SystemTime::now());
                                 if let Err(e) = buffer.mark_sent(punch.id) {
                                     log::error!("failed to mark punch {} sent: {}", punch.id, e);
                                 }
                             }
                             Err(e) => {
+                                stats.lock().unwrap().last_error = Some((SystemTime::now(), e.to_string()));
                                 log::warn!(
                                     "push to output server failed ({}), will retry: {}",
                                     push_url, e
@@ -119,7 +133,7 @@ mod tests {
         });
 
         let competition_id: SharedCompetitionId = Arc::new(std::sync::Mutex::new("evt-42".to_string()));
-        spawn(Arc::clone(&buffer), format!("http://{}/punches", addr), Duration::from_millis(50), competition_id);
+        spawn(Arc::clone(&buffer), format!("http://{}/punches", addr), Duration::from_millis(50), competition_id, Default::default());
 
         let body = body_rx.recv_timeout(Duration::from_secs(2)).expect("pusher never sent a request");
         assert!(body.contains("\"card_id\":123456"), "body was: {body}");

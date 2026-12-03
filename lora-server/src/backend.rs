@@ -311,9 +311,24 @@ fn run_spi(args: Args) -> Result<()> {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     let state = crate::daemon_state::new_shared();
     let competition_id: SharedCompetitionId = Arc::new(Mutex::new(args.competition_id.clone()));
+    // Opened before the web server (and before the radio is up) so the
+    // status page can report the push backlog from the start; the pusher
+    // doesn't need the radio.
+    let push_stats: crate::pusher::SharedPushStats = Default::default();
+    let punch_buffer = setup_punch_pipeline(&args, Arc::clone(&competition_id), Arc::clone(&push_stats))?;
     crate::web::spawn_server(
-        args.web_listen.clone(), args.addr, Arc::clone(&state), Arc::clone(&radio_ready), args.roc_health_url.clone(),
-        cmd_tx, Arc::clone(&competition_id),
+        args.web_listen.clone(),
+        crate::web::WebContext {
+            own_addr: args.addr,
+            state: Arc::clone(&state),
+            radio_ready: Arc::clone(&radio_ready),
+            roc_health_url: args.roc_health_url.clone(),
+            cmd_tx,
+            competition_id: Arc::clone(&competition_id),
+            punch_buffer: Some(Arc::clone(&punch_buffer)),
+            push_stats,
+            heartbeat_interval_secs: args.heartbeat_interval,
+        },
     );
 
     let radio: Box<dyn Radio> = loop {
@@ -330,7 +345,6 @@ fn run_spi(args: Args) -> Result<()> {
         }
     };
 
-    let punch_buffer = setup_punch_pipeline(&args, competition_id)?;
     run_daemon_loop(
         DaemonIdentity { own_addr: args.addr, dest: args.dest, heartbeat_interval: args.heartbeat_interval, relay: args.relay },
         cmd_rx, radio, si_rx, punch_buffer, state,
@@ -350,7 +364,9 @@ fn log_event(state: &crate::daemon_state::SharedState, msg: String) {
 /// starts the background pusher thread. Called once per daemon startup;
 /// the returned buffer is fed by run_daemon_loop for both local and remote
 /// punches regardless of whether pushing is enabled.
-fn setup_punch_pipeline(args: &Args, competition_id: SharedCompetitionId) -> Result<Arc<crate::punch_buffer::PunchBuffer>> {
+fn setup_punch_pipeline(
+    args: &Args, competition_id: SharedCompetitionId, push_stats: crate::pusher::SharedPushStats,
+) -> Result<Arc<crate::punch_buffer::PunchBuffer>> {
     if let Some(parent) = std::path::Path::new(&args.punch_db).parent() {
         std::fs::create_dir_all(parent).ok();
     }
@@ -362,6 +378,7 @@ fn setup_punch_pipeline(args: &Args, competition_id: SharedCompetitionId) -> Res
             push_to.clone(),
             Duration::from_secs(args.push_interval_secs),
             competition_id,
+            push_stats,
         );
         log::info!("punch pusher started, pushing to {}", push_to);
     } else {
@@ -991,7 +1008,7 @@ fn run_daemon_loop(
                     // so pkt.src_addr is always the true origin here, unlike
                     // the punch/command branches which use an explicit
                     // `origin`/`commander` field for exactly this reason.
-                    state.lock().unwrap().record_heartbeat(pkt.src_addr, hb.battery, hb.si_present);
+                    state.lock().unwrap().record_heartbeat(pkt.src_addr, hb.battery, hb.si_present, pkt.rssi);
                     let battery_field = hb.battery
                         .map(|(pct, mv)| format!("{} {}", pct, mv))
                         .unwrap_or_else(|| "-".to_string());
@@ -1619,7 +1636,7 @@ mod tests {
         let radio_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
         let listen = free_test_listen_addr();
-        crate::web::spawn_server(listen.clone(), 5, state, radio_ready, None, cmd_tx, Arc::new(Mutex::new("evt-1".to_string())));
+        crate::web::spawn_server(listen.clone(), crate::web::test_context(5, state, radio_ready, cmd_tx));
         let base_url = format!("http://{listen}");
         wait_for_server(&base_url);
 
@@ -1645,7 +1662,7 @@ mod tests {
         let radio_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<String>();
         let listen = free_test_listen_addr();
-        crate::web::spawn_server(listen.clone(), 5, Arc::clone(&state), radio_ready, None, cmd_tx, Arc::new(Mutex::new("evt-1".to_string())));
+        crate::web::spawn_server(listen.clone(), crate::web::test_context(5, Arc::clone(&state), radio_ready, cmd_tx));
         let base_url = format!("http://{listen}");
         wait_for_server(&base_url);
 
