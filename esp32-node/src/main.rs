@@ -608,6 +608,62 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                    } else if let Some(target) = protocol::parse_config_query(text) {
+                        // Live settings, not a staged settings-mode copy.
+                        if target == current.addr {
+                            let report = protocol::encode_config_report(current.addr, &[
+                                ("addr", current.addr as u64),
+                                ("dest", current.dest as u64),
+                                ("freq_hz", current.freq_hz as u64),
+                                ("sf", current.sf as u64),
+                                ("bw_hz", current.bw_hz as u64),
+                                ("cr", current.cr as u64),
+                                ("sync_word", current.sync_word as u64),
+                                ("tx_power_dbm", tx_power_dbm.max(0) as u64),
+                                ("hb_interval", heartbeat_interval.as_secs()),
+                            ]);
+                            match radio.send(src_addr, report.as_bytes()) {
+                                Ok(()) => log::info!("CFG to {:#06x}: {}", src_addr, report),
+                                Err(e) => {
+                                    log::warn!("config query reply failed: {:?}", e);
+                                    recover_radio(&mut radio, &radio_config);
+                                }
+                            }
+                        }
+                    } else if let Some(target) = protocol::parse_status_query(text) {
+                        if target == current.addr {
+                            let battery_reading = battery.read().inspect_err(|e| log::warn!("battery read failed ({:?})", e)).ok();
+                            let queue = punch_queue.len() + pending_punch.is_some() as usize;
+                            let report = protocol::encode_status_report(
+                                current.addr,
+                                battery_reading,
+                                Some(si_present.load(Ordering::SeqCst)),
+                                queue,
+                                boot_instant.elapsed().as_secs(),
+                            );
+                            match radio.send(src_addr, report.as_bytes()) {
+                                Ok(()) => log::info!("STAT to {:#06x}: {}", src_addr, report),
+                                Err(e) => {
+                                    log::warn!("status query reply failed: {:?}", e);
+                                    recover_radio(&mut radio, &radio_config);
+                                }
+                            }
+                        }
+                    } else if let Some(frame) = protocol::PingFrame::parse(text) {
+                        // Forward or answer a ping on its path; ignore it otherwise.
+                        match protocol::ping_action(&frame, current.addr, src_addr, rssi) {
+                            protocol::PingAction::Forward { to, frame } | protocol::PingAction::Answer { to, frame } => {
+                                let payload = frame.encode();
+                                match radio.send(to, payload.as_bytes()) {
+                                    Ok(()) => log::info!("ping to {:#06x}: {}", to, payload),
+                                    Err(e) => {
+                                        log::warn!("ping forward failed: {:?}", e);
+                                        recover_radio(&mut radio, &radio_config);
+                                    }
+                                }
+                            }
+                            protocol::PingAction::Ignore | protocol::PingAction::Done => {}
+                        }
                     } else if let Some(target) = protocol::parse_config_ack(text) {
                         if target == current.addr && config_pending {
                             log::info!("current LoRa mode acked by {:#06x} — keeping it", src_addr);
@@ -704,6 +760,17 @@ fn main() -> anyhow::Result<()> {
                                 // through the normal PUNCH/PACK path. A
                                 // repeat (our ack was lost) is re-acked but
                                 // not queued twice.
+                                // Ack first (radio.send is synchronous, so it's on
+                                // air before the restart), then restart. The
+                                // boot VERSION announcement also tells the
+                                // commander it happened.
+                                Setting::Reboot => {
+                                    let ack = protocol::encode_ack(current.addr, commander, setting);
+                                    let _ = radio.send(src_addr, ack.as_bytes());
+                                    log::warn!("rebooting by command from {:#06x}", src_addr);
+                                    persistent_log::append(&mut nvs.lock().unwrap(), "reboot by command");
+                                    esp_idf_hal::reset::restart();
+                                }
                                 Setting::TestPunch { card_id, station, time_s } => {
                                     let key = (card_id, station, time_s);
                                     if !protocol::is_repeat_test_punch(last_test_punch, key) {

@@ -83,6 +83,8 @@ pub enum Setting {
     /// Send a synthetic one-punch card readout through the normal PUNCH
     /// path — applies immediately, any time. See lora-server's protocol.rs.
     TestPunch { card_id: u32, station: u8, time_s: u32 },
+    /// Ack, then restart. See lora-server's protocol.rs.
+    Reboot,
 }
 
 impl Setting {
@@ -99,6 +101,7 @@ impl Setting {
             Setting::BwHz(v) => std::format!("bw_hz={}", v),
             Setting::Cr(v) => std::format!("cr={}", v),
             Setting::TestPunch { card_id, station, time_s } => std::format!("testpunch={}/{}/{}", card_id, station, time_s),
+            Setting::Reboot => "reboot=1".to_string(),
         }
     }
 
@@ -119,6 +122,7 @@ impl Setting {
             "sf" => Some(Setting::Sf(val.parse().ok()?)),
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
+            "reboot" => (val == "1").then_some(Setting::Reboot),
             "testpunch" => {
                 let mut f = val.split('/');
                 let card_id = f.next()?.parse().ok()?;
@@ -130,6 +134,127 @@ impl Setting {
                 Some(Setting::TestPunch { card_id, station, time_s })
             }
             _ => None,
+        }
+    }
+}
+
+/// Parses `CFGQUERY <target>` — must match lora-server's Frame::ConfigQuery.
+pub fn parse_config_query(s: &str) -> Option<u16> {
+    s.strip_prefix("CFGQUERY ")?.trim().parse().ok()
+}
+
+/// Parses `STATQUERY <target>` — must match lora-server's Frame::StatusQuery.
+pub fn parse_status_query(s: &str) -> Option<u16> {
+    s.strip_prefix("STATQUERY ")?.trim().parse().ok()
+}
+
+/// `CFG <origin> key=value ...` — lora-server's Frame::ConfigReport requires
+/// all of: addr dest freq_hz sf bw_hz cr sync_word tx_power_dbm hb_interval.
+pub fn encode_config_report(origin: u16, fields: &[(&str, u64)]) -> String {
+    let kv: Vec<String> = fields.iter().map(|(k, v)| std::format!("{k}={v}")).collect();
+    std::format!("CFG {} {}", origin, kv.join(" "))
+}
+
+/// `STAT <origin> bat=<pct>/<mv>|- si=<0|1|-> queue=<n> uptime=<secs>` —
+/// must match lora-server's Frame::StatusReport.
+pub fn encode_status_report(origin: u16, battery: Option<(u8, u16)>, si: Option<bool>, queue: usize, uptime_s: u64) -> String {
+    std::format!(
+        "STAT {} bat={} si={} queue={} uptime={}",
+        origin,
+        battery.map_or("-".to_string(), |(p, mv)| std::format!("{p}/{mv}")),
+        si.map_or("-", |s| if s { "1" } else { "0" }),
+        queue,
+        uptime_s
+    )
+}
+
+/// Longest ping path: originator plus up to 4 hops (same as lora-server).
+pub const MAX_PING_PATH: usize = 5;
+
+/// `PING`/`PONG` — same wire format and rules as lora-server's
+/// Frame::Ping/Pong and ping_action (see that file for the full story).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PingFrame {
+    Ping { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+    Pong { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+}
+
+impl PingFrame {
+    pub fn encode(&self) -> String {
+        let (word, seq, path, rssis) = match self {
+            PingFrame::Ping { seq, path, rssis } => ("PING", seq, path, rssis),
+            PingFrame::Pong { seq, path, rssis } => ("PONG", seq, path, rssis),
+        };
+        let path_s = path.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",");
+        let rssi_s = if rssis.is_empty() {
+            "-".to_string()
+        } else {
+            rssis.iter().map(|r| r.map_or("?".to_string(), |v| v.to_string())).collect::<Vec<_>>().join(",")
+        };
+        std::format!("{word} {seq} {path_s} {rssi_s}")
+    }
+
+    pub fn parse(s: &str) -> Option<PingFrame> {
+        let (is_ping, rest) = match (s.strip_prefix("PING "), s.strip_prefix("PONG ")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => return None,
+        };
+        let mut parts = rest.split(' ');
+        let seq: u16 = parts.next()?.parse().ok()?;
+        let path: Vec<u16> = parts.next()?.split(',').map(|a| a.parse().ok()).collect::<Option<_>>()?;
+        if !(2..=MAX_PING_PATH).contains(&path.len()) || path.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        let r = parts.next()?;
+        let rssis: Vec<Option<i16>> = if r == "-" {
+            Vec::new()
+        } else {
+            r.split(',').map(|x| if x == "?" { Some(None) } else { x.parse().ok().map(Some) }).collect::<Option<_>>()?
+        };
+        if parts.next().is_some() || rssis.len() > 2 * (path.len() - 1) {
+            return None;
+        }
+        Some(if is_ping { PingFrame::Ping { seq, path, rssis } } else { PingFrame::Pong { seq, path, rssis } })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PingAction {
+    Ignore,
+    Forward { to: u16, frame: PingFrame },
+    Answer { to: u16, frame: PingFrame },
+    /// Only the originator (a base station) completes a ping; a node never
+    /// originates one, but the rule is the same.
+    Done,
+}
+
+/// Same rules as lora-server's ping_action: act on a PING only where `me`
+/// follows the sender in the path, on a PONG only where it precedes it.
+pub fn ping_action(frame: &PingFrame, me: u16, sender: u16, rssi: Option<i16>) -> PingAction {
+    match frame {
+        PingFrame::Ping { seq, path, rssis } => {
+            let Some(i) = (1..path.len()).find(|&i| path[i] == me && path[i - 1] == sender) else {
+                return PingAction::Ignore;
+            };
+            let mut rssis = rssis.clone();
+            rssis.push(rssi);
+            if i == path.len() - 1 {
+                PingAction::Answer { to: path[i - 1], frame: PingFrame::Pong { seq: *seq, path: path.clone(), rssis } }
+            } else {
+                PingAction::Forward { to: path[i + 1], frame: PingFrame::Ping { seq: *seq, path: path.clone(), rssis } }
+            }
+        }
+        PingFrame::Pong { seq, path, rssis } => {
+            let Some(i) = (0..path.len() - 1).find(|&i| path[i] == me && path[i + 1] == sender) else {
+                return PingAction::Ignore;
+            };
+            if i == 0 {
+                return PingAction::Done;
+            }
+            let mut rssis = rssis.clone();
+            rssis.push(rssi);
+            PingAction::Forward { to: path[i - 1], frame: PingFrame::Pong { seq: *seq, path: path.clone(), rssis } }
         }
     }
 }
@@ -181,6 +306,69 @@ pub fn receive_raw<R: sx127x::LoraRadio>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_and_status_queries_parse() {
+        assert_eq!(parse_config_query("CFGQUERY 10"), Some(10));
+        assert_eq!(parse_config_query("CFGQUERY x"), None);
+        assert_eq!(parse_status_query("STATQUERY 10"), Some(10));
+        assert_eq!(parse_status_query("VQUERY 10"), None);
+    }
+
+    #[test]
+    fn config_report_matches_lora_server_wire() {
+        let fields = [
+            ("addr", 10u64), ("dest", 1), ("freq_hz", 433_920_000), ("sf", 11), ("bw_hz", 125_000),
+            ("cr", 5), ("sync_word", 18), ("tx_power_dbm", 10), ("hb_interval", 60),
+        ];
+        assert_eq!(
+            encode_config_report(10, &fields),
+            "CFG 10 addr=10 dest=1 freq_hz=433920000 sf=11 bw_hz=125000 cr=5 sync_word=18 tx_power_dbm=10 hb_interval=60"
+        );
+    }
+
+    #[test]
+    fn status_report_matches_lora_server_wire() {
+        assert_eq!(encode_status_report(10, Some((83, 3990)), Some(true), 2, 11520), "STAT 10 bat=83/3990 si=1 queue=2 uptime=11520");
+        assert_eq!(encode_status_report(10, None, None, 0, 5), "STAT 10 bat=- si=- queue=0 uptime=5");
+    }
+
+    #[test]
+    fn reboot_setting_roundtrip() {
+        assert_eq!(Setting::parse("reboot=1"), Some(Setting::Reboot));
+        assert_eq!(Setting::Reboot.encode(), "reboot=1");
+        assert_eq!(Setting::parse("reboot=0"), None);
+    }
+
+    #[test]
+    fn ping_frames_roundtrip_like_lora_server() {
+        let f = PingFrame::parse("PING 7 1,10,12 -72").unwrap();
+        assert_eq!(f, PingFrame::Ping { seq: 7, path: vec![1, 10, 12], rssis: vec![Some(-72)] });
+        assert_eq!(f.encode(), "PING 7 1,10,12 -72");
+        assert_eq!(PingFrame::Ping { seq: 7, path: vec![1, 10], rssis: vec![] }.encode(), "PING 7 1,10 -");
+        let pong = PingFrame::parse("PONG 7 1,10,12 -72,?,-101").unwrap();
+        assert_eq!(pong.encode(), "PONG 7 1,10,12 -72,?,-101");
+        assert_eq!(PingFrame::parse("PING 1 1,2,3,4,5,6 -"), None);
+        assert_eq!(PingFrame::parse("PING 1 1,1,2 -"), None);
+        assert_eq!(PingFrame::parse("HB"), None);
+    }
+
+    #[test]
+    fn ping_action_rules_like_lora_server() {
+        let ping = |rssis: Vec<Option<i16>>| PingFrame::Ping { seq: 7, path: vec![1, 10, 12], rssis };
+        let pong = |rssis: Vec<Option<i16>>| PingFrame::Pong { seq: 7, path: vec![1, 10, 12], rssis };
+        assert_eq!(ping_action(&ping(vec![]), 10, 1, Some(-72)), PingAction::Forward { to: 12, frame: ping(vec![Some(-72)]) });
+        assert_eq!(
+            ping_action(&ping(vec![Some(-72)]), 12, 10, Some(-104)),
+            PingAction::Answer { to: 10, frame: pong(vec![Some(-72), Some(-104)]) }
+        );
+        assert_eq!(
+            ping_action(&pong(vec![Some(-72), Some(-104)]), 10, 12, None),
+            PingAction::Forward { to: 1, frame: pong(vec![Some(-72), Some(-104), None]) }
+        );
+        assert_eq!(ping_action(&ping(vec![]), 11, 1, Some(-80)), PingAction::Ignore);
+        assert_eq!(ping_action(&ping(vec![Some(-72)]), 12, 1, Some(-80)), PingAction::Ignore);
+    }
 
     #[test]
     fn test_testpunch_roundtrip() {
