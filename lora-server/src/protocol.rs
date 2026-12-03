@@ -59,6 +59,10 @@ pub enum Setting {
     /// node. The node ignores an identical repeat (the commander resends
     /// until acked), re-acking it. Wire: `testpunch=<card>/<station>/<time_s>`.
     TestPunch { card_id: u32, station: u8, time_s: u32 },
+    /// Restart the node. It acks first, then restarts; the commander also
+    /// treats the node's boot `VERSION` announcement as the ack, so a lost
+    /// ack can't trigger a second reboot. Wire: `reboot=1`.
+    Reboot,
 }
 
 impl Setting {
@@ -75,6 +79,7 @@ impl Setting {
             Setting::BwHz(v) => format!("bw_hz={}", v),
             Setting::Cr(v) => format!("cr={}", v),
             Setting::TestPunch { card_id, station, time_s } => format!("testpunch={}/{}/{}", card_id, station, time_s),
+            Setting::Reboot => "reboot=1".to_string(),
         }
     }
 
@@ -95,6 +100,7 @@ impl Setting {
             "sf" => Some(Setting::Sf(val.parse().ok()?)),
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
+            "reboot" => (val == "1").then_some(Setting::Reboot),
             "testpunch" => {
                 let mut f = val.split('/');
                 let card_id = f.next()?.parse().ok()?;
@@ -150,6 +156,114 @@ pub enum Frame {
     /// "RF Parameters". No `commander`/relay-routing field — same accepted
     /// limitation as `VersionReport`/`HB`, not relayed.
     ConfigAck { target: u16 },
+    /// Downlink: asks node `target` for its live settings.
+    ConfigQuery { target: u16 },
+    /// Uplink: node `origin`'s live settings as `key=value` pairs, in wire
+    /// order. Parsing requires every key in `CONFIG_KEYS`.
+    ConfigReport { origin: u16, fields: Vec<(String, String)> },
+    /// Downlink: asks node `target` how it's doing right now.
+    StatusQuery { target: u16 },
+    /// Uplink: battery (pct, mV) and SI master as in a heartbeat (None = not
+    /// known), punches still held, seconds since boot.
+    StatusReport { origin: u16, battery: Option<(u8, u16)>, si_present: Option<bool>, queue: u32, uptime_s: u64 },
+    /// A ping travelling along `path` (originator first), collecting the
+    /// RSSI each hop received it at (None = the radio gave no reading).
+    /// See `ping_action`.
+    Ping { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+    /// The answer, travelling `path` backwards, still collecting RSSIs.
+    Pong { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+}
+
+/// Keys a `CFG` report must carry.
+pub const CONFIG_KEYS: [&str; 9] =
+    ["addr", "dest", "freq_hz", "sf", "bw_hz", "cr", "sync_word", "tx_power_dbm", "hb_interval"];
+
+/// Longest ping path: originator plus up to 4 hops.
+pub const MAX_PING_PATH: usize = 5;
+
+fn encode_path(path: &[u16]) -> String {
+    path.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn encode_rssis(rssis: &[Option<i16>]) -> String {
+    if rssis.is_empty() {
+        return "-".to_string();
+    }
+    rssis.iter().map(|r| r.map_or("?".to_string(), |v| v.to_string())).collect::<Vec<_>>().join(",")
+}
+
+fn parse_path(s: &str) -> Option<Vec<u16>> {
+    let path: Vec<u16> = s.split(',').map(|a| a.parse().ok()).collect::<Option<_>>()?;
+    let ok_len = (2..=MAX_PING_PATH).contains(&path.len());
+    (ok_len && path.windows(2).all(|w| w[0] != w[1])).then_some(path)
+}
+
+fn parse_rssis(s: &str, path_len: usize) -> Option<Vec<Option<i16>>> {
+    if s == "-" {
+        return Some(Vec::new());
+    }
+    let rssis: Vec<Option<i16>> = s
+        .split(',')
+        .map(|r| if r == "?" { Some(None) } else { r.parse().ok().map(Some) })
+        .collect::<Option<_>>()?;
+    // At most one reading per hop, there and back.
+    (rssis.len() <= 2 * (path_len - 1)).then_some(rssis)
+}
+
+fn parse_ping_parts(rest: &str) -> Option<(u16, Vec<u16>, Vec<Option<i16>>)> {
+    let mut parts = rest.split(' ');
+    let seq = parts.next()?.parse().ok()?;
+    let path = parse_path(parts.next()?)?;
+    let rssis = parse_rssis(parts.next()?, path.len())?;
+    parts.next().is_none().then_some((seq, path, rssis))
+}
+
+/// What a station does with a received `PING`/`PONG`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PingAction {
+    /// Not for this station (overheard, or from the wrong neighbour).
+    Ignore,
+    /// Pass it on, with this station's RSSI appended.
+    Forward { to: u16, frame: Frame },
+    /// This station is the target: answer with a `PONG` back along the path.
+    Answer { to: u16, frame: Frame },
+    /// The `PONG` is back at its originator: the finished result.
+    Done { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+}
+
+/// Applies the ping rules for station `me`, which received `frame` from
+/// radio sender `sender` at `rssi`. A station acts on a `PING` only where it
+/// appears in the path right after the sender, and on a `PONG` only where it
+/// appears right before the sender — everything overheard is ignored, so a
+/// ping can't multiply.
+pub fn ping_action(frame: &Frame, me: u16, sender: u16, rssi: Option<i16>) -> PingAction {
+    match frame {
+        Frame::Ping { seq, path, rssis } => {
+            let Some(i) = (1..path.len()).find(|&i| path[i] == me && path[i - 1] == sender) else {
+                return PingAction::Ignore;
+            };
+            let mut rssis = rssis.clone();
+            rssis.push(rssi);
+            if i == path.len() - 1 {
+                PingAction::Answer { to: path[i - 1], frame: Frame::Pong { seq: *seq, path: path.clone(), rssis } }
+            } else {
+                PingAction::Forward { to: path[i + 1], frame: Frame::Ping { seq: *seq, path: path.clone(), rssis } }
+            }
+        }
+        Frame::Pong { seq, path, rssis } => {
+            let Some(i) = (0..path.len() - 1).find(|&i| path[i] == me && path[i + 1] == sender) else {
+                return PingAction::Ignore;
+            };
+            let mut rssis = rssis.clone();
+            rssis.push(rssi);
+            if i == 0 {
+                PingAction::Done { seq: *seq, path: path.clone(), rssis }
+            } else {
+                PingAction::Forward { to: path[i - 1], frame: Frame::Pong { seq: *seq, path: path.clone(), rssis } }
+            }
+        }
+        _ => PingAction::Ignore,
+    }
 }
 
 impl Frame {
@@ -160,6 +274,22 @@ impl Frame {
             Frame::VersionQuery { target } => format!("VQUERY {}", target),
             Frame::VersionReport { origin, version } => format!("VERSION {} {}", origin, version),
             Frame::ConfigAck { target } => format!("CACK {}", target),
+            Frame::ConfigQuery { target } => format!("CFGQUERY {}", target),
+            Frame::ConfigReport { origin, fields } => {
+                let kv: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("CFG {} {}", origin, kv.join(" "))
+            }
+            Frame::StatusQuery { target } => format!("STATQUERY {}", target),
+            Frame::StatusReport { origin, battery, si_present, queue, uptime_s } => format!(
+                "STAT {} bat={} si={} queue={} uptime={}",
+                origin,
+                battery.map_or("-".to_string(), |(p, mv)| format!("{p}/{mv}")),
+                si_present.map_or("-", |s| if s { "1" } else { "0" }),
+                queue,
+                uptime_s
+            ),
+            Frame::Ping { seq, path, rssis } => format!("PING {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
+            Frame::Pong { seq, path, rssis } => format!("PONG {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
         }
     }
 
@@ -190,6 +320,56 @@ impl Frame {
                 return None;
             }
             return Some(Frame::VersionReport { origin, version });
+        }
+        if let Some(rest) = s.strip_prefix("CFGQUERY ") {
+            return Some(Frame::ConfigQuery { target: rest.trim().parse().ok()? });
+        }
+        if let Some(rest) = s.strip_prefix("STATQUERY ") {
+            return Some(Frame::StatusQuery { target: rest.trim().parse().ok()? });
+        }
+        if let Some(rest) = s.strip_prefix("CFG ") {
+            let mut parts = rest.split(' ');
+            let origin: u16 = parts.next()?.parse().ok()?;
+            let fields: Vec<(String, String)> = parts
+                .map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    v.parse::<i64>().ok()?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect::<Option<_>>()?;
+            let complete = CONFIG_KEYS.iter().all(|k| fields.iter().any(|(fk, _)| fk == k));
+            return complete.then_some(Frame::ConfigReport { origin, fields });
+        }
+        if let Some(rest) = s.strip_prefix("STAT ") {
+            let mut parts = rest.split(' ');
+            let origin: u16 = parts.next()?.parse().ok()?;
+            let bat = parts.next()?.strip_prefix("bat=")?;
+            let battery = if bat == "-" {
+                None
+            } else {
+                let (p, mv) = bat.split_once('/')?;
+                Some((p.parse().ok()?, mv.parse().ok()?))
+            };
+            let si_present = match parts.next()?.strip_prefix("si=")? {
+                "1" => Some(true),
+                "0" => Some(false),
+                "-" => None,
+                _ => return None,
+            };
+            let queue = parts.next()?.strip_prefix("queue=")?.parse().ok()?;
+            let uptime_s = parts.next()?.strip_prefix("uptime=")?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            return Some(Frame::StatusReport { origin, battery, si_present, queue, uptime_s });
+        }
+        if let Some(rest) = s.strip_prefix("PING ") {
+            let (seq, path, rssis) = parse_ping_parts(rest)?;
+            return Some(Frame::Ping { seq, path, rssis });
+        }
+        if let Some(rest) = s.strip_prefix("PONG ") {
+            let (seq, path, rssis) = parse_ping_parts(rest)?;
+            return Some(Frame::Pong { seq, path, rssis });
         }
         if let Some(rest) = s.strip_prefix("CACK ") {
             let target: u16 = rest.trim().parse().ok()?;
@@ -235,6 +415,125 @@ pub fn parse_punch_ack(bytes: &[u8]) -> Option<(u16, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CFG_WIRE: &str = "CFG 10 addr=10 dest=1 freq_hz=433920000 sf=11 bw_hz=125000 cr=5 sync_word=18 tx_power_dbm=10 hb_interval=60";
+
+    #[test]
+    fn cfgquery_and_cfg_roundtrip() {
+        assert_eq!(Frame::parse("CFGQUERY 10"), Some(Frame::ConfigQuery { target: 10 }));
+        assert_eq!(Frame::ConfigQuery { target: 10 }.encode(), "CFGQUERY 10");
+        let f = Frame::parse(CFG_WIRE).unwrap();
+        match &f {
+            Frame::ConfigReport { origin, fields } => {
+                assert_eq!(*origin, 10);
+                assert_eq!(fields.len(), 9);
+                assert_eq!(fields[0], ("addr".to_string(), "10".to_string()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(f.encode(), CFG_WIRE);
+    }
+
+    #[test]
+    fn stat_roundtrip_with_and_without_battery() {
+        let full = "STAT 10 bat=83/3990 si=1 queue=2 uptime=11520";
+        let f = Frame::parse(full).unwrap();
+        assert_eq!(
+            f,
+            Frame::StatusReport { origin: 10, battery: Some((83, 3990)), si_present: Some(true), queue: 2, uptime_s: 11520 }
+        );
+        assert_eq!(f.encode(), full);
+        let bare = "STAT 10 bat=- si=- queue=0 uptime=5";
+        let f = Frame::parse(bare).unwrap();
+        assert_eq!(f, Frame::StatusReport { origin: 10, battery: None, si_present: None, queue: 0, uptime_s: 5 });
+        assert_eq!(f.encode(), bare);
+        assert_eq!(Frame::parse("STATQUERY 10"), Some(Frame::StatusQuery { target: 10 }));
+        assert_eq!(Frame::StatusQuery { target: 10 }.encode(), "STATQUERY 10");
+    }
+
+    #[test]
+    fn cfg_and_stat_reject_truncated() {
+        assert_eq!(Frame::parse("CFG 10 addr=10 dest=1 freq_hz=433920000 sf=11 bw_hz=125000 cr=5 sync_word=18 tx_power_dbm=10"), None);
+        assert_eq!(Frame::parse("CFG 10 addr=10 dest=1 freq_hz=4339"), None);
+        assert_eq!(Frame::parse("STAT 10 bat=83/3990 si=1 queue=2"), None);
+        assert_eq!(Frame::parse("STAT 10 bat=83 si=1 queue=2 uptime=1"), None);
+        assert_eq!(Frame::parse("STAT x bat=- si=- queue=0 uptime=5"), None);
+    }
+
+    #[test]
+    fn ping_pong_roundtrip() {
+        let f = Frame::parse("PING 7 1,10,12 -72").unwrap();
+        assert_eq!(f, Frame::Ping { seq: 7, path: vec![1, 10, 12], rssis: vec![Some(-72)] });
+        assert_eq!(f.encode(), "PING 7 1,10,12 -72");
+        let empty = Frame::Ping { seq: 7, path: vec![1, 10], rssis: vec![] };
+        assert_eq!(empty.encode(), "PING 7 1,10 -");
+        assert_eq!(Frame::parse("PING 7 1,10 -"), Some(empty));
+        let pong = Frame::parse("PONG 7 1,10,12 -72,?,-101").unwrap();
+        assert_eq!(pong, Frame::Pong { seq: 7, path: vec![1, 10, 12], rssis: vec![Some(-72), None, Some(-101)] });
+        assert_eq!(pong.encode(), "PONG 7 1,10,12 -72,?,-101");
+    }
+
+    #[test]
+    fn ping_path_limits() {
+        assert_eq!(Frame::parse("PING 1 10 -"), None);
+        assert_eq!(Frame::parse("PING 1 1,2,3,4,5,6 -"), None);
+        assert!(Frame::parse("PING 1 1,2,3,4,5 -").is_some());
+        assert_eq!(Frame::parse("PING 1 1,1,2 -"), None);
+        assert_eq!(Frame::parse("PING 1 1,x -"), None);
+    }
+
+    #[test]
+    fn reboot_setting_roundtrip() {
+        assert_eq!(Setting::parse("reboot=1"), Some(Setting::Reboot));
+        assert_eq!(Setting::Reboot.encode(), "reboot=1");
+        assert_eq!(Setting::parse("reboot=0"), None);
+    }
+
+    fn ping(seq: u16, path: &[u16], rssis: &[Option<i16>]) -> Frame {
+        Frame::Ping { seq, path: path.to_vec(), rssis: rssis.to_vec() }
+    }
+
+    fn pong(seq: u16, path: &[u16], rssis: &[Option<i16>]) -> Frame {
+        Frame::Pong { seq, path: path.to_vec(), rssis: rssis.to_vec() }
+    }
+
+    #[test]
+    fn ping_action_forwards_and_appends_rssi() {
+        assert_eq!(
+            ping_action(&ping(7, &[1, 10, 12], &[]), 10, 1, Some(-72)),
+            PingAction::Forward { to: 12, frame: ping(7, &[1, 10, 12], &[Some(-72)]) }
+        );
+    }
+
+    #[test]
+    fn ping_action_target_answers() {
+        assert_eq!(
+            ping_action(&ping(7, &[1, 10, 12], &[Some(-72)]), 12, 10, Some(-104)),
+            PingAction::Answer { to: 10, frame: pong(7, &[1, 10, 12], &[Some(-72), Some(-104)]) }
+        );
+    }
+
+    #[test]
+    fn pong_travels_back_and_completes() {
+        let at_10 = ping_action(&pong(7, &[1, 10, 12], &[Some(-72), Some(-104)]), 10, 12, Some(-101));
+        assert_eq!(at_10, PingAction::Forward { to: 1, frame: pong(7, &[1, 10, 12], &[Some(-72), Some(-104), Some(-101)]) });
+        let at_1 = ping_action(&pong(7, &[1, 10, 12], &[Some(-72), Some(-104), Some(-101)]), 1, 10, Some(-70));
+        assert_eq!(
+            at_1,
+            PingAction::Done { seq: 7, path: vec![1, 10, 12], rssis: vec![Some(-72), Some(-104), Some(-101), Some(-70)] }
+        );
+    }
+
+    #[test]
+    fn ping_action_ignores_overheard_and_wrong_sender() {
+        assert_eq!(ping_action(&ping(7, &[1, 10, 12], &[]), 11, 1, Some(-80)), PingAction::Ignore);
+        assert_eq!(ping_action(&ping(7, &[1, 10, 12], &[Some(-72)]), 12, 1, Some(-80)), PingAction::Ignore);
+        assert_eq!(ping_action(&pong(7, &[1, 10, 12], &[Some(-72), Some(-104)]), 12, 10, Some(-80)), PingAction::Ignore);
+        // The originator overhearing its own PING forwarded by 10 does nothing.
+        assert_eq!(ping_action(&ping(7, &[1, 10, 12], &[Some(-72)]), 1, 10, Some(-70)), PingAction::Ignore);
+        // Not a ping at all.
+        assert_eq!(ping_action(&Frame::VersionQuery { target: 1 }, 1, 10, None), PingAction::Ignore);
+    }
 
     #[test]
     fn test_testpunch_roundtrip() {

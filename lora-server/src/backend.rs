@@ -1068,6 +1068,9 @@ fn run_daemon_loop(
                     log::info!("RX from {}: {}{}", pkt.src_addr, payload, rssi_suffix);
                     if let Some(frame) = Frame::parse(&payload) {
                     match frame {
+                        // Queries, reports and pings: handled from Task 4 of the TUI/queries plan on.
+                        Frame::ConfigQuery { .. } | Frame::ConfigReport { .. } | Frame::StatusQuery { .. }
+                        | Frame::StatusReport { .. } | Frame::Ping { .. } | Frame::Pong { .. } => {}
                         Frame::Command { target, commander, setting } if target == own_addr => {
                             // Only HeartbeatIntervalSecs is actually
                             // applicable to this daemon itself — the
