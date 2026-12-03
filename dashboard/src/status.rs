@@ -1,0 +1,69 @@
+// dashboard/src/status.rs
+//
+// The parts of lora-server's and roc-server's /status.json the problem
+// rules read. Every field is optional or defaulted, so a service running an
+// older version (missing a field) still parses — the rule that needs the
+// missing field just stays quiet.
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LoraStatus {
+    pub radio_ready: Option<bool>,
+    pub roc_reachable: Option<bool>,
+    pub nodes: Vec<LoraNode>,
+    pub started_secs_ago: Option<u64>,
+    pub push: Option<LoraPush>,
+    pub expected_nodes: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LoraNode {
+    pub addr: u16,
+    pub last_heard_secs_ago: Option<u64>,
+    pub last_heartbeat_secs_ago: Option<u64>,
+    pub last_punch_secs_ago: Option<u64>,
+}
+
+impl LoraNode {
+    /// Seconds since anything was heard from the node (older lora-server
+    /// versions only report heartbeat/punch separately).
+    pub fn heard_secs_ago(&self) -> Option<u64> {
+        self.last_heard_secs_ago.or(match (self.last_heartbeat_secs_ago, self.last_punch_secs_ago) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LoraPush {
+    pub unsent: usize,
+    pub oldest_unsent_secs_ago: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RocStatus {
+    pub competition_id: Option<String>,
+    pub meos: Option<Meos>,
+    pub store: Option<RocStore>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Meos {
+    pub last_poll_secs_ago: Option<u64>,
+    pub last_rejected_secs_ago: Option<u64>,
+    pub last_rejected_competition_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RocStore {
+    pub unfetched: Option<usize>,
+    pub oldest_unfetched_secs_ago: Option<u64>,
+}
