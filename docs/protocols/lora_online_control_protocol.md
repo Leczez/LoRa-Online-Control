@@ -202,10 +202,26 @@ host.
   `seq` it's seen, and feeds any newer lines through
   `parse_rx_line`/`parse_status_line` — reusing 100% of the existing
   packet/heartbeat/command-ack display logic.
-- `GET /` — the same data as an HTML page.
-- `POST /testpunch` (form: `card_id`, `station`, `time_s`) — injects a
-  synthetic punch tagged `source="test"` through the real send/retry/ack
-  pipeline.
+  It also carries what the race dashboard needs: each node's
+  `last_heard_secs_ago` and `last_rssi` (heartbeats update it too),
+  `started_secs_ago`, `heartbeat_interval_secs`, `push` (punches waiting for
+  roc-server and the last push success/error), `expected_nodes`,
+  `test_card_id`, `node_test_punches` (each node's latest test punch:
+  `commanded` → `acked` → `received`, or `failed`), and `dashboard_url`.
+  Fields are only ever added, never renamed.
+- `GET /` — a static status page that renders itself from `/status.json`.
+- `POST /testpunch` (form: `card_id`, `station`, and `time_s` or `time` as
+  `HH:MM[:SS]`) — injects a synthetic punch tagged `source="test"` through
+  the real send/retry/ack pipeline.
+- `POST /nodetestpunch` (form: `addr`, optional `station`, default = `addr`)
+  — asks that node to send a test punch over LoRa (the `TestPunch` command,
+  see "Command Packets"), using the configured test card and the current
+  local time. 400 `set a test card number first` when none is set.
+- `POST /setexpectednodes` (form: `expected_nodes`, e.g. `10, 11, 12`;
+  empty turns it off) and `POST /settestcard` (form: `test_card_id`; empty
+  clears it) — saved in the punch database, so they survive a restart;
+  `LORA_EXPECTED_NODES` / `LORA_TEST_CARD_ID` only seed them. Answer 303
+  back to `/`, or 400 naming the bad value.
 - `POST /send` (raw text body, not form-encoded — a radio payload can
   contain `&`/`=`) — sends to the daemon's currently configured `dest`. For
   a human operator's manual/test sends; a plain-text body can't carry one
@@ -233,10 +249,28 @@ host.
 - `POST /clearpunches` (no body) — the same, but for every unsent local
   punch at once.
 
-All six POST endpoints forward to the daemon's internal command channel,
+The command POST endpoints forward to the daemon's internal command channel,
 read by the same `run_daemon_loop` dispatch regardless of which endpoint a
 command came in on — a browser form and `lora-tui` are two callers of the
 same underlying commands.
+
+## Race dashboard
+
+The `dashboard` service (default port 8090, `compose/dashboard.yml`) fetches
+lora-server's and roc-server's `/status.json` server-side and serves one
+monitoring page. `GET /api/status` returns both payloads (or the error for a
+service that didn't answer within 2 s), the configured URLs, and `problems`:
+`{level: "warn"|"alarm", key, message}`, alarms first. Keys: `node:<addr>`,
+`lora`, `radio`, `roc`, `push`, `meos:poll`, `meos:rejected`,
+`meos:unfetched`. Thresholds come from `DASHBOARD_*_SECS` env vars.
+`POST /api/nodes/<addr>/testpunch` (optional form `station`) forwards to
+lora-server's `/nodetestpunch`.
+
+roc-server's `/status.json` adds `competition_id`, `meos` (last accepted
+poll: age, protocol, lastId; last rejected poll: age and the competition ID
+it carried), `store` (`latest_id`, `unfetched` — null until MeOS has polled
+since start — and the oldest unfetched age) and `recent_punches` (last 30,
+each `fetched` once MeOS has polled past its id).
 
 ## Heartbeats
 
