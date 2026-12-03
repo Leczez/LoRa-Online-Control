@@ -30,6 +30,10 @@ struct Args {
     #[arg(long, env = "ROC_SERVER_LORA_HEALTH_URL")]
     lora_health_url: Option<String>,
 
+    /// The race dashboard's address, linked from the status page.
+    #[arg(long, env = "ROC_SERVER_DASHBOARD_URL")]
+    dashboard_url: Option<String>,
+
     /// How often to check lora-server's health endpoint, in seconds.
     #[arg(long, env = "ROC_SERVER_HEALTH_CHECK_INTERVAL_SECS", default_value_t = 30)]
     health_check_interval_secs: u64,
@@ -128,7 +132,7 @@ fn main() -> Result<()> {
         spawn_health_checker(lora_health_url, std::time::Duration::from_secs(args.health_check_interval_secs));
     }
 
-    run_server(&args.listen, store, activity, args.lora_health_url, args.competition_id)
+    run_server(&args.listen, store, activity, args.lora_health_url, args.competition_id, args.dashboard_url)
 }
 
 /// The actual request-serving loop, pulled out of main() so real end-to-end
@@ -138,7 +142,7 @@ fn main() -> Result<()> {
 /// hand-built request/response values.
 fn run_server(
     listen: &str, store: Arc<Store>, activity: SharedActivity,
-    lora_health_url: Option<String>, competition_id: String,
+    lora_health_url: Option<String>, competition_id: String, dashboard_url: Option<String>,
 ) -> Result<()> {
     log::info!("roc-server listening on {}", listen);
     let server = Server::http(listen).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -153,8 +157,11 @@ fn run_server(
             (Method::Get, "/mip") => handle_mip(&request, &url, &store, &activity, &competition_id),
             (Method::Get, "/roc") => handle_roc(&url, &store, &activity, &competition_id),
             (Method::Get, "/health") => text_response(200, "ok"),
-            (Method::Get, "/") => handle_dashboard(&activity, &lora_health_url, &store, &competition_id),
-            (Method::Get, "/status.json") => handle_status_json(&activity, &lora_health_url, &store, &competition_id),
+            (Method::Get, "/") => Response::from_string(PAGE_HTML)
+                .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap()),
+            (Method::Get, "/status.json") => {
+                handle_status_json(&activity, &lora_health_url, &store, &competition_id, &dashboard_url)
+            }
             _ => text_response(404, "not found"),
         };
 
@@ -356,6 +363,8 @@ struct DashboardView {
     store: StoreView,
     /// The newest punches of this competition, newest first.
     recent_punches: Vec<RecentPunchView>,
+    /// The race dashboard's address, if configured.
+    dashboard_url: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -464,154 +473,24 @@ fn build_dashboard(
         meos,
         store: store_view,
         recent_punches,
+        dashboard_url: None,
     }
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
+/// The status page: static, renders itself from /status.json.
+const PAGE_HTML: &str = include_str!("page.html");
 
 fn handle_status_json(
     activity: &SharedActivity, lora_health_url: &Option<String>, store: &Store, competition_id: &str,
+    dashboard_url: &Option<String>,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
-    let v = build_dashboard(activity, lora_health_url, store, competition_id);
+    let mut v = build_dashboard(activity, lora_health_url, store, competition_id);
+    v.dashboard_url = dashboard_url.clone();
     let body = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string());
     let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     Response::from_string(body).with_header(header)
 }
 
-/// Identical to lora-server/src/web.rs's own copy of this constant — see
-/// its doc comment for why format!'s brace-escaping rules mean this has to
-/// stay a separate constant rather than live inline in the template below.
-/// No shared crate between the two binaries to hang one definition off of.
-const DASHBOARD_STYLE: &str = r#"<style>
-:root {
-  --bg: #f5f6f8; --card: #ffffff; --border: #e3e6eb;
-  --text: #1a1d23; --dim: #6b7280;
-  --accent: #2563eb; --good: #16a34a; --bad: #dc2626; --warn: #b45309;
-  --good-bg: #dcfce7; --bad-bg: #fee2e2; --warn-bg: #fef3c7;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0; padding: 2.5rem 1.5rem 4rem; background: var(--bg); color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  line-height: 1.5;
-}
-.wrap { max-width: 880px; margin: 0 auto; }
-h1 { font-size: 1.5rem; margin: 0 0 .2rem; letter-spacing: -0.01em; }
-.subtitle { color: var(--dim); font-size: .875rem; margin: 0 0 2rem; }
-h2 {
-  font-size: .78rem; text-transform: uppercase; letter-spacing: .06em;
-  color: var(--dim); margin: 2rem 0 .6rem; font-weight: 600;
-}
-h2 .note { text-transform: none; letter-spacing: 0; font-weight: 400; }
-.card {
-  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-  padding: 1rem 1.25rem; box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
-}
-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
-th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
-th {
-  font-size: .7rem; text-transform: uppercase; letter-spacing: .04em;
-  color: var(--dim); font-weight: 600; white-space: nowrap;
-}
-tr:last-child td { border-bottom: none; }
-td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.pill {
-  display: inline-block; padding: .15rem .55rem; border-radius: 999px;
-  font-size: .76rem; font-weight: 600; white-space: nowrap;
-}
-.pill-good { background: var(--good-bg); color: var(--good); }
-.pill-bad { background: var(--bad-bg); color: var(--bad); }
-.pill-warn { background: var(--warn-bg); color: var(--warn); }
-p.hint { color: var(--dim); font-size: .85rem; margin: 0 0 1rem; }
-pre.log {
-  background: #0b1020; color: #d7dde8; padding: 1rem; border-radius: 10px;
-  font-size: .76rem; line-height: 1.6; overflow: auto; max-height: 440px; margin: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-</style>"#;
-
-fn pill(good: bool, text: &str) -> String {
-    format!("<span class=\"pill {}\">{}</span>", if good { "pill-good" } else { "pill-bad" }, text)
-}
-
-fn handle_dashboard(
-    activity: &SharedActivity, lora_health_url: &Option<String>, store: &Store, competition_id: &str,
-) -> Response<std::io::Cursor<Vec<u8>>> {
-    let v = build_dashboard(activity, lora_health_url, store, competition_id);
-    let version = html_escape(v.version);
-
-    let lora_cell = match v.lora_reachable {
-        Some(true) => pill(true, "reachable"),
-        Some(false) => pill(false, "unreachable"),
-        None => "<span class=\"pill pill-warn\">not checked (--lora-health-url unset)</span>".to_string(),
-    };
-
-    let mut source_rows = String::new();
-    for s in &v.sources {
-        source_rows.push_str(&format!(
-            "<tr><td class=\"mono\">{}</td><td>{}</td><td class=\"mono\">{}</td></tr>\n",
-            html_escape(&s.source),
-            s.last_seen_secs_ago.map(|s| format!("{s}s ago")).unwrap_or_else(|| "-".to_string()),
-            s.punch_count,
-        ));
-    }
-    if source_rows.is_empty() {
-        source_rows = "<tr><td colspan=\"3\">no punches received yet</td></tr>\n".to_string();
-    }
-
-    let mut log_lines = String::new();
-    for line in &v.log {
-        log_lines.push_str(&html_escape(line));
-        log_lines.push('\n');
-    }
-    if log_lines.is_empty() {
-        log_lines = "(empty)".to_string();
-    }
-
-    let body = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="10">
-<title>roc-server status</title>
-{DASHBOARD_STYLE}
-</head>
-<body>
-<div class="wrap">
-<h1>roc-server</h1>
-<p class="subtitle">MIP/ROC output server status — <span class="mono">{version}</span></p>
-
-<h2>Status</h2>
-<div class="card">
-<table>
-<tr><th>lora-server</th><td>{lora_cell}</td></tr>
-</table>
-</div>
-
-<h2>Punch sources</h2>
-<div class="card">
-<p class="hint">"local"/"test" are lora-server's own SI reader / TESTPUNCH command; a
-numeric source is a remote node's LoRa address.</p>
-<table>
-<tr><th>Source</th><th>Last seen</th><th>Punch count</th></tr>
-{source_rows}
-</table>
-</div>
-
-<h2>Activity log <span class="note">(newest first, auto-refreshes)</span></h2>
-<pre class="log">{log_lines}</pre>
-</div>
-</body>
-</html>"#
-    );
-
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
-    Response::from_string(body).with_header(header)
-}
 
 #[cfg(test)]
 mod tests {
@@ -648,6 +527,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn page_is_static_and_does_not_meta_refresh() {
+        assert!(PAGE_HTML.contains("<title>roc-server</title>"));
+        assert!(!PAGE_HTML.contains("http-equiv=\"refresh\""));
+        assert!(PAGE_HTML.contains("/status.json"));
+    }
+
+    #[test]
+    fn root_serves_the_page_and_status_has_dashboard_url() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let activity = activity::new_shared();
+        let listen = free_listen_addr();
+        let (l, st, ac) = (listen.clone(), Arc::clone(&store), Arc::clone(&activity));
+        std::thread::spawn(move || {
+            let _ = run_server(&l, st, ac, None, "evt-42".to_string(), Some("http://dash:8090".to_string()));
+        });
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+        assert_eq!(ureq::get(&format!("{base_url}/")).call().unwrap().into_string().unwrap(), PAGE_HTML);
+        let v: serde_json::Value =
+            serde_json::from_str(&ureq::get(&format!("{base_url}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["dashboard_url"], "http://dash:8090");
+    }
+
     /// MeOS polls show up in /status.json: last poll, protocol, the
     /// rejected competition ID, and which recent punches are fetched.
     #[test]
@@ -659,7 +562,7 @@ mod tests {
         let listen = free_listen_addr();
         let (l, st, ac) = (listen.clone(), Arc::clone(&store), Arc::clone(&activity));
         std::thread::spawn(move || {
-            let _ = run_server(&l, st, ac, None, "evt-42".to_string());
+            let _ = run_server(&l, st, ac, None, "evt-42".to_string(), None);
         });
         let base_url = format!("http://{listen}");
         wait_for_server(&base_url);
@@ -704,7 +607,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_server(
-                &listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(),
+                &listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(), None,
             );
         });
         let base_url = format!("http://{listen}");
@@ -741,7 +644,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_server(
-                &listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(),
+                &listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(), None,
             );
         });
         let base_url = format!("http://{listen}");
@@ -774,7 +677,7 @@ mod tests {
         let activity_for_thread = Arc::clone(&activity);
 
         std::thread::spawn(move || {
-            let _ = run_server(&listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string());
+            let _ = run_server(&listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(), None);
         });
         let base_url = format!("http://{listen}");
         wait_for_server(&base_url);
@@ -797,7 +700,7 @@ mod tests {
         let activity_for_thread = Arc::clone(&activity);
 
         std::thread::spawn(move || {
-            let _ = run_server(&listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string());
+            let _ = run_server(&listen_for_thread, store_for_thread, activity_for_thread, None, "evt-42".to_string(), None);
         });
         let base_url = format!("http://{listen}");
         wait_for_server(&base_url);

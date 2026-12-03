@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>roc-server</title>
+<style>
+/* Same palette as the race dashboard (dashboard/assets/index.html). */
+:root {
+  --paper: #ffffff; --ground: #f2f4ef; --ink: #15191a; --muted: #59625f; --rule: #d5dbd4;
+  --course: #a4168f; --ok: #1f7a3a; --warn: #8a5a00; --alarm: #b3141d; color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b2020; --ground: #121616; --ink: #eef2ef; --muted: #a2aca8; --rule: #323a39;
+    --course: #e566d4; --ok: #63d083; --warn: #f3c04d; --alarm: #ff7a74; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums; }
+main { max-width: 760px; margin: 0 auto; padding: 16px 16px 48px; }
+header.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 1.15rem; margin: 0; }
+.sub { color: var(--muted); font-size: .85rem; }
+h2 { font-size: 1.05rem; margin: 28px 0 10px; }
+a { color: var(--course); }
+:focus-visible { outline: 3px solid var(--course); outline-offset: 2px; }
+.panel { background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; padding: 12px 14px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: .95rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.good { color: var(--ok); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
+.bad { color: var(--alarm); font-weight: 600; }
+.hint { color: var(--muted); font-size: .88rem; margin: 8px 0 0; }
+table { width: 100%; border-collapse: collapse; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; font-size: .92rem; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+th { color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+td.yes { color: var(--ok); font-weight: 700; }
+td.no { color: var(--muted); }
+@media (max-width: 420px) { .wide-only { display: none; } }
+.log { margin: 0; padding: 10px 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
+  font: .82rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>roc-server</h1>
+    <span class="sub" id="ident">Connecting…</span>
+  </header>
+  <p class="hint" id="dash-link-row" hidden><a id="dash-link" href="#">Open the race dashboard</a></p>
+
+  <h2>Status</h2>
+  <div class="panel"><dl class="facts" id="status"></dl></div>
+
+  <h2>MeOS</h2>
+  <div class="panel"><dl class="facts" id="meos"></dl>
+    <p class="hint">In MeOS: Automatic tasks → Online Input, URL <span id="roc-url"></span>, ROC protocol on,
+      competition ID as above.</p>
+  </div>
+
+  <h2>Recent punches</h2>
+  <div id="punches"></div>
+
+  <h2>Activity log</h2>
+  <pre class="log" id="log"></pre>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) e.append(c);
+  return e;
+}
+const ago = (s) => s == null ? "never" : s < 120 ? s + " s ago" : s < 7200 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago";
+const clock = (t) => [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60].map((n) => String(n).padStart(2, "0")).join(":");
+const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
+
+function render(v) {
+  $("ident").textContent = "Version " + v.version;
+  if (v.dashboard_url) { $("dash-link").href = v.dashboard_url; $("dash-link-row").hidden = false; }
+  $("roc-url").textContent = location.origin + "/roc";
+  $("status").replaceChildren(
+    ...fact("Competition", v.competition_id || "–"),
+    ...fact("lora-server", v.lora_reachable == null ? "Not checked" : v.lora_reachable ? "Reachable" : "Unreachable",
+      v.lora_reachable === false ? "bad" : v.lora_reachable ? "good" : ""),
+  );
+  const m = v.meos || {};
+  const s = v.store || {};
+  const pollCls = m.last_poll_secs_ago == null ? "bad" : m.last_poll_secs_ago > 120 ? "bad" : m.last_poll_secs_ago > 45 ? "warn" : "good";
+  $("meos").replaceChildren(
+    ...fact("Last poll", m.last_poll_secs_ago == null ? "Not since roc-server started" : ago(m.last_poll_secs_ago) +
+      (m.protocol ? " (" + m.protocol.toUpperCase() + ", lastId " + m.last_poll_last_id + ")" : ""), pollCls),
+    ...fact("Not yet fetched", s.unfetched == null ? "Unknown until MeOS polls" : String(s.unfetched) +
+      (s.unfetched && s.oldest_unfetched_secs_ago != null ? ", oldest " + ago(s.oldest_unfetched_secs_ago) : ""),
+      s.unfetched && s.oldest_unfetched_secs_ago > 90 ? "bad" : ""),
+    ...(m.last_rejected_secs_ago != null ? fact("Last rejected poll",
+      ago(m.last_rejected_secs_ago) + ', competition ID "' + (m.last_rejected_competition_id || "") + '"',
+      m.last_rejected_secs_ago <= 120 ? "bad" : "") : []),
+  );
+
+  const list = v.recent_punches || [];
+  $("punches").replaceChildren(list.length === 0 ? el("p", { class: "empty" }, "No punches yet for this competition.") :
+    el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "Card"), el("th", {}, "Control"), el("th", {}, "Time"),
+        el("th", { class: "wide-only" }, "From"), el("th", {}, "MeOS"))),
+      el("tbody", {}, list.map((p) => el("tr", {},
+        el("td", {}, String(p.card)), el("td", {}, String(p.station)), el("td", {}, clock(p.time_s)),
+        el("td", { class: "wide-only" }, /^\d+$/.test(p.source) ? "Node " + p.source : p.source),
+        el("td", { class: p.fetched ? "yes" : "no" }, p.fetched ? "✓" : "waiting"))))));
+
+  $("log").textContent = (v.log || []).join("\n") || "Nothing yet.";
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/status.json", { cache: "no-store" });
+    render(await r.json());
+  } catch (e) {
+    $("ident").textContent = "roc-server not answering";
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
