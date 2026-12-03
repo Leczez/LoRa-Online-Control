@@ -17,6 +17,17 @@ pub struct StoredPunch {
     pub time_s: u32,
 }
 
+/// One stored punch as shown on the dashboards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentPunch {
+    pub id: i64,
+    pub card_id: u32,
+    pub station: u8,
+    pub time_s: u32,
+    pub source: String,
+    pub received_at_unix: i64,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -90,6 +101,48 @@ impl Store {
             .collect())
     }
 
+    /// Newest punch id stored for `competition_id`, if any.
+    pub fn latest_id(&self, competition_id: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT MAX(id) FROM punches WHERE competition_id = ?1", [competition_id], |r| r.get(0))
+            .map_err(Into::into)
+    }
+
+    /// Punches of `competition_id` with id > `after_id` (not yet fetched by
+    /// MeOS): how many, and when the oldest arrived (unix seconds).
+    pub fn unfetched(&self, competition_id: &str, after_id: i64) -> Result<(usize, Option<i64>)> {
+        let conn = self.conn.lock().unwrap();
+        let (n, oldest): (i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), MIN(CAST(strftime('%s', received_at) AS INTEGER))
+             FROM punches WHERE competition_id = ?1 AND id > ?2",
+            rusqlite::params![competition_id, after_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((n as usize, oldest))
+    }
+
+    /// The newest `limit` punches of `competition_id`, newest first.
+    pub fn recent(&self, competition_id: &str, limit: usize) -> Result<Vec<RecentPunch>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, card_id, station, time_s, source, CAST(strftime('%s', received_at) AS INTEGER)
+             FROM punches WHERE competition_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![competition_id, limit as i64], |row| {
+            Ok(RecentPunch {
+                id: row.get(0)?,
+                card_id: row.get(1)?,
+                station: row.get(2)?,
+                time_s: row.get(3)?,
+                source: row.get(4)?,
+                received_at_unix: row.get(5)?,
+            })
+        })?;
+        Ok(rows
+            .filter_map(|r| r.inspect_err(|e| log::error!("corrupt punch row skipped: {e}")).ok())
+            .collect())
+    }
+
     /// Today's date (`YYYY-MM-DD`, server-local per SQLite's own `date('now')`)
     /// for prefixing the ROC format's timestamp column — see
     /// roc.rs::render_roc_text for why only the date, not a per-punch
@@ -106,6 +159,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unfetched_counts_after_id_and_scopes_competition() {
+        let store = Store::open(":memory:").unwrap();
+        let a = store.record(1, 31, 100, "10", "evt").unwrap();
+        store.record(2, 32, 200, "10", "evt").unwrap();
+        store.record(3, 33, 300, "10", "other").unwrap();
+        let (n, oldest) = store.unfetched("evt", a).unwrap();
+        assert_eq!(n, 1);
+        assert!(oldest.is_some());
+        assert_eq!(store.unfetched("evt", 0).unwrap().0, 2);
+        assert_eq!(store.unfetched("nope", 0).unwrap(), (0, None));
+        assert_eq!(store.latest_id("evt").unwrap(), Some(a + 1));
+        assert_eq!(store.latest_id("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn test_recent_newest_first_limited() {
+        let store = Store::open(":memory:").unwrap();
+        for i in 0..5 {
+            store.record(i, 31, 100 + i, "10", "evt").unwrap();
+        }
+        store.record(99, 31, 100, "10", "other").unwrap();
+        let recent = store.recent("evt", 3).unwrap();
+        assert_eq!(recent.iter().map(|p| p.card_id).collect::<Vec<_>>(), vec![4, 3, 2]);
+        assert_eq!(recent[0].source, "10");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!((recent[0].received_at_unix - now).abs() < 60);
+    }
 
     #[test]
     fn test_record_and_since() {

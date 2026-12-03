@@ -153,8 +153,8 @@ fn run_server(
             (Method::Get, "/mip") => handle_mip(&request, &url, &store, &activity, &competition_id),
             (Method::Get, "/roc") => handle_roc(&url, &store, &activity, &competition_id),
             (Method::Get, "/health") => text_response(200, "ok"),
-            (Method::Get, "/") => handle_dashboard(&activity, &lora_health_url),
-            (Method::Get, "/status.json") => handle_status_json(&activity, &lora_health_url),
+            (Method::Get, "/") => handle_dashboard(&activity, &lora_health_url, &store, &competition_id),
+            (Method::Get, "/status.json") => handle_status_json(&activity, &lora_health_url, &store, &competition_id),
             _ => text_response(404, "not found"),
         };
 
@@ -280,10 +280,14 @@ fn handle_mip(
     let actual_competition_id = competition_id_from_mip_request(request);
     if !competition_id_ok(expected_competition_id, actual_competition_id.as_deref()) {
         log::warn!("/mip request rejected: competition id {:?} doesn't match", actual_competition_id);
-        activity.lock().unwrap().push_log(format!("MIP poll rejected: competition id {:?}", actual_competition_id));
+        let mut a = activity.lock().unwrap();
+        a.push_log(format!("MIP poll rejected: competition id {:?}", actual_competition_id));
+        a.record_rejected(actual_competition_id.unwrap_or_default());
+        drop(a);
         return text_response(403, "wrong competition id");
     }
     let last_id = last_id_from_request(request, url);
+    activity.lock().unwrap().record_poll("mip", last_id);
     match store.since(last_id, expected_competition_id) {
         Ok(punches) => {
             let new_last_id = punches.last().map(|p| p.id).unwrap_or(last_id);
@@ -303,10 +307,14 @@ fn handle_roc(
     let actual_competition_id = competition_id_from_roc_request(url);
     if !competition_id_ok(expected_competition_id, actual_competition_id.as_deref()) {
         log::warn!("/roc request rejected: competition id {:?} doesn't match", actual_competition_id);
-        activity.lock().unwrap().push_log(format!("ROC poll rejected: competition id {:?}", actual_competition_id));
+        let mut a = activity.lock().unwrap();
+        a.push_log(format!("ROC poll rejected: competition id {:?}", actual_competition_id));
+        a.record_rejected(actual_competition_id.unwrap_or_default());
+        drop(a);
         return text_response(403, "wrong competition id");
     }
     let last_id: i64 = query_param(url, "lastId").and_then(|v| v.parse().ok()).unwrap_or(0);
+    activity.lock().unwrap().record_poll("roc", last_id);
     match store.since(last_id, expected_competition_id) {
         Ok(punches) => {
             let date = match store.today() {
@@ -342,14 +350,61 @@ struct DashboardView {
     lora_reachable: Option<bool>,
     sources: Vec<SourceView>,
     log: Vec<String>,
+    /// The competition ID this server serves.
+    competition_id: String,
+    meos: MeosView,
+    store: StoreView,
+    /// The newest punches of this competition, newest first.
+    recent_punches: Vec<RecentPunchView>,
+}
+
+#[derive(Serialize, Default)]
+struct MeosView {
+    last_poll_secs_ago: Option<u64>,
+    /// "roc" | "mip"
+    protocol: Option<&'static str>,
+    last_poll_last_id: Option<i64>,
+    last_rejected_secs_ago: Option<u64>,
+    last_rejected_competition_id: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+struct StoreView {
+    latest_id: Option<i64>,
+    /// Punches MeOS hasn't fetched yet; null until MeOS has polled since
+    /// this server started (see activity::unfetched_summary).
+    unfetched: Option<usize>,
+    oldest_unfetched_secs_ago: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct RecentPunchView {
+    id: i64,
+    card: u32,
+    station: u8,
+    time_s: u32,
+    source: String,
+    received_secs_ago: u64,
+    /// MeOS has polled past this punch's id.
+    fetched: bool,
+}
+
+const RECENT_PUNCHES: usize = 30;
+
+fn unix_secs_ago(unix: i64) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    (now - unix).max(0) as u64
 }
 
 fn secs_ago(t: std::time::SystemTime) -> u64 {
     std::time::SystemTime::now().duration_since(t).unwrap_or_default().as_secs()
 }
 
-fn build_dashboard(activity: &SharedActivity, lora_health_url: &Option<String>) -> DashboardView {
+fn build_dashboard(
+    activity: &SharedActivity, lora_health_url: &Option<String>, store: &Store, competition_id: &str,
+) -> DashboardView {
     let guard = activity.lock().unwrap();
+    let meos_state = guard.meos.clone();
     let mut sources: Vec<SourceView> = guard
         .sources
         .iter()
@@ -368,15 +423,58 @@ fn build_dashboard(activity: &SharedActivity, lora_health_url: &Option<String>) 
         .as_ref()
         .map(|url| ureq::get(url).timeout(std::time::Duration::from_secs(2)).call().is_ok());
 
-    DashboardView { version: version::VERSION, lora_reachable, sources, log }
+    let meos = MeosView {
+        last_poll_secs_ago: meos_state.last_poll.map(secs_ago),
+        protocol: meos_state.protocol,
+        last_poll_last_id: meos_state.last_poll_last_id,
+        last_rejected_secs_ago: meos_state.last_rejected.as_ref().map(|(at, _)| secs_ago(*at)),
+        last_rejected_competition_id: meos_state.last_rejected.map(|(_, id)| id),
+    };
+    let unfetched_raw = meos_state
+        .max_last_id
+        .and_then(|after| store.unfetched(competition_id, after).inspect_err(|e| log::error!("unfetched query failed: {e}")).ok());
+    let unfetched = activity::unfetched_summary(meos_state.max_last_id, unfetched_raw);
+    let store_view = StoreView {
+        latest_id: store.latest_id(competition_id).inspect_err(|e| log::error!("latest_id query failed: {e}")).ok().flatten(),
+        unfetched: unfetched.map(|(n, _)| n),
+        oldest_unfetched_secs_ago: unfetched.and_then(|(_, oldest)| oldest).map(unix_secs_ago),
+    };
+    let recent_punches = store
+        .recent(competition_id, RECENT_PUNCHES)
+        .inspect_err(|e| log::error!("recent punches query failed: {e}"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| RecentPunchView {
+            fetched: meos_state.max_last_id.is_some_and(|m| p.id <= m),
+            id: p.id,
+            card: p.card_id,
+            station: p.station,
+            time_s: p.time_s,
+            received_secs_ago: unix_secs_ago(p.received_at_unix),
+            source: p.source,
+        })
+        .collect();
+
+    DashboardView {
+        version: version::VERSION,
+        lora_reachable,
+        sources,
+        log,
+        competition_id: competition_id.to_string(),
+        meos,
+        store: store_view,
+        recent_punches,
+    }
 }
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn handle_status_json(activity: &SharedActivity, lora_health_url: &Option<String>) -> Response<std::io::Cursor<Vec<u8>>> {
-    let v = build_dashboard(activity, lora_health_url);
+fn handle_status_json(
+    activity: &SharedActivity, lora_health_url: &Option<String>, store: &Store, competition_id: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let v = build_dashboard(activity, lora_health_url, store, competition_id);
     let body = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string());
     let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     Response::from_string(body).with_header(header)
@@ -438,8 +536,10 @@ fn pill(good: bool, text: &str) -> String {
     format!("<span class=\"pill {}\">{}</span>", if good { "pill-good" } else { "pill-bad" }, text)
 }
 
-fn handle_dashboard(activity: &SharedActivity, lora_health_url: &Option<String>) -> Response<std::io::Cursor<Vec<u8>>> {
-    let v = build_dashboard(activity, lora_health_url);
+fn handle_dashboard(
+    activity: &SharedActivity, lora_health_url: &Option<String>, store: &Store, competition_id: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let v = build_dashboard(activity, lora_health_url, store, competition_id);
     let version = html_escape(v.version);
 
     let lora_cell = match v.lora_reachable {
@@ -546,6 +646,46 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// MeOS polls show up in /status.json: last poll, protocol, the
+    /// rejected competition ID, and which recent punches are fetched.
+    #[test]
+    fn test_status_json_reports_meos_polls_and_recent_punches() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let first = store.record(111, 31, 100, "10", "evt-42").unwrap();
+        store.record(222, 32, 200, "10", "evt-42").unwrap();
+        let activity = activity::new_shared();
+        let listen = free_listen_addr();
+        let (l, st, ac) = (listen.clone(), Arc::clone(&store), Arc::clone(&activity));
+        std::thread::spawn(move || {
+            let _ = run_server(&l, st, ac, None, "evt-42".to_string());
+        });
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+
+        let status = || -> serde_json::Value {
+            serde_json::from_str(&ureq::get(&format!("{base_url}/status.json")).call().unwrap().into_string().unwrap()).unwrap()
+        };
+        let before = status();
+        assert_eq!(before["competition_id"], "evt-42");
+        assert!(before["meos"]["last_poll_secs_ago"].is_null());
+        assert!(before["store"]["unfetched"].is_null(), "unknown before MeOS polls: {before}");
+
+        ureq::get(&format!("{base_url}/roc?unitId=evt-42&lastId={first}")).call().unwrap();
+        let _ = ureq::get(&format!("{base_url}/roc?unitId=wrong&lastId=0")).call();
+        let after = status();
+        assert_eq!(after["meos"]["protocol"], "roc");
+        assert_eq!(after["meos"]["last_poll_last_id"], first);
+        assert_eq!(after["meos"]["last_rejected_competition_id"], "wrong");
+        assert_eq!(after["store"]["unfetched"], 1);
+        assert_eq!(after["store"]["latest_id"], first + 1);
+        let recent = after["recent_punches"].as_array().unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["card"], 222);
+        assert_eq!(recent[0]["fetched"], false);
+        assert_eq!(recent[1]["fetched"], true);
+        assert_eq!(recent[1]["source"], "10");
     }
 
     /// Real run_server, real HTTP requests — not just competition_id_ok in
