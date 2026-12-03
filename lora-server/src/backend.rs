@@ -354,6 +354,12 @@ fn run_spi(args: Args) -> Result<()> {
 
 // ── Daemon loop ─────────────────────────────────────────────────────────────
 
+/// Local time of day in seconds — the SI time base test punches use.
+fn local_seconds_since_midnight() -> u32 {
+    use chrono::Timelike;
+    chrono::Local::now().num_seconds_from_midnight()
+}
+
 /// Records `msg` in the packet log the web dashboard (and lora-tui, via
 /// HttpRadio's polling of GET /status.json) reads — the daemon's only event
 /// sink now that lora-tui attaches over HTTP instead of a Unix socket.
@@ -724,6 +730,23 @@ fn run_daemon_loop(
                         log::error!("SETCFG command had invalid target or setting: {:?}", rest);
                     }
                 }
+            } else if let Some(rest) = cmd.strip_prefix("NODETESTPUNCH ") {
+                // "<addr> <station> <card>" — the web layer checks a test
+                // card is set; the time is stamped here, when it's sent.
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                match parts.as_slice() {
+                    [a, s, c] => match (a.parse::<u16>(), s.parse::<u8>(), c.parse::<u32>()) {
+                        (Ok(target), Ok(station), Ok(card_id)) => {
+                            let time_s = local_seconds_since_midnight();
+                            let setting = Setting::TestPunch { card_id, station, time_s };
+                            state.lock().unwrap().test_punch_commanded(target, card_id, station, time_s);
+                            send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                            pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
+                        }
+                        _ => log::error!("NODETESTPUNCH had invalid values: {:?}", rest),
+                    },
+                    _ => log::error!("NODETESTPUNCH expects <addr> <station> <card>: {:?}", rest),
+                }
             } else if let Some(rest) = cmd.strip_prefix("QUERYVERSION ") {
                 if let Ok(target) = rest.trim().parse::<u16>() {
                     // Fire-and-forget, unlike CMD's retry-tracked
@@ -812,6 +835,9 @@ fn run_daemon_loop(
             if cmd.attempts >= CMD_MAX_ATTEMPTS {
                 log::warn!("CMD to {} ({:?}) gave up after {} attempts", cmd.target, cmd.setting, cmd.attempts);
                 log_event(&state, format!("CMDERR {} {}", cmd.target, cmd.setting.encode()));
+                if matches!(cmd.setting, Setting::TestPunch { .. }) {
+                    state.lock().unwrap().test_punch_event(cmd.target, crate::daemon_state::TestPunchEvent::Failed);
+                }
                 return false;
             }
             cmd.attempts += 1;
@@ -957,6 +983,10 @@ fn run_daemon_loop(
                         state.lock().unwrap().record_punch(origin, pkt.rssi);
                         log_event(&state, format!("PUNCHRX {} {}", origin, readout.card_id));
                         for p in &readout.punches {
+                            state.lock().unwrap().test_punch_event(
+                                origin,
+                                crate::daemon_state::TestPunchEvent::PunchReceived { card_id: readout.card_id, station: p.station, time_s: p.time_s },
+                            );
                             if let Err(e) = punch_buffer.record(readout.card_id, p.station, p.time_s, &origin.to_string()) {
                                 log::error!("failed to buffer remote punch: {}", e);
                             }
@@ -1082,6 +1112,9 @@ fn run_daemon_loop(
                             if pending_commands.len() < had {
                                 log::info!("CMD to {} ({:?}) acked", origin, setting);
                                 log_event(&state, format!("CMDOK {} {}", origin, setting.encode()));
+                                if matches!(setting, Setting::TestPunch { .. }) {
+                                    state.lock().unwrap().test_punch_event(origin, crate::daemon_state::TestPunchEvent::Acked);
+                                }
                             }
                         }
                         Frame::Ack { commander, .. } if relay => {
@@ -2112,6 +2145,43 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        drop(cmd_tx);
+    }
+
+    /// NODETESTPUNCH turns into a TestPunch Command frame to the node, sent
+    /// through the same retry path as SETCFG, and starts tracking it.
+    #[test]
+    fn test_nodetestpunch_sends_command_frame() {
+        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+        let (_si_tx, si_rx) = std::sync::mpsc::channel();
+        let state = crate::daemon_state::new_shared();
+        let state_for_check = Arc::clone(&state);
+
+        std::thread::spawn(move || {
+            let _ = run_daemon_loop(
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                cmd_rx, radio, si_rx, punch_buffer, state,
+            );
+        });
+
+        cmd_tx.send("NODETESTPUNCH 10 31 511764".to_string()).unwrap();
+
+        let prefix = "TX 1 CMD 10 2 testpunch=511764/31/";
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let guard = state_for_check.lock().unwrap();
+            if guard.log.iter().any(|e| e.line.starts_with(prefix)) {
+                let tp = &guard.node_test_punches[&10];
+                assert_eq!((tp.card_id, tp.station), (511764, 31));
+                assert_eq!(tp.state, crate::daemon_state::TestPunchState::Commanded);
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "NODETESTPUNCH never produced a TestPunch command send");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(cmd_tx);
     }
 

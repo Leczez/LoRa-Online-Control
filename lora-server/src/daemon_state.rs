@@ -55,9 +55,49 @@ pub struct NodeStatus {
     pub punch_count: u64,
 }
 
+/// How far a node test punch has got. Only moves forward: Commanded ->
+/// Acked -> Received, or Commanded -> Failed (no ack after all retries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestPunchState {
+    Commanded,
+    Acked,
+    Received,
+    Failed,
+}
+
+impl TestPunchState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TestPunchState::Commanded => "commanded",
+            TestPunchState::Acked => "acked",
+            TestPunchState::Received => "received",
+            TestPunchState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeTestPunch {
+    pub card_id: u32,
+    pub station: u8,
+    pub time_s: u32,
+    pub state: TestPunchState,
+    /// When it was commanded.
+    pub at: SystemTime,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TestPunchEvent {
+    Acked,
+    Failed,
+    PunchReceived { card_id: u32, station: u8, time_s: u32 },
+}
+
 pub struct DaemonState {
     pub log: VecDeque<LogEntry>,
     pub nodes: HashMap<u16, NodeStatus>,
+    /// The latest test punch commanded per node.
+    pub node_test_punches: HashMap<u16, NodeTestPunch>,
     next_seq: u64,
     /// When this daemon started — the dashboard's grace period for an
     /// expected node that hasn't been heard yet counts from here.
@@ -66,7 +106,13 @@ pub struct DaemonState {
 
 impl Default for DaemonState {
     fn default() -> Self {
-        Self { log: VecDeque::new(), nodes: HashMap::new(), next_seq: 0, started: SystemTime::now() }
+        Self {
+            log: VecDeque::new(),
+            nodes: HashMap::new(),
+            node_test_punches: HashMap::new(),
+            next_seq: 0,
+            started: SystemTime::now(),
+        }
     }
 }
 
@@ -99,6 +145,30 @@ impl DaemonState {
         }
         if let Some(present) = si_present {
             entry.si_present = Some(present);
+        }
+    }
+
+    /// Starts tracking a new test punch for `node`, replacing any previous one.
+    pub fn test_punch_commanded(&mut self, node: u16, card_id: u32, station: u8, time_s: u32) {
+        self.node_test_punches.insert(
+            node,
+            NodeTestPunch { card_id, station, time_s, state: TestPunchState::Commanded, at: SystemTime::now() },
+        );
+    }
+
+    pub fn test_punch_event(&mut self, node: u16, ev: TestPunchEvent) {
+        let Some(tp) = self.node_test_punches.get_mut(&node) else { return };
+        match ev {
+            TestPunchEvent::Acked if tp.state == TestPunchState::Commanded => tp.state = TestPunchState::Acked,
+            TestPunchEvent::Failed if tp.state == TestPunchState::Commanded => tp.state = TestPunchState::Failed,
+            // The punch itself is the real proof — it counts even if the
+            // ack got lost and the command was given up on.
+            TestPunchEvent::PunchReceived { card_id, station, time_s }
+                if (card_id, station, time_s) == (tp.card_id, tp.station, tp.time_s) =>
+            {
+                tp.state = TestPunchState::Received
+            }
+            _ => {}
         }
     }
 
@@ -147,6 +217,33 @@ mod tests {
         // reset to 1 just because earlier entries were evicted.
         assert_eq!(state.log.front().unwrap().seq, 6);
         assert_eq!(state.log.back().unwrap().seq, (LOG_CAPACITY + 5) as u64);
+    }
+
+    #[test]
+    fn test_punch_progress_commanded_acked_received() {
+        let mut state = DaemonState::default();
+        state.test_punch_commanded(10, 511764, 31, 43200);
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Commanded);
+        state.test_punch_event(10, TestPunchEvent::Acked);
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Acked);
+        state.test_punch_event(10, TestPunchEvent::PunchReceived { card_id: 511764, station: 31, time_s: 43200 });
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Received);
+        // A late ack (retry) doesn't move it backwards.
+        state.test_punch_event(10, TestPunchEvent::Acked);
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Received);
+    }
+
+    #[test]
+    fn test_punch_received_ignores_non_matching_punch() {
+        let mut state = DaemonState::default();
+        state.test_punch_commanded(10, 511764, 31, 43200);
+        state.test_punch_event(10, TestPunchEvent::PunchReceived { card_id: 511764, station: 31, time_s: 43201 });
+        state.test_punch_event(10, TestPunchEvent::PunchReceived { card_id: 1, station: 31, time_s: 43200 });
+        state.test_punch_event(11, TestPunchEvent::PunchReceived { card_id: 511764, station: 31, time_s: 43200 });
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Commanded);
+        assert!(!state.node_test_punches.contains_key(&11));
+        state.test_punch_event(10, TestPunchEvent::Failed);
+        assert_eq!(state.node_test_punches[&10].state, TestPunchState::Failed);
     }
 
     #[test]

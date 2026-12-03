@@ -85,6 +85,32 @@ struct StatusView {
     expected_nodes: Vec<u16>,
     /// Card number test punches use; null = test punches refused.
     test_card_id: Option<u32>,
+    /// The latest test punch commanded per node and how far it got.
+    node_test_punches: Vec<NodeTestPunchView>,
+}
+
+#[derive(Serialize)]
+struct NodeTestPunchView {
+    addr: u16,
+    card_id: u32,
+    station: u8,
+    time_s: u32,
+    /// "commanded" | "acked" | "received" | "failed"
+    state: &'static str,
+    secs_ago: u64,
+}
+
+/// Daemon command text for POST /nodetestpunch: "NODETESTPUNCH <addr>
+/// <station> <card>". Station defaults to the node's address (a node
+/// doesn't know which control it stands at), so it must fit a u8.
+fn node_test_punch_command(form: &HashMap<&str, &str>, test_card: Option<u32>) -> Result<String, String> {
+    let card = test_card.ok_or_else(|| "set a test card number first".to_string())?;
+    let addr: u16 = form.get("addr").and_then(|s| s.trim().parse().ok()).ok_or_else(|| "missing/invalid addr".to_string())?;
+    let station: u8 = match form.get("station").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(s) => s.parse().map_err(|_| format!("station must be 0-255: {s}"))?,
+        None => u8::try_from(addr).map_err(|_| format!("node {addr} needs an explicit station (0-255)"))?,
+    };
+    Ok(format!("NODETESTPUNCH {addr} {station} {card}"))
 }
 
 #[derive(Serialize, Default)]
@@ -149,6 +175,19 @@ fn build_status(ctx: &WebContext) -> StatusView {
     let own_addr = *own_addr;
     let guard = state.lock().unwrap();
     let started_secs_ago = secs_ago(guard.started);
+    let mut node_test_punches: Vec<NodeTestPunchView> = guard
+        .node_test_punches
+        .iter()
+        .map(|(&addr, t)| NodeTestPunchView {
+            addr,
+            card_id: t.card_id,
+            station: t.station,
+            time_s: t.time_s,
+            state: t.state.as_str(),
+            secs_ago: secs_ago(t.at),
+        })
+        .collect();
+    node_test_punches.sort_by_key(|t| t.addr);
     let mut nodes: Vec<NodeView> = guard
         .nodes
         .iter()
@@ -195,6 +234,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
         push: build_push_view(ctx),
         expected_nodes: settings.expected_nodes,
         test_card_id: settings.test_card_id,
+        node_test_punches,
     }
 }
 
@@ -540,6 +580,21 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             Err(e) => Response::from_string(e).with_status_code(400),
                         }
                     }
+                    // Asks a node to send a test punch over LoRa; progress
+                    // shows in /status.json's node_test_punches.
+                    (Method::Post, "/nodetestpunch") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        let test_card = ctx.settings.lock().unwrap().test_card_id;
+                        match node_test_punch_command(&form, test_card) {
+                            Ok(cmd) => match cmd_tx.send(cmd) {
+                                Ok(()) => Response::from_string("ok"),
+                                Err(_) => command_channel_down(),
+                            },
+                            Err(e) => Response::from_string(e).with_status_code(400),
+                        }
+                    }
                     (Method::Post, "/testpunch") => {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
@@ -760,6 +815,37 @@ mod tests {
         assert_eq!(url_decode("a%zz"), "a%zz");
         assert_eq!(url_decode("50%"), "50%");
         assert_eq!(url_decode("%C3%A5"), "å");
+    }
+
+    fn form<'a>(pairs: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn node_test_punch_refused_without_test_card() {
+        let err = node_test_punch_command(&form(&[("addr", "10")]), None).unwrap_err();
+        assert_eq!(err, "set a test card number first");
+    }
+
+    #[test]
+    fn node_test_punch_station_defaults_to_addr() {
+        assert_eq!(node_test_punch_command(&form(&[("addr", "10")]), Some(511764)), Ok("NODETESTPUNCH 10 10 511764".to_string()));
+        assert_eq!(
+            node_test_punch_command(&form(&[("addr", "10"), ("station", "31")]), Some(511764)),
+            Ok("NODETESTPUNCH 10 31 511764".to_string())
+        );
+        // An empty station field (form left blank) also means "default".
+        assert_eq!(
+            node_test_punch_command(&form(&[("addr", "10"), ("station", "")]), Some(511764)),
+            Ok("NODETESTPUNCH 10 10 511764".to_string())
+        );
+    }
+
+    #[test]
+    fn node_test_punch_rejects_station_over_255() {
+        assert!(node_test_punch_command(&form(&[("addr", "10"), ("station", "256")]), Some(1)).is_err());
+        assert!(node_test_punch_command(&form(&[("addr", "300")]), Some(1)).is_err(), "addr 300 can't default a u8 station");
+        assert!(node_test_punch_command(&form(&[]), Some(1)).is_err());
     }
 
     /// Real spawn_server() against real HTTP requests: confirms node data
