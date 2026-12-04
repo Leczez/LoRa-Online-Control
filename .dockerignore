@@ -1,6 +1,0 @@
-target
-.git
-docs
-*.md
-lora-server/container/lora-server
-lora-server/container/lora-tui
