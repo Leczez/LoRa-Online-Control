@@ -209,3 +209,5 @@ __marimo__/
 # Binaries copied in by scripts/deploy.py before building the lora-server image
 /lora-server/container/lora-server
 /lora-server/container/lora-tui
+/roc-server/container/roc-server
+/dashboard/container/dashboard

@@ -7,7 +7,7 @@
 //     build time instead of hardcoding CARGO_PKG_VERSION means VERSION is
 //     the actual single source of truth: `cat VERSION` and what a deployed
 //     binary reports can never drift apart. Falls back to CARGO_PKG_VERSION
-//     if the file is missing rather than failing the build — see Dockerfile
+//     if the file is missing rather than failing the build
 //     for how it reaches the Docker build context (explicitly COPYed in,
 //     same as Cargo.toml/Cargo.lock).
 //   - GIT_SHA, a git-describe string — lets a deployed binary answer "what
@@ -16,16 +16,11 @@
 //     reach it differently:
 //       - `cargo build`/`cargo test` on a dev machine: .git is right there,
 //         so just run `git describe` directly.
-//       - `podman-compose build` (compose/roc-server.yml, run by
-//         scripts/deploy.py — this crate's only deploy path): the
-//         .dockerignore excludes .git from
-//         the build context entirely (and even on a remote build,
-//         deploy.py's rsync excludes it too before syncing
-//         source over), so there's no working .git inside the image at
-//         all. deploy.py computes GIT_SHA on the host, where
-//         git does work, and forwards it in as a container build ARG (see
-//         Dockerfile's `ARG GIT_SHA` / `ENV GIT_SHA`) — so this script
-//         only needs to prefer an already-set GIT_SHA over trying to run
+//       - `cross build` (scripts/deploy.py, this crate's deploy path):
+//         cross builds inside a container that can't see the worktree's
+//         real .git, so deploy.py computes GIT_SHA on the host and cross
+//         forwards it (Cross.toml's `passthrough = ["GIT_SHA"]`) — so this
+//         script only needs to prefer an already-set GIT_SHA over running
 //         git itself. Falls back to "unknown" if neither is available.
 fn main() {
     let semver = std::fs::read_to_string("../VERSION")

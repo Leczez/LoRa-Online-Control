@@ -1,0 +1,12 @@
+# Runtime image for the competition monitor. The binary is cross-compiled on
+# the deploying machine (scripts/deploy.py, via `cross`) and copied next to
+# this file. By hand: put an aarch64 (or native) dashboard binary here, then
+#   podman build -t localhost/dashboard:latest dashboard/container
+FROM debian:bookworm-slim
+RUN useradd -r -U -M dashboard
+COPY dashboard /usr/local/bin/dashboard
+
+ENV DASHBOARD_LISTEN=0.0.0.0:8090
+EXPOSE 8090
+USER dashboard
+ENTRYPOINT ["/usr/local/bin/dashboard"]

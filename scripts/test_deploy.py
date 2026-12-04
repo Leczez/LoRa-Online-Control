@@ -220,7 +220,7 @@ def test_plan_env_dashboard_template():
     assert plan.values["DASHBOARD_LORA_URL"] == "http://127.0.0.1:8082"
     assert plan.values["DASHBOARD_ROC_URL"] == "http://127.0.0.1:8080"
     assert plan.values["DASHBOARD_LISTEN"] == "0.0.0.0:8090"
-    assert "dashboard" in deploy.COMPOSE_FILES and "dashboard" in deploy.SYNC_PATHS
+    assert "dashboard" in deploy.COMPOSE_FILES and "dashboard/container" in deploy.SYNC_PATHS
 
 
 def test_listen_port_for_dashboard_key():
@@ -238,3 +238,62 @@ def test_compose_build_uses_host_network():
     up = deploy.compose_command("all.yml", "up -d --no-build --force-recreate", "abc123")
     assert "--podman-build-args" not in up
     assert "GIT_SHA=abc123" in up
+
+
+# ── Skipping unchanged services ──
+
+
+def test_fingerprint_follows_file_contents(tmp_path):
+    (tmp_path / "a").write_text("one")
+    (tmp_path / "b").write_text("two")
+    fp = deploy.fingerprint_files(tmp_path, ["a", "b"])
+    assert fp == deploy.fingerprint_files(tmp_path, ["b", "a"]), "order of the list doesn't matter"
+    (tmp_path / "b").write_text("changed")
+    assert deploy.fingerprint_files(tmp_path, ["a", "b"]) != fp
+    (tmp_path / "b").write_text("two")
+    assert deploy.fingerprint_files(tmp_path, ["a", "b"]) == fp
+    # A renamed file with the same content is a different input.
+    (tmp_path / "c").write_text("two")
+    assert deploy.fingerprint_files(tmp_path, ["a", "c"]) != fp
+
+
+def test_service_inputs_cover_shared_crates():
+    assert "monitor-rules" in deploy.SERVICES["lora-server"].inputs
+    assert "sx127x" in deploy.SERVICES["lora-server"].inputs
+    assert "monitor-rules" in deploy.SERVICES["dashboard"].inputs
+    assert "roc-server" in deploy.SERVICES["roc-server"].inputs
+    for name in ("Cargo.lock", "VERSION", "Cross.toml"):
+        assert name in deploy.COMMON_INPUTS
+
+
+def test_service_files_exclude_built_binaries():
+    files = deploy.service_files("roc-server")
+    assert "roc-server/src/main.rs" in files
+    assert "roc-server/container/Containerfile" in files
+    assert not any(f.endswith("/container/roc-server") for f in files)
+
+
+def test_decide_action():
+    image = deploy.RemoteImage(fingerprint="abc", image_id="img1", container_image="img1", running=True)
+    assert deploy.decide_action("abc", image, env_changed=False) == "unchanged"
+    assert deploy.decide_action("abc", image, env_changed=True) == "restart"
+    stopped = deploy.RemoteImage(fingerprint="abc", image_id="img1", container_image="img1", running=False)
+    assert deploy.decide_action("abc", stopped, env_changed=False) == "restart"
+    stale = deploy.RemoteImage(fingerprint="abc", image_id="img2", container_image="img1", running=True)
+    assert deploy.decide_action("abc", stale, env_changed=False) == "restart"
+    assert deploy.decide_action("new", image, env_changed=False) == "build"
+    assert deploy.decide_action("abc", None, env_changed=False) == "build"
+
+
+def test_parse_remote_images():
+    out = "lora-server abc img1 img1 true\nroc-server - img2 - false\n"
+    parsed = deploy.parse_remote_images(out)
+    assert parsed["lora-server"] == deploy.RemoteImage("abc", "img1", "img1", True)
+    assert parsed["roc-server"] == deploy.RemoteImage(None, "img2", None, False)
+    assert "dashboard" not in parsed
+
+
+def test_compose_command_targets_services_and_labels_fingerprints():
+    cmd = deploy.compose_command("all.yml", "build", "sha1", services=["roc-server"], fingerprints={"roc-server": "fp9"})
+    assert cmd.endswith("-f all.yml build roc-server")
+    assert "LOC_FP_ROC_SERVER=fp9" in cmd

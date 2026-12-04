@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import getpass
+import hashlib
 import os
 import re
 import shlex
@@ -57,11 +58,29 @@ WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_DIR = "/opt/lora-online-control"
 COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml", "dashboard": "dashboard.yml",
                  "all": "all.yml"}
-# What the host needs from the repo: compose files, the lora-server image
-# context, and everything roc-server's Dockerfile builds from.
-SYNC_PATHS = ["Cargo.toml", "Cargo.lock", "VERSION", ".dockerignore", "compose", "sx127x", "lora-server", "roc-server",
-              "dashboard", "monitor-rules"]
+# Everything is compiled on the deploying machine (cross); the host only gets
+# the compose files and each service's runtime image context with its binary.
+SYNC_PATHS = ["compose", "lora-server/container", "roc-server/container", "dashboard/container"]
 LORA_IMAGE_CONTEXT = "lora-server/container"
+
+
+@dataclass(frozen=True)
+class Service:
+    package: str            # cargo package to cross-compile
+    binaries: tuple[str, ...]
+    context: str            # runtime image context (gets the binaries)
+    inputs: tuple[str, ...]  # repo paths whose contents decide whether a rebuild is needed
+
+
+SERVICES = {
+    "lora-server": Service("lora-server", ("lora-server", "lora-tui"), "lora-server/container",
+                           ("lora-server", "sx127x", "monitor-rules")),
+    "roc-server": Service("roc-server", ("roc-server",), "roc-server/container", ("roc-server",)),
+    "dashboard": Service("dashboard", ("dashboard",), "dashboard/container", ("dashboard", "monitor-rules")),
+}
+# Inputs every service shares (workspace manifest, lockfile, version, cross config).
+COMMON_INPUTS = ("Cargo.toml", "Cargo.lock", "VERSION", "Cross.toml")
+FINGERPRINT_LABEL = "lora-online-control.fingerprint"
 LEGACY_LORA_UNIT = "/etc/systemd/system/lora-server.service"
 LEGACY_LORA_ENV = "/etc/lora-cli/env"
 PLACEHOLDER_COMPETITION_ID = "your-competition-id"
@@ -534,27 +553,100 @@ def show_env_plan(plan: EnvPlan) -> None:
         print(f"error: {e}", file=sys.stderr)
 
 
-def cross_build(rust_target: str, sha: str) -> tuple[Path, Path]:
+def cross_build(rust_target: str, sha: str, services: list[str]) -> None:
+    """Cross-compiles `services` and copies their binaries into their image contexts."""
     if shutil.which("cross") is None:
         raise DeployError("`cross` not found — install it with: cargo install cross")
     engine = os.environ.get("CROSS_CONTAINER_ENGINE", "podman")
     if shutil.which(engine) is None:
         raise DeployError(f"container engine '{engine}' not found (needed by cross) — install it or set CROSS_CONTAINER_ENGINE=docker")
-    info(f"cross-compiling lora-server + lora-tui for {rust_target} (using {engine})")
+    info(f"cross-compiling {', '.join(services)} for {rust_target} (using {engine})")
     # GIT_SHA is computed here, on the host, because cross builds inside a
     # container that can't see a worktree's real .git — Cross.toml passes it
-    # through, lora-server/build.rs reads it.
+    # through, each build.rs reads it.
     env = {**os.environ, "GIT_SHA": sha, "CROSS_CONTAINER_ENGINE": engine}
-    result = subprocess.run(["cross", "build", "--release", "-p", "lora-server", "--target", rust_target],
+    packages = [arg for s in services for arg in ("-p", SERVICES[s].package)]
+    result = subprocess.run(["cross", "build", "--release", *packages, "--target", rust_target],
                             cwd=WORKSPACE_ROOT, env=env, check=False)
     if result.returncode != 0:
         raise DeployError("cross build failed")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", WORKSPACE_ROOT / "target"))
-    bins = (target_dir / rust_target / "release" / "lora-server", target_dir / rust_target / "release" / "lora-tui")
-    for b in bins:
-        if not b.is_file():
-            raise DeployError(f"expected binary not found at {b}")
-    return bins
+    for name in services:
+        svc = SERVICES[name]
+        for b in svc.binaries:
+            built = target_dir / rust_target / "release" / b
+            if not built.is_file():
+                raise DeployError(f"expected binary not found at {built}")
+            shutil.copy2(built, WORKSPACE_ROOT / svc.context / b)
+
+
+def fingerprint_files(root: Path, files: list[str]) -> str:
+    """A hash of the given files' paths and contents, independent of list order."""
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.encode() + b"\0")
+        h.update((root / rel).read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def service_files(service: str) -> list[str]:
+    """The files a service's image is built from: tracked or new, not ignored
+    (so the built binaries copied into the image context don't count)."""
+    paths = [*SERVICES[service].inputs, *COMMON_INPUTS]
+    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "--", *paths],
+                         cwd=WORKSPACE_ROOT, capture_output=True, text=True, check=True).stdout
+    return [f for f in out.splitlines() if (WORKSPACE_ROOT / f).is_file()]
+
+
+def service_fingerprint(service: str) -> str:
+    return fingerprint_files(WORKSPACE_ROOT, service_files(service))
+
+
+@dataclass(frozen=True)
+class RemoteImage:
+    fingerprint: str | None     # label on the host's current image
+    image_id: str | None        # that image's id
+    container_image: str | None  # the image the service's container runs
+    running: bool
+
+
+REMOTE_IMAGES_SCRIPT = f"""\
+for s in {' '.join(SERVICES)}; do
+  fp=$(podman image inspect localhost/$s:latest --format '{{{{index .Config.Labels "{FINGERPRINT_LABEL}"}}}}' 2>/dev/null)
+  id=$(podman image inspect localhost/$s:latest --format '{{{{.Id}}}}' 2>/dev/null)
+  ci=$(podman container inspect $s --format '{{{{.Image}}}}' 2>/dev/null)
+  run=$(podman container inspect $s --format '{{{{.State.Running}}}}' 2>/dev/null)
+  echo "$s ${{fp:--}} ${{id:--}} ${{ci:--}} ${{run:-false}}"
+done
+"""
+
+
+def parse_remote_images(out: str) -> dict[str, RemoteImage]:
+    """Parses REMOTE_IMAGES_SCRIPT's output; '-' or '<no value>' = unknown."""
+    def val(v: str) -> str | None:
+        return None if v in ("-", "<no value>", "") else v
+    images: dict[str, RemoteImage] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 5 or parts[0] not in SERVICES:
+            continue
+        name, fp, image_id, container_image, running = parts
+        if val(image_id) is None:
+            continue
+        images[name] = RemoteImage(val(fp), val(image_id), val(container_image), running == "true")
+    return images
+
+
+def decide_action(local_fp: str, remote: RemoteImage | None, env_changed: bool) -> str:
+    """'build' (new code), 'restart' (same image, but settings changed or the
+    container isn't running it), or 'unchanged'."""
+    if remote is None or remote.fingerprint != local_fp:
+        return "build"
+    if env_changed or not remote.running or remote.container_image != remote.image_id:
+        return "restart"
+    return "unchanged"
+
 
 
 def ensure_podman_compose(remote: Remote) -> None:
@@ -573,15 +665,14 @@ def ensure_podman_compose(remote: Remote) -> None:
 def sync_sources(remote: Remote) -> None:
     user = remote.run("whoami").stdout.strip()
     remote.sudo(f"mkdir -p {REMOTE_DIR} && chown {shlex.quote(user)} {REMOTE_DIR}")
-    info(f"syncing compose files and sources to {remote.host}:{REMOTE_DIR}")
-    # The lora-server binaries are copied in separately; excluded files are
-    # also protected from --delete, so a roc-server-only deploy keeps them.
+    info(f"syncing compose files and image contexts to {remote.host}:{REMOTE_DIR}")
+    # --relative keeps e.g. roc-server/container/ at the same path on the
+    # host; --delete only acts inside the synced folders.
     rsync = subprocess.run(
-        ["rsync", "-az", "--delete", "--exclude", "target", "--exclude", ".git",
-         "--exclude", f"/{LORA_IMAGE_CONTEXT}/lora-server", "--exclude", f"/{LORA_IMAGE_CONTEXT}/lora-tui",
+        ["rsync", "-az", "--relative", "--delete",
          "-e", shlex.join(["ssh", *remote.ssh_opts]),
-         *[str(WORKSPACE_ROOT / p) for p in SYNC_PATHS], f"{remote.host}:{REMOTE_DIR}/"],
-        check=False,
+         *[f"./{p}" for p in SYNC_PATHS], f"{remote.host}:{REMOTE_DIR}/"],
+        cwd=WORKSPACE_ROOT, check=False,
     )
     if rsync.returncode != 0:
         raise DeployError("rsync failed")
@@ -600,23 +691,29 @@ def write_env(remote: Remote, plan: EnvPlan) -> None:
     info(f"wrote {path}" + ("" if plan.created else f" (previous version saved as {path}.bak-{stamp})"))
 
 
-def compose_command(compose_file: str, args: str, sha: str) -> str:
+def compose_command(compose_file: str, args: str, sha: str, services: list[str] | None = None,
+                    fingerprints: dict[str, str] | None = None) -> str:
     # podman-compose 1.3 changes into the compose file's folder and then opens
     # the file by the name it was given — so run from that folder.
     # Builds use the host's network: a Docker daemon on the same host sets
     # the FORWARD policy to DROP, which silently blocks podman's build
-    # bridge (apt-get in the Dockerfile then can't resolve anything). The
-    # running containers already use host networking, so only builds need it.
+    # bridge. The running containers already use host networking.
     build_net = "--podman-build-args=--network=host " if args.split()[0] == "build" else ""
-    return (f"cd {REMOTE_DIR}/compose && env GIT_SHA={shlex.quote(sha)} "
-            f"podman-compose {build_net}-f {compose_file} {args}")
+    fp_env = "".join(f"LOC_FP_{name.upper().replace('-', '_')}={shlex.quote(fp)} "
+                     for name, fp in (fingerprints or {}).items())
+    targets = "".join(f" {shlex.quote(s)}" for s in (services or []))
+    return (f"cd {REMOTE_DIR}/compose && env GIT_SHA={shlex.quote(sha)} {fp_env}"
+            f"podman-compose {build_net}-f {compose_file} {args}{targets}")
 
 
-def compose(remote: Remote, compose_file: str, args: str, sha: str) -> None:
-    remote.sudo(compose_command(compose_file, args, sha), stream=True)
+def compose(remote: Remote, compose_file: str, args: str, sha: str, services: list[str] | None = None,
+            fingerprints: dict[str, str] | None = None) -> None:
+    remote.sudo(compose_command(compose_file, args, sha, services, fingerprints), stream=True)
 
 
-def verify_lora_server(remote: Remote, since_epoch: str, sha: str, timeout_s: int = 40) -> None:
+def verify_lora_server(remote: Remote, since_epoch: str, sha: str | None, timeout_s: int = 40) -> None:
+    """`sha` = the version just built, checked against the startup line;
+    None after a restart without a rebuild (the version is unchanged)."""
     info("waiting for lora-server to bring up the radio")
     deadline = time.monotonic() + timeout_s
     lines: list[str] = []
@@ -631,7 +728,7 @@ def verify_lora_server(remote: Remote, since_epoch: str, sha: str, timeout_s: in
             for l in lines:
                 if "starting on" in l or "module ready" in l:
                     print(f"    {l}")
-            if sha not in start:
+            if sha and sha not in start:
                 warn(f"the running version doesn't look like {sha} — check the line above")
             return
     print("\n".join(f"    {l}" for l in lines[-15:]) or "    (no log output)", file=sys.stderr)
@@ -665,18 +762,28 @@ def verify_dashboard(remote: Remote, port: int, timeout_s: int = 60) -> None:
 
 
 def deploy(remote: Remote, what: str, plans: dict[str, EnvPlan], rust_target: str, sha: str) -> None:
-    do_lora, do_roc = "lora-server" in plans, "roc-server" in plans
     compose_file = COMPOSE_FILES[what]
-
-    bins = cross_build(rust_target, sha) if do_lora else None
     if shutil.which("rsync") is None:
         raise DeployError("rsync not found locally")
 
     ensure_podman_compose(remote)
+    fingerprints = {name: service_fingerprint(name) for name in plans}
+    remote_images = parse_remote_images(remote.sudo(REMOTE_IMAGES_SCRIPT, check=False).stdout)
+    actions = {name: decide_action(fingerprints[name], remote_images.get(name), plans[name].changed) for name in plans}
+    for name, action in actions.items():
+        info({"build": f"{name}: changed — building",
+              "restart": f"{name}: code unchanged, restarting (settings changed or not running)",
+              "unchanged": f"{name}: unchanged — left running"}[action])
+    to_build = [n for n, a in actions.items() if a == "build"]
+    to_start = [n for n, a in actions.items() if a != "unchanged"]
+    if not to_start:
+        info("nothing to do")
+        return
+
+    if to_build:
+        cross_build(rust_target, sha, to_build)
     sync_sources(remote)
-    if bins:
-        for b in bins:
-            remote.copy(b, f"{REMOTE_DIR}/{LORA_IMAGE_CONTEXT}/{b.name}")
+    if "lora-server" in to_build:
         # lora-tui on the host too: `ssh host lora-tui` keeps working (it
         # attaches to the container's dashboard port over host networking).
         remote.sudo(f"install -m 755 {REMOTE_DIR}/{LORA_IMAGE_CONTEXT}/lora-tui /usr/local/bin/lora-tui && "
@@ -684,36 +791,36 @@ def deploy(remote: Remote, what: str, plans: dict[str, EnvPlan], rust_target: st
     for plan in plans.values():
         write_env(remote, plan)
 
-    info(f"building images ({compose_file})")
-    compose(remote, compose_file, "build", sha)
+    if to_build:
+        info(f"building images: {', '.join(to_build)}")
+        compose(remote, compose_file, "build", sha, to_build, {n: fingerprints[n] for n in to_build})
 
     # Switch-over, kept short: only now stop whatever ran before.
-    if do_lora:
+    if "lora-server" in to_start:
         out = remote.sudo(LEGACY_LORA_CLEANUP).stdout.strip()
         if out:
             print(out)
-    if do_roc:
+    if "roc-server" in to_start:
         out = remote.sudo(DOCKER_ROC_MIGRATION).stdout.strip()
         for line in out.splitlines():
             if line.startswith("MIGRATED "):
                 info(f"copied roc-server's punch database from Docker volume {line.split()[1]} into podman volume "
                      "roc-server-data (the Docker volume is kept as a backup)")
-                # Same Dockerfile, so normally the same uid — but make sure.
                 remote.sudo("podman run --rm --user root --entrypoint chown -v roc-server-data:/data "
                             "localhost/roc-server:latest -R roc-server:roc-server /data")
             else:
                 print(line)
 
     since = remote.run("date +%s").stdout.strip()
-    info("starting containers")
-    compose(remote, compose_file, "up -d --no-build --force-recreate", sha)
+    info(f"starting: {', '.join(to_start)}")
+    compose(remote, compose_file, "up -d --no-build --force-recreate", sha, to_start)
     remote.sudo("podman image prune -f >/dev/null", check=False)
 
-    if do_lora:
-        verify_lora_server(remote, since, sha)
-    if do_roc:
+    if "lora-server" in to_start:
+        verify_lora_server(remote, since, sha if "lora-server" in to_build else None)
+    if "roc-server" in to_start:
         verify_roc_server(remote, listen_port(plans["roc-server"].values))
-    if "dashboard" in plans:
+    if "dashboard" in to_start:
         verify_dashboard(remote, listen_port(plans["dashboard"].values, default=8090, key="DASHBOARD_LISTEN"))
 
 

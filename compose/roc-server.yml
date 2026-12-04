@@ -3,9 +3,9 @@
 # reach. compose/all.yml runs it together with lora-server.
 #
 # Deployed by scripts/deploy.py, which validates /etc/roc-server/env first.
-# By hand, from the repo (or /opt/lora-online-control on the Pi):
-#   sudo env GIT_SHA=$(git describe --always --dirty=.dirty --abbrev=8) \
-#     podman-compose -f compose/roc-server.yml up -d --build
+# By hand: cross-compile the binary for the host's architecture and put it
+# in roc-server/container/ first (deploy.py does this), then from the repo:
+#   sudo podman-compose -f compose/roc-server.yml up -d --build
 name: lora-online-control
 
 # Plain containers rather than a podman-compose pod, so each service can be
@@ -16,13 +16,13 @@ x-podman:
 services:
   roc-server:
     build:
-      # Builds from the repo root: roc-server is a Cargo workspace member.
-      context: ..
-      dockerfile: roc-server/Dockerfile
-      # The build context has no .git (see .dockerignore), so the version
-      # is computed by the caller and passed in — see roc-server/build.rs.
-      args:
-        GIT_SHA: ${GIT_SHA:-unknown}
+      # Runtime-only image: scripts/deploy.py cross-compiles the binary on
+      # the deploying machine and puts it in this folder first.
+      context: ../roc-server/container
+      # Fingerprint of the sources the binary was built from — deploy.py
+      # compares it to skip rebuilding an unchanged service.
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP_ROC_SERVER:-}"
     image: localhost/roc-server:latest
     container_name: roc-server
     # A tiny init as PID 1 that forwards signals: PID 1 gets no default

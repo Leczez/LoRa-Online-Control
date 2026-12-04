@@ -19,6 +19,10 @@ services:
   lora-server:
     build:
       context: ../lora-server/container
+      # Fingerprint of the sources the binaries were built from — deploy.py
+      # compares it to skip rebuilding an unchanged service.
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP_LORA_SERVER:-}"
     image: localhost/lora-server:latest
     container_name: lora-server
     # A tiny init as PID 1 that forwards signals: PID 1 gets no default

@@ -3,9 +3,9 @@
 # machine that can reach both. compose/all.yml runs it with the others.
 #
 # Deployed by scripts/deploy.py, which validates /etc/dashboard/env first.
-# By hand, from the repo (or /opt/lora-online-control on the Pi):
-#   sudo env GIT_SHA=$(git describe --always --dirty=.dirty --abbrev=8) \
-#     podman-compose -f compose/dashboard.yml up -d --build
+# By hand: cross-compile the binary for the host's architecture and put it
+# in dashboard/container/ first (deploy.py does this), then from the repo:
+#   sudo podman-compose -f compose/dashboard.yml up -d --build
 name: lora-online-control
 
 x-podman:
@@ -14,11 +14,13 @@ x-podman:
 services:
   dashboard:
     build:
-      # Builds from the repo root: dashboard is a Cargo workspace member.
-      context: ..
-      dockerfile: dashboard/Dockerfile
-      args:
-        GIT_SHA: ${GIT_SHA:-unknown}
+      # Runtime-only image: scripts/deploy.py cross-compiles the binary on
+      # the deploying machine and puts it in this folder first.
+      context: ../dashboard/container
+      # Fingerprint of the sources the binary was built from — deploy.py
+      # compares it to skip rebuilding an unchanged service.
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP_DASHBOARD:-}"
     image: localhost/dashboard:latest
     container_name: dashboard
     init: true
