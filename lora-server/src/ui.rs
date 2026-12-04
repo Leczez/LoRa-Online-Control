@@ -95,16 +95,41 @@ fn render_attached(frame: &mut Frame, app: &App) {
 }
 
 fn level_color(level: Option<Level>) -> Color {
-    match level {
-        Some(Level::Alarm) => Color::Red,
-        Some(Level::Warn) => Color::Yellow,
-        None => Color::Green,
+    tone_color(tui_view::Tone::of(level))
+}
+
+fn tone_color(tone: tui_view::Tone) -> Color {
+    match tone {
+        tui_view::Tone::Good => Color::Green,
+        tui_view::Tone::Warn => Color::Yellow,
+        tui_view::Tone::Bad => Color::LightRed,
+        tui_view::Tone::Dim => Color::DarkGray,
+        tui_view::Tone::Plain => Color::White,
     }
 }
 
 fn render_status(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let s = tui_view::status_line(app.snapshot.as_ref(), Instant::now());
-    let mut lines = vec![Line::from(Span::styled(s.summary.clone(), Style::default().fg(Color::White)))];
+    // "label value" pairs separated by two spaces; colour each value.
+    let mut summary = Vec::new();
+    for (i, part) in s.summary.split("  ").enumerate() {
+        if i > 0 {
+            summary.push(Span::raw("   "));
+        }
+        let (label, value) = part.rsplit_once(' ').unwrap_or((part, ""));
+        let value_style = match (label, value) {
+            (_, "✓") => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            (_, "✗") => Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            (_, "?") => Style::default().fg(Color::DarkGray),
+            ("competition", _) => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ("waiting", "0") => Style::default().fg(Color::Green),
+            ("waiting", _) => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            _ => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        };
+        summary.push(Span::styled(format!("{label} "), Style::default().fg(Color::Gray)));
+        summary.push(Span::styled(value.to_string(), value_style));
+    }
+    let mut lines = vec![Line::from(summary)];
     let problem_line = if let Some(age) = s.disconnected {
         Line::from(Span::styled(
             format!("lora-server not answering — showing data from {age} s ago"),
@@ -126,16 +151,27 @@ fn render_status(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         Line::from(spans)
     };
     lines.push(problem_line);
-    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" lora-server ");
+    let border = if s.disconnected.is_some() || s.problems.iter().any(|(l, _)| *l == Level::Alarm) {
+        Color::LightRed
+    } else if s.problems.is_empty() {
+        Color::Green
+    } else {
+        Color::Yellow
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .title(Span::styled(" lora-server ", Style::default().fg(border).add_modifier(Modifier::BOLD)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_tabs(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let tab = |name: &'static str, on: bool| {
         if on {
-            Span::styled(format!(" {name} "), Style::default().fg(Color::Black).bg(Color::White))
+            Span::styled(format!(" {name} "), Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
         } else {
-            Span::styled(format!(" {name} "), Style::default().fg(Color::DarkGray))
+            Span::styled(format!(" {name} "), Style::default().fg(Color::Gray))
         }
     };
     let hint = match app.view {
@@ -162,13 +198,15 @@ fn render_node_table(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) 
         return;
     }
     let header = Row::new(tui_view::NODE_COLUMNS.iter().map(|c| Cell::from(*c)))
-        .style(Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD));
+        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     let body: Vec<Row> = rows
         .iter()
         .map(|r| {
-            let color = level_color(r.level);
             Row::new(r.cells.iter().enumerate().map(|(i, c)| {
-                let style = if i == 0 { Style::default().fg(color).add_modifier(Modifier::BOLD) } else { Style::default() };
+                let mut style = Style::default().fg(tone_color(tui_view::cell_tone(r, i)));
+                if i == 0 {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
                 Cell::from(c.clone()).style(style)
             }))
         })
@@ -180,8 +218,10 @@ fn render_node_table(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) 
     let table = Table::new(body, widths)
         .header(header)
         .block(block)
-        .highlight_style(Style::default().bg(Color::DarkGray))
-        .highlight_symbol("> ");
+        // Reverse video keeps each cell's own colour readable on the
+        // selected row (a grey background washed the text out).
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
+        .highlight_symbol("▶ ");
     let mut state = TableState::default();
     state.select(app.selected.and_then(|a| rows.iter().position(|r| r.addr == a)).or(Some(0)));
     frame.render_stateful_widget(table, area, &mut state);
@@ -195,9 +235,23 @@ fn render_details(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         .map(|a| tui_view::node_details(snap, a))
         .unwrap_or_default()
         .into_iter()
-        .map(Line::from)
+        .map(|l| {
+            let color = tone_color(tui_view::detail_tone(&l));
+            // "config 3 min ago: …" → label in cyan, the rest by its tone.
+            match l.split_once(": ") {
+                Some((label, rest)) => Line::from(vec![
+                    Span::styled(format!("{label}: "), Style::default().fg(Color::Cyan)),
+                    Span::styled(rest.to_string(), Style::default().fg(color)),
+                ]),
+                None => Line::from(Span::styled(l, Style::default().fg(Color::DarkGray))),
+            }
+        })
         .collect();
-    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(title);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 

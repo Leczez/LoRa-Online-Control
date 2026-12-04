@@ -136,6 +136,85 @@ pub fn node_rows(v: &Value) -> Vec<NodeRow> {
     rows
 }
 
+/// How a piece of text should be coloured; lora-tui maps these to colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Warn,
+    Bad,
+    /// Secondary or missing information.
+    Dim,
+    Plain,
+}
+
+impl Tone {
+    pub fn of(level: Option<Level>) -> Tone {
+        match level {
+            Some(Level::Alarm) => Tone::Bad,
+            Some(Level::Warn) => Tone::Warn,
+            None => Tone::Good,
+        }
+    }
+}
+
+/// Signal strength: above -90 dBm comfortable, down to -110 marginal.
+pub fn rssi_tone(dbm: i64) -> Tone {
+    if dbm > -90 {
+        Tone::Good
+    } else if dbm >= -110 {
+        Tone::Warn
+    } else {
+        Tone::Bad
+    }
+}
+
+/// Battery: from 50 % fine, below 20 % low.
+pub fn battery_tone(pct: u64) -> Tone {
+    if pct >= 50 {
+        Tone::Good
+    } else if pct >= 20 {
+        Tone::Warn
+    } else {
+        Tone::Bad
+    }
+}
+
+/// The tone of column `col` (see NODE_COLUMNS) in `row`.
+pub fn cell_tone(row: &NodeRow, col: usize) -> Tone {
+    let text = row.cells[col].as_str();
+    if text.is_empty() {
+        return Tone::Dim;
+    }
+    match col {
+        0 => Tone::of(row.level),
+        1 if text == "never" && row.level.is_none() => Tone::Dim,
+        1 => Tone::of(row.level),
+        2 => text.parse().map_or(Tone::Plain, rssi_tone),
+        3 => text.trim_end_matches('%').parse().map_or(Tone::Plain, battery_tone),
+        4 => if text == "✓" { Tone::Good } else { Tone::Bad },
+        6 => Tone::Dim,
+        7 => match text {
+            "received" => Tone::Good,
+            "failed" => Tone::Bad,
+            _ => Tone::Warn,
+        },
+        _ => Tone::Plain,
+    }
+}
+
+/// The tone of one details line.
+pub fn detail_tone(line: &str) -> Tone {
+    if line.contains("no answer") {
+        Tone::Bad
+    } else if line.contains("waiting") || line.contains("requested") || line.contains("restarting") {
+        Tone::Warn
+    } else if line.starts_with("ping ") || line.contains("done, node is back") {
+        Tone::Good
+    } else {
+        Tone::Plain
+    }
+}
+
 /// Text lines for the selected node's details pane.
 pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
     let Some(n) = v["nodes"].as_array().and_then(|a| a.iter().find(|n| n["addr"].as_u64() == Some(addr as u64))) else {
@@ -366,6 +445,51 @@ mod tests {
         assert_eq!(d[3], "ping 1→10: no answer");
         assert_eq!(d[4], "reboot 10 min ago: done, node is back");
         assert_eq!(node_details(&snap(), 12), vec!["no config, status or pings yet (keys: c s p)".to_string()]);
+    }
+
+    #[test]
+    fn cell_tones_follow_meaning() {
+        let rows = node_rows(&snap());
+        let n10 = rows.iter().find(|r| r.addr == 10).unwrap();
+        let n12 = rows.iter().find(|r| r.addr == 12).unwrap();
+        let n14 = rows.iter().find(|r| r.addr == 14).unwrap();
+        // Heard follows the node's problem level.
+        assert_eq!(cell_tone(n10, 1), Tone::Good);
+        assert_eq!(cell_tone(n12, 1), Tone::Bad);
+        assert_eq!(cell_tone(n14, 1), Tone::Bad);
+        // Signal: -72 good, -110 bad edge (worse than -110 is bad, -110 itself warn).
+        assert_eq!(cell_tone(n10, 2), Tone::Good);
+        assert_eq!(cell_tone(n12, 2), Tone::Warn);
+        // Battery 83% good, 40% warn.
+        assert_eq!(cell_tone(n10, 3), Tone::Good);
+        assert_eq!(cell_tone(n12, 3), Tone::Warn);
+        // SI.
+        assert_eq!(cell_tone(n10, 4), Tone::Good);
+        assert_eq!(cell_tone(n12, 4), Tone::Bad);
+        // Version is quiet, test punch "received" is good, empty cells dim.
+        assert_eq!(cell_tone(n10, 6), Tone::Dim);
+        assert_eq!(cell_tone(n10, 7), Tone::Good);
+        assert_eq!(cell_tone(n14, 2), Tone::Dim);
+    }
+
+    #[test]
+    fn rssi_and_battery_bands() {
+        assert_eq!(rssi_tone(-89), Tone::Good);
+        assert_eq!(rssi_tone(-90), Tone::Warn);
+        assert_eq!(rssi_tone(-110), Tone::Warn);
+        assert_eq!(rssi_tone(-111), Tone::Bad);
+        assert_eq!(battery_tone(50), Tone::Good);
+        assert_eq!(battery_tone(49), Tone::Warn);
+        assert_eq!(battery_tone(19), Tone::Bad);
+    }
+
+    #[test]
+    fn detail_tones() {
+        assert_eq!(detail_tone("ping 1→10: no answer"), Tone::Bad);
+        assert_eq!(detail_tone("reboot 1 min ago: no answer"), Tone::Bad);
+        assert_eq!(detail_tone("ping 1→10: waiting…"), Tone::Warn);
+        assert_eq!(detail_tone("ping 1→10: -72 / -70 dBm, 1.4 s"), Tone::Good);
+        assert_eq!(detail_tone("config 3 min ago: 433.92 MHz"), Tone::Plain);
     }
 
     #[test]
