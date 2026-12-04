@@ -212,7 +212,7 @@ fn render_node_table(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) 
         })
         .collect();
     let widths = [
-        Constraint::Length(5), Constraint::Length(7), Constraint::Length(7), Constraint::Length(5),
+        Constraint::Length(5), Constraint::Length(14), Constraint::Length(9), Constraint::Length(5),
         Constraint::Length(3), Constraint::Length(8), Constraint::Min(8), Constraint::Length(11),
     ];
     let table = Table::new(body, widths)

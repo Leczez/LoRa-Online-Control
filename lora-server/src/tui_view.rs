@@ -85,11 +85,11 @@ pub struct NodeRow {
     pub addr: u16,
     /// Worst problem for this node; None = fine.
     pub level: Option<Level>,
-    /// Node, Heard, Signal, Batt, SI, Punches, Version, Test punch
+    /// Node, Last heartbeat, Signal, Batt, SI, Punches, Version, Test punch
     pub cells: [String; 8],
 }
 
-pub const NODE_COLUMNS: [&str; 8] = ["Node", "Heard", "Signal", "Batt", "SI", "Punches", "Version", "Test punch"];
+pub const NODE_COLUMNS: [&str; 8] = ["Node", "Last heartbeat", "Signal", "Batt", "SI", "Punches", "Version", "Test punch"];
 
 /// Expected nodes plus every node heard, worst first, then by address.
 pub fn node_rows(v: &Value) -> Vec<NodeRow> {
@@ -115,9 +115,8 @@ pub fn node_rows(v: &Value) -> Vec<NodeRow> {
                 level,
                 cells: [
                     addr.to_string(),
-                    n.and_then(|n| n["last_heard_secs_ago"].as_u64().or(n["last_heartbeat_secs_ago"].as_u64()))
-                        .map_or("never".to_string(), short_age),
-                    cell(&|n| n["last_rssi"].as_i64().map(|r| r.to_string())),
+                    n.and_then(|n| n["last_heartbeat_secs_ago"].as_u64()).map_or("never".to_string(), short_age),
+                    cell(&|n| n["last_rssi"].as_i64().map(|r| format!("{r} dBm"))),
                     cell(&|n| n["battery_pct"].as_u64().map(|b| format!("{b}%"))),
                     cell(&|n| n["si_present"].as_bool().map(|s| if s { "✓" } else { "✗" }.to_string())),
                     cell(&|n| n["punch_count"].as_u64().map(|c| c.to_string())),
@@ -189,7 +188,7 @@ pub fn cell_tone(row: &NodeRow, col: usize) -> Tone {
         0 => Tone::of(row.level),
         1 if text == "never" && row.level.is_none() => Tone::Dim,
         1 => Tone::of(row.level),
-        2 => text.parse().map_or(Tone::Plain, rssi_tone),
+        2 => text.trim_end_matches(" dBm").parse().map_or(Tone::Plain, rssi_tone),
         3 => text.trim_end_matches('%').parse().map_or(Tone::Plain, battery_tone),
         4 => if text == "✓" { Tone::Good } else { Tone::Bad },
         6 => Tone::Dim,
@@ -388,7 +387,7 @@ mod tests {
             "started_secs_ago": 4000, "expected_nodes": [10, 12, 14], "test_card_id": 511764,
             "push": {"unsent": 0},
             "nodes": [
-                {"addr": 10, "last_heard_secs_ago": 12, "last_rssi": -72, "battery_pct": 83, "si_present": true,
+                {"addr": 10, "last_heard_secs_ago": 12, "last_heartbeat_secs_ago": 12, "last_rssi": -72, "battery_pct": 83, "si_present": true,
                  "punch_count": 41, "version": "0.2.0+abc",
                  "config": {"secs_ago": 180, "fields": {"addr": "10", "dest": "1", "freq_hz": "433920000", "sf": "11",
                     "bw_hz": "125000", "cr": "5", "sync_word": "18", "tx_power_dbm": "10", "hb_interval": "60"}},
@@ -396,7 +395,7 @@ mod tests {
                  "pings": [{"path": [1, 10, 12], "state": "answered", "rssis": [-72, -104, -101, -70], "rtt_ms": 6100, "secs_ago": 5},
                            {"path": [1, 10], "state": "no_answer", "rssis": [], "rtt_ms": null, "secs_ago": 50}],
                  "reboot": {"state": "rebooted", "secs_ago": 600}},
-                {"addr": 12, "last_heard_secs_ago": 400, "last_rssi": -110, "battery_pct": 40, "si_present": false,
+                {"addr": 12, "last_heard_secs_ago": 400, "last_heartbeat_secs_ago": 400, "last_rssi": -110, "battery_pct": 40, "si_present": false,
                  "punch_count": 12, "version": null, "config": null, "status": null, "pings": [], "reboot": null}
             ],
             "node_test_punches": [{"addr": 10, "state": "received"}]
@@ -430,7 +429,7 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.addr).collect::<Vec<_>>(), vec![12, 14, 10]);
         assert_eq!(rows[2].level, None);
         assert_eq!(rows[2].cells, [
-            "10".to_string(), "12 s".into(), "-72".into(), "83%".into(), "✓".into(), "41".into(), "0.2.0+abc".into(), "received".into()
+            "10".to_string(), "12 s".into(), "-72 dBm".into(), "83%".into(), "✓".into(), "41".into(), "0.2.0+abc".into(), "received".into()
         ]);
         assert_eq!(rows[1].cells[1], "never");
         assert_eq!(rows[0].level, Some(Level::Alarm));
@@ -445,6 +444,19 @@ mod tests {
         assert_eq!(d[3], "ping 1→10: no answer");
         assert_eq!(d[4], "reboot 10 min ago: done, node is back");
         assert_eq!(node_details(&snap(), 12), vec!["no config, status or pings yet (keys: c s p)".to_string()]);
+    }
+
+    #[test]
+    fn columns_say_last_heartbeat_and_signal_in_dbm() {
+        assert_eq!(NODE_COLUMNS[1], "Last heartbeat");
+        let mut s = snap();
+        // Last HB is the last heartbeat, not a later punch.
+        s["nodes"][0]["last_heartbeat_secs_ago"] = serde_json::json!(50);
+        s["nodes"][0]["last_heard_secs_ago"] = serde_json::json!(5);
+        let rows = node_rows(&s);
+        let n10 = rows.iter().find(|r| r.addr == 10).unwrap();
+        assert_eq!(n10.cells[1], "50 s");
+        assert_eq!(n10.cells[2], "-72 dBm");
     }
 
     #[test]

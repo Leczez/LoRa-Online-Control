@@ -231,7 +231,7 @@ function render(v) {
     el("div", { class: "node-head" }, el("span", { class: "node-name" }, "Node " + n.addr),
       el("span", { class: "sub" }, (v.expected_nodes || []).includes(n.addr) || !(v.expected_nodes || []).length ? "" : "not expected")),
     el("dl", { class: "facts" },
-      ...fact("Heard", ago(n.last_heard_secs_ago ?? n.last_heartbeat_secs_ago)),
+      ...fact("Last heartbeat", ago(n.last_heartbeat_secs_ago)),
       ...fact("Signal", n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
       ...fact("Battery", n.battery_pct != null ? n.battery_pct + " %" : "–"),
       ...fact("SI master", n.si_present == null ? "–" : n.si_present ? "Connected" : "Not connected"),

@@ -304,10 +304,10 @@ function renderNodes() {
 
 function nodeCard(addr, n, isExpected) {
   const level = nodeLevel(addr);
-  const heard = n ? (n.last_heard_secs_ago ?? n.last_heartbeat_secs_ago) : null;
+  const lastHb = n ? n.last_heartbeat_secs_ago : null;
   const stateText = { ok: "Working", warn: "Quiet", alarm: n ? "Silent" : "Not heard", unknown: "Unknown" }[level];
   const facts = !n ? el("p", { class: "note" }, "Not heard since lora-server started.") : el("dl", { class: "facts" },
-    el("dt", {}, "Heard"), el("dd", {}, ago(heard)),
+    el("dt", {}, "Last heartbeat"), el("dd", {}, ago(lastHb)),
     el("dt", {}, "Signal"), el("dd", {}, n && n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
     el("dt", {}, "Battery"), el("dd", {}, n && n.battery_pct != null ? n.battery_pct + " %" : "–"),
     el("dt", {}, "SI master"), el("dd", {}, n && n.si_present != null ? (n.si_present ? "Connected" : "Not connected") : "–"),
