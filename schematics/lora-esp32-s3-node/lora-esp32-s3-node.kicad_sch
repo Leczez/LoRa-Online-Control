@@ -5735,7 +5735,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "Package_DIP:DIP-8_W7.62mm"
+		(property "Footprint" "Button_Switch_SMD:SW_SPST_TL3342"
 			(at 33.02 50.8 0)
 			(hide yes)
 			(show_name no)
@@ -6417,7 +6417,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "Package_DIP:DIP-8_W7.62mm"
+		(property "Footprint" "Button_Switch_SMD:SW_SPST_TL3342"
 			(at 96.52 50.8 0)
 			(hide yes)
 			(show_name no)
