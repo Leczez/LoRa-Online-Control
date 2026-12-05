@@ -475,9 +475,12 @@ struct Heartbeat {
 }
 
 /// A node's 7-byte heartbeat: the 5 base bytes plus chip and battery
-/// temperature (each zeroed and unflagged when not known). lora-server's own
-/// heartbeat stays at 5 bytes (encode_heartbeat).
-pub(crate) fn encode_node_heartbeat(
+/// temperature (each zeroed and unflagged when not known). Only nodes send
+/// these (esp32-node's encode_heartbeat must produce the same bytes);
+/// lora-server's own heartbeat stays at 5 bytes, so this is the reference
+/// encoder for tests.
+#[cfg(test)]
+fn encode_node_heartbeat(
     battery: Option<(u8, u16)>, si_present: Option<bool>, chip_temp_c: Option<i8>, battery_temp_c: Option<i8>,
 ) -> Vec<u8> {
     let mut hb = encode_heartbeat(battery, si_present);
