@@ -285,6 +285,18 @@ each `fetched` once MeOS has polled past its id).
 
 ## Heartbeats
 
+**Heartbeat format (binary, tag `0x03`).** `[0x03][flags][battery %]
+[battery mV, big-endian][chip °C][battery °C]`. Flags: `0x01` battery
+valid, `0x02` SI status known, `0x04` SI master connected, `0x08` chip
+temperature valid, `0x10` battery temperature valid (temperatures are
+signed whole °C). Only the first 5 bytes are required: a receiver reads an
+optional field when its flag is set and its byte is present, and ignores
+anything after the fields it knows, so the format can grow. Corrupted
+packets never get this far — the radio's CRC drops them. Nodes send 7
+bytes; lora-server's own heartbeat is the 5-byte base. **Deploy order:**
+lora-server versions before this change accept exactly 5 bytes, so update
+the base station before flashing nodes that send 7.
+
 Uplink, `HB` — plain and untracked, no ack, no retry, just a liveness
 signal. Binary now (see "Wire Format" above) — one fixed 5-byte shape
 covers every sender via its `flags` byte, replacing what used to be three
