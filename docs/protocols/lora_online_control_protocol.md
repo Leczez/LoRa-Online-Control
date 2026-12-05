@@ -427,6 +427,62 @@ lora-server's web API for these: `POST /askconfig` (`addr`), `POST /askstatus`
 secs_ago}`. lora-tui uses the same routes (`/askconfig`, `/askstatus`,
 `/ping <addr> [via <a,b>]`, `/reboot`, and the c/s/p/r keys).
 
+## Firmware Updates over Wi-Fi
+
+A node can update its own firmware over the home Wi-Fi when told to over
+LoRa. The radio only carries the trigger and short progress reports; the
+image (~0.7 MB) comes over HTTP from lora-server. LoRa can't carry it:
+≈540 bit/s at SF11 plus the 10 % duty cycle would take 60+ hours per node.
+Design: `docs/superpowers/specs/2026-12-05-ota-updates-design.md`; how-to:
+`docs/devices/esp32-s3/ota-updates.md`.
+
+| Purpose | Frame |
+|---|---|
+| Trigger (base → node) | `CMD <target> <commander> update=1` or `update=force` (also when not newer) |
+| Progress (node → base) | `OTA <origin> checking` · `OTA <origin> uptodate <version>` · `OTA <origin> downloading <version>` · `OTA <origin> failed <reason>` |
+
+`update=` is in the apply-immediately tier and uses the normal command retry
+path. The node acks, then — unless it refuses — runs the update in the
+background while it keeps handling punches and the radio:
+
+1. Join Wi-Fi (network details compiled into the firmware), send `checking`.
+2. `GET <base>/firmware/esp32-node` → one line `<version> <size> <sha256>`.
+   Not newer by SemVer precedence (build metadata ignored) and not forced →
+   `uptodate <server version>`.
+3. Send `downloading <version>`, stream `GET <base>/firmware/esp32-node.bin`
+   into the spare app slot, check size and SHA-256, mark the slot for boot,
+   restart. The boot `VERSION` announcement is the success report.
+
+Failure reasons: `disabled` (built without Wi-Fi details), `busy` (punches
+still held or in settings mode — refused even when forced), `wifi`, `server`,
+`download`, `verify` (size/SHA-256/image check), `timeout` (3 min cap). Every
+failure leaves the running firmware in place and Wi-Fi off. A repeated
+`update` while one runs is acked and ignored.
+
+**Rollback.** After an OTA restart the new image must confirm itself (once
+the radio is up and the main loop runs); if it crashes first, the bootloader
+returns to the previous image, whose `VERSION` then shows the old version.
+lora-server reports the outcome per node from the `VERSION` after
+`downloading`: the downloaded version → `updated`, another → `rolled_back`;
+a `VERSION` while still `acked`/`checking` → `failed` (`restarted`). Like
+`VERSION` and `HB`, `OTA` frames are recorded from whoever overhears them and
+aren't relayed.
+
+**Compatibility.** No deploy order: a node without OTA firmware doesn't
+recognise `update=` and doesn't ack (lora-server shows `no_answer`); an older
+lora-server ignores `OTA` frames.
+
+lora-server's web API for this: `GET /firmware/esp32-node` (the version line,
+404 if nothing is published), `GET /firmware/esp32-node.bin` (the image),
+both from `LORA_FIRMWARE_DIR` (default `/var/lib/lora-server/firmware`,
+filled by `scripts/deploy.py esp32-node <host>`); `POST /update` (`addr` = a
+node or `all`, optional `force=1`; `all` needs at least one known node).
+`/status.json` gains `firmware {version}` (or null) and per node
+`update {state, detail, target_version, secs_ago}` with `state` one of
+`requested acked checking downloading updated uptodate rolled_back failed
+no_answer`. lora-tui: `/update <addr|all> [force]` and the `u` key, both with
+a y/n confirmation.
+
 ## Version Reporting
 
 Every node and lora-server instance embeds its own build version

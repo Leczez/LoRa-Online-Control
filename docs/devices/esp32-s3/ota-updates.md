@@ -1,0 +1,90 @@
+# Updating node firmware over Wi-Fi
+
+Nodes can install new firmware over your home Wi-Fi when told to over LoRa:
+publish a build on the base station, then press Update in lora-tui or on the
+lora-server page. How it works on the wire: the protocol doc,
+"Firmware Updates over Wi-Fi". Design:
+`docs/superpowers/specs/2026-12-05-ota-updates-design.md`.
+
+## 1. Wi-Fi details (once)
+
+Copy `esp32-node/ota.env.example` to `esp32-node/ota.env` (git-ignored) and
+fill it in:
+
+| Key | Meaning |
+|---|---|
+| `OTA_WIFI_SSID`, `OTA_WIFI_PASS` | your home network |
+| `OTA_WIFI_SSID2`, `OTA_WIFI_PASS2` | optional second network, tried when the first fails |
+| `OTA_BASE_URL` | where lora-server runs; default `http://lora-base-station.local:8082` (mDNS). Use the Pi's IP if `.local` names don't resolve on your network |
+
+The details are compiled into the firmware, so a later update can also
+change them.
+
+**Changing router or Wi-Fi password:** first publish a build with the *new*
+network as `OTA_WIFI_SSID2` (keeping the current one as the first), update
+all nodes, then switch the router. Afterwards make the new network the first
+one. Otherwise the nodes can't reach the new network to fetch the build that
+knows it, and need USB.
+
+## 2. First flash over USB (once per node)
+
+The OTA firmware uses a new flash layout (two app slots), so the first
+install has to be over USB with the bootloader and partition table that come
+with the build:
+
+```bash
+cd esp32-node
+source ~/export-esp.sh
+cargo build --release
+espflash flash --monitor \
+  --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin \
+  --partition-table partitions.csv \
+  target/xtensa-esp32s3-espidf/release/esp32-node
+```
+
+The node's stored settings (address, LoRa mode, TX power) sit at the same
+place in flash as before, so they should survive; if they don't, set them
+again over LoRa or the config portal.
+
+## 3. Publish a build
+
+```bash
+uv run scripts/deploy.py esp32-node lora-base-station
+```
+
+This builds the firmware, makes the app image, and copies it with its version
+line to `/var/lib/lora-server/firmware` on the Pi. lora-server's page then
+shows it as "Node firmware to install". The script refuses without
+`OTA_WIFI_SSID` (nodes updated to such a build could only be updated over USB
+again) and skips the copy if the same build is already published.
+
+Only a **newer** version installs (SemVer from the repo's `VERSION` file),
+so bump `VERSION` before publishing a change — or tick "Reinstall even if not
+newer" / use `force` to install the published build anyway (also the way to
+roll back to an older one).
+
+## 4. Update nodes
+
+- **lora-tui:** select the node and press `u`, or type `/update 10`,
+  `/update all` or `/update 10 force`; confirm with `y`.
+- **lora-server page:** "Update" on a node card, or "Update all nodes".
+
+Each node's progress shows in its details: requested → acknowledged →
+checking → downloading X → updated to X. Other outcomes: already up to date,
+failed (reason), rolled back (the new firmware didn't start, the node runs
+the old one again), no answer (old firmware or out of range).
+
+A node with punches still waiting to be sent refuses (`failed (busy)`), even
+when forced — try again once they're delivered.
+
+## 5. Live test checklist
+
+1. Flash an OTA build over USB (step 2), check it boots and heartbeats.
+2. Bump `VERSION`, publish (step 3), update that node: expect checking →
+   downloading → updated, and the new version in its card.
+3. Update again without a new build: expect "already up to date".
+4. Force-reinstall: expect downloading → updated.
+5. Switch Wi-Fi off (or a wrong SSID build) and update: expect
+   `failed (wifi)` and the node keeps running.
+6. Send a test punch and update right away: expect `failed (busy)`.
+7. "Update all" with two nodes.
