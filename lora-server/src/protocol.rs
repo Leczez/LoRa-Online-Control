@@ -63,6 +63,12 @@ pub enum Setting {
     /// treats the node's boot `VERSION` announcement as the ack, so a lost
     /// ack can't trigger a second reboot. Wire: `reboot=1`.
     Reboot,
+    /// Fetch newer firmware over Wi-Fi from lora-server and install it
+    /// (`force`: also when not newer). Applies immediately: the node acks,
+    /// then updates in the background, reporting `OTA` frames; its boot
+    /// `VERSION` confirms success. Wire: `update=1` / `update=force`. See
+    /// docs/superpowers/specs/2026-12-05-ota-updates-design.md.
+    Update { force: bool },
 }
 
 impl Setting {
@@ -80,6 +86,7 @@ impl Setting {
             Setting::Cr(v) => format!("cr={}", v),
             Setting::TestPunch { card_id, station, time_s } => format!("testpunch={}/{}/{}", card_id, station, time_s),
             Setting::Reboot => "reboot=1".to_string(),
+            Setting::Update { force } => format!("update={}", if *force { "force" } else { "1" }),
         }
     }
 
@@ -101,6 +108,11 @@ impl Setting {
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
             "reboot" => (val == "1").then_some(Setting::Reboot),
+            "update" => match val {
+                "1" => Some(Setting::Update { force: false }),
+                "force" => Some(Setting::Update { force: true }),
+                _ => None,
+            },
             "testpunch" => {
                 let mut f = val.split('/');
                 let card_id = f.next()?.parse().ok()?;
@@ -172,7 +184,26 @@ pub enum Frame {
     Ping { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
     /// The answer, travelling `path` backwards, still collecting RSSIs.
     Pong { seq: u16, path: Vec<u16>, rssis: Vec<Option<i16>> },
+    /// Uplink: how a firmware update (`Setting::Update`) is going on node
+    /// `origin`. Wire: `OTA <origin> <state> [detail]`.
+    Ota { origin: u16, progress: OtaProgress },
 }
+
+/// Progress of a node's firmware update, as carried by `Frame::Ota`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaProgress {
+    /// Wi-Fi joined, asking lora-server for its version.
+    Checking,
+    /// Nothing newer; carries the server's version.
+    UpToDate(String),
+    /// Writing this version into the spare slot.
+    Downloading(String),
+    /// Gave up (one of `OTA_FAIL_REASONS`); the node keeps its firmware.
+    Failed(String),
+}
+
+/// Reasons a node may give in `OTA <origin> failed <reason>`.
+pub const OTA_FAIL_REASONS: [&str; 7] = ["disabled", "busy", "wifi", "server", "download", "verify", "timeout"];
 
 /// Keys a `CFG` report must carry.
 pub const CONFIG_KEYS: [&str; 9] =
@@ -290,6 +321,12 @@ impl Frame {
             ),
             Frame::Ping { seq, path, rssis } => format!("PING {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
             Frame::Pong { seq, path, rssis } => format!("PONG {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
+            Frame::Ota { origin, progress } => match progress {
+                OtaProgress::Checking => format!("OTA {} checking", origin),
+                OtaProgress::UpToDate(v) => format!("OTA {} uptodate {}", origin, v),
+                OtaProgress::Downloading(v) => format!("OTA {} downloading {}", origin, v),
+                OtaProgress::Failed(r) => format!("OTA {} failed {}", origin, r),
+            },
         }
     }
 
@@ -370,6 +407,18 @@ impl Frame {
         if let Some(rest) = s.strip_prefix("PONG ") {
             let (seq, path, rssis) = parse_ping_parts(rest)?;
             return Some(Frame::Pong { seq, path, rssis });
+        }
+        if let Some(rest) = s.strip_prefix("OTA ") {
+            let words: Vec<&str> = rest.split(' ').collect();
+            let origin: u16 = words.first()?.parse().ok()?;
+            let progress = match words[1..] {
+                ["checking"] => OtaProgress::Checking,
+                ["uptodate", v] if !v.is_empty() => OtaProgress::UpToDate(v.to_string()),
+                ["downloading", v] if !v.is_empty() => OtaProgress::Downloading(v.to_string()),
+                ["failed", r] if OTA_FAIL_REASONS.contains(&r) => OtaProgress::Failed(r.to_string()),
+                _ => return None,
+            };
+            return Some(Frame::Ota { origin, progress });
         }
         if let Some(rest) = s.strip_prefix("CACK ") {
             let target: u16 = rest.trim().parse().ok()?;
@@ -480,6 +529,31 @@ mod tests {
         assert!(Frame::parse("PING 1 1,2,3,4,5 -").is_some());
         assert_eq!(Frame::parse("PING 1 1,1,2 -"), None);
         assert_eq!(Frame::parse("PING 1 1,x -"), None);
+    }
+
+    #[test]
+    fn update_setting_roundtrip() {
+        assert_eq!(Setting::parse("update=1"), Some(Setting::Update { force: false }));
+        assert_eq!(Setting::parse("update=force"), Some(Setting::Update { force: true }));
+        assert_eq!(Setting::Update { force: false }.encode(), "update=1");
+        assert_eq!(Setting::Update { force: true }.encode(), "update=force");
+        assert_eq!(Setting::parse("update=0"), None);
+    }
+
+    #[test]
+    fn ota_frames_roundtrip() {
+        for s in ["OTA 10 checking", "OTA 10 uptodate 0.4.0+a1b2c3d4", "OTA 10 downloading 0.4.1+deadbeef.dirty", "OTA 10 failed wifi"] {
+            assert_eq!(Frame::parse(s).unwrap().encode(), s);
+        }
+        assert_eq!(Frame::parse("OTA 10 failed wifi"), Some(Frame::Ota { origin: 10, progress: OtaProgress::Failed("wifi".into()) }));
+    }
+
+    #[test]
+    fn malformed_ota_frames_rejected() {
+        for s in ["OTA x checking", "OTA 10", "OTA 10 checking extra", "OTA 10 uptodate", "OTA 10 downloading",
+                  "OTA 10 failed", "OTA 10 failed meteor", "OTA 10 dancing", "OTA 10 uptodate a b"] {
+            assert_eq!(Frame::parse(s), None, "{s}");
+        }
     }
 
     #[test]

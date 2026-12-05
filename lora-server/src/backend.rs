@@ -1182,6 +1182,8 @@ fn run_daemon_loop(
                     match frame {
                         // Only nodes answer config/status queries.
                         Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
+                        // Firmware update progress — not tracked yet.
+                        Frame::Ota { .. } => {}
                         Frame::ConfigReport { origin, fields } => {
                             state.lock().unwrap().record_config(origin, fields);
                         }
