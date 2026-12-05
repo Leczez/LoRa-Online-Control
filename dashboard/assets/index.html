@@ -220,6 +220,13 @@ function browserUrl(u) {
     return u;
   }
 }
+// "chip 41 °C, battery 29 °C" — whichever the node reports.
+function tempText(n) {
+  const parts = [];
+  if (n && n.chip_temp_c != null) parts.push("chip " + n.chip_temp_c + " °C");
+  if (n && n.battery_temp_c != null) parts.push("battery " + n.battery_temp_c + " °C");
+  return parts.length ? parts.join(", ") : "–";
+}
 function clock(t) {
   const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
   return [h, m, s].map((n) => String(n).padStart(2, "0")).join(":");
@@ -305,12 +312,18 @@ function renderNodes() {
 function nodeCard(addr, n, isExpected) {
   const level = nodeLevel(addr);
   const lastHb = n ? n.last_heartbeat_secs_ago : null;
-  const stateText = { ok: "Working", warn: "Quiet", alarm: n ? "Silent" : "Not heard", unknown: "Unknown" }[level];
+  // Label from what's actually wrong: silence first, then heat.
+  const mine = (last.problems || []).filter((x) => x.key === "node:" + addr).map((x) => x.message);
+  const silent = mine.some((m) => m.includes("silent") || m.includes("not heard"));
+  const hot = mine.some((m) => m.includes(" hot"));
+  const stateText = level === "unknown" ? "Unknown" : !n ? "Not heard" : silent ? (level === "alarm" ? "Silent" : "Quiet")
+    : hot ? "Hot" : level === "ok" ? "Working" : "Check";
   const facts = !n ? el("p", { class: "note" }, "Not heard since lora-server started.") : el("dl", { class: "facts" },
     el("dt", {}, "Last heartbeat"), el("dd", {}, ago(lastHb)),
     el("dt", {}, "Signal"), el("dd", {}, n && n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
     el("dt", {}, "Battery"), el("dd", {}, n && n.battery_pct != null ? n.battery_pct + " %" : "–"),
     el("dt", {}, "SI master"), el("dd", {}, n && n.si_present != null ? (n.si_present ? "Connected" : "Not connected") : "–"),
+    el("dt", {}, "Temperature"), el("dd", {}, tempText(n)),
     el("dt", {}, "Punches"), el("dd", {}, n ? n.punch_count + (n.last_punch_secs_ago != null ? ", last " + ago(n.last_punch_secs_ago) : "") : "–"),
   );
   return el("article", { class: "node " + level, "data-addr": addr },
@@ -418,7 +431,8 @@ function renderCourse() {
   add("circle", { cx: 314, cy: 40, r: 20, class: "mark " + meosCls });
   add("circle", { cx: 314, cy: 40, r: 13, class: "mark " + meosCls });
   add("text", { x: 44, y: 82 }, "lora-server");
-  add("text", { x: 44, y: 99, class: "sub" }, last.lora ? (keys.has("radio") ? "radio not ready" : "running") : "not answering");
+  const baseTemp = last.lora && last.lora.base_temp_c != null ? ", " + Math.round(last.lora.base_temp_c) + " °C" : "";
+  add("text", { x: 44, y: 99, class: "sub" }, last.lora ? (keys.has("radio") ? "radio not ready" : "running") + baseTemp : "not answering");
   add("text", { x: 180, y: 82 }, "roc-server");
   add("text", { x: 180, y: 99, class: "sub" }, keys.has("roc") ? "unreachable" : "running");
   add("text", { x: 314, y: 82 }, "MeOS");

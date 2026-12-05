@@ -41,6 +41,10 @@ pub fn status_line(snap: Option<&(Value, Instant)>, now: Instant) -> StatusLine 
         v["push"]["unsent"].as_u64().unwrap_or(0),
     );
     let age = now.saturating_duration_since(*at).as_secs();
+    let summary = match v["base_temp_c"].as_f64() {
+        Some(t) => format!("{summary}  temp {t:.0} °C"),
+        None => summary,
+    };
     StatusLine {
         summary,
         problems: node_problems(v).into_iter().map(|p| (p.level, p.message)).collect(),
@@ -53,6 +57,15 @@ fn node_problems(v: &Value) -> Vec<monitor_rules::rules::Problem> {
     match serde_json::from_value::<monitor_rules::status::LoraStatus>(v.clone()) {
         Ok(lora) => problems(Ok(&lora), None, &Thresholds::default()),
         Err(_) => Vec::new(),
+    }
+}
+
+/// "41 °C" (chip), "41/29 °C" (chip/battery), "-/29 °C" (battery only).
+fn temp_cell(chip: Option<i64>, battery: Option<i64>) -> Option<String> {
+    match (chip, battery) {
+        (None, None) => None,
+        (Some(c), None) => Some(format!("{c} °C")),
+        (c, Some(b)) => Some(format!("{}/{b} °C", c.map_or("-".to_string(), |c| c.to_string()))),
     }
 }
 
@@ -85,11 +98,12 @@ pub struct NodeRow {
     pub addr: u16,
     /// Worst problem for this node; None = fine.
     pub level: Option<Level>,
-    /// Node, Last heartbeat, Signal, Batt, SI, Punches, Version, Test punch
-    pub cells: [String; 8],
+    /// Node, Last heartbeat, Signal, Batt, SI, Temp, Punches, Version, Test punch
+    pub cells: [String; 9],
 }
 
-pub const NODE_COLUMNS: [&str; 8] = ["Node", "Last heartbeat", "Signal", "Batt", "SI", "Punches", "Version", "Test punch"];
+pub const NODE_COLUMNS: [&str; 9] =
+    ["Node", "Last heartbeat", "Signal", "Batt", "SI", "Temp", "Punches", "Version", "Test punch"];
 
 /// Expected nodes plus every node heard, worst first, then by address.
 pub fn node_rows(v: &Value) -> Vec<NodeRow> {
@@ -119,6 +133,7 @@ pub fn node_rows(v: &Value) -> Vec<NodeRow> {
                     cell(&|n| n["last_rssi"].as_i64().map(|r| format!("{r} dBm"))),
                     cell(&|n| n["battery_pct"].as_u64().map(|b| format!("{b}%"))),
                     cell(&|n| n["si_present"].as_bool().map(|s| if s { "✓" } else { "✗" }.to_string())),
+                    cell(&|n| temp_cell(n["chip_temp_c"].as_i64(), n["battery_temp_c"].as_i64())),
                     cell(&|n| n["punch_count"].as_u64().map(|c| c.to_string())),
                     cell(&|n| n["version"].as_str().map(str::to_string)),
                     tp.and_then(|t| t["state"].as_str()).unwrap_or("").to_string(),
@@ -191,13 +206,36 @@ pub fn cell_tone(row: &NodeRow, col: usize) -> Tone {
         2 => text.trim_end_matches(" dBm").parse().map_or(Tone::Plain, rssi_tone),
         3 => text.trim_end_matches('%').parse().map_or(Tone::Plain, battery_tone),
         4 => if text == "✓" { Tone::Good } else { Tone::Bad },
-        6 => Tone::Dim,
-        7 => match text {
+        5 => temp_tone(text),
+        7 => Tone::Dim,
+        8 => match text {
             "received" => Tone::Good,
             "failed" => Tone::Bad,
             _ => Tone::Warn,
         },
         _ => Tone::Plain,
+    }
+}
+
+/// The Temp cell's tone: the worse of chip and battery against the
+/// competition monitor's thresholds.
+fn temp_tone(text: &str) -> Tone {
+    let t = Thresholds::default();
+    let mut parts = text.trim_end_matches(" °C").split('/');
+    let (chip, battery) = match (parts.next(), parts.next()) {
+        (Some(c), Some(b)) => (c.parse::<i64>().ok(), b.parse::<i64>().ok()),
+        (Some(c), None) => (c.parse::<i64>().ok(), None),
+        _ => (None, None),
+    };
+    let rank = |v: Option<i64>, warn: i64, alarm: i64| match v {
+        Some(v) if v > alarm => 2,
+        Some(v) if v > warn => 1,
+        _ => 0,
+    };
+    match rank(chip, t.chip_temp_warn, t.chip_temp_alarm).max(rank(battery, t.battery_temp_warn, t.battery_temp_alarm)) {
+        2 => Tone::Bad,
+        1 => Tone::Warn,
+        _ => Tone::Good,
     }
 }
 
@@ -220,6 +258,13 @@ pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
         return vec![format!("node {addr} hasn't been heard since lora-server started")];
     };
     let mut out = Vec::new();
+    let temps: Vec<String> = [("chip", n["chip_temp_c"].as_i64()), ("battery", n["battery_temp_c"].as_i64())]
+        .iter()
+        .filter_map(|(what, t)| t.map(|t| format!("{what} {t} °C")))
+        .collect();
+    if !temps.is_empty() {
+        out.push(format!("temperature: {}", temps.join(", ")));
+    }
     if let Some(c) = n["config"].as_object() {
         let f = &c["fields"];
         let num = |k: &str| f[k].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::NAN);
@@ -388,6 +433,7 @@ mod tests {
             "push": {"unsent": 0},
             "nodes": [
                 {"addr": 10, "last_heard_secs_ago": 12, "last_heartbeat_secs_ago": 12, "last_rssi": -72, "battery_pct": 83, "si_present": true,
+                 "chip_temp_c": 41, "battery_temp_c": null,
                  "punch_count": 41, "version": "0.2.0+abc",
                  "config": {"secs_ago": 180, "fields": {"addr": "10", "dest": "1", "freq_hz": "433920000", "sf": "11",
                     "bw_hz": "125000", "cr": "5", "sync_word": "18", "tx_power_dbm": "10", "hb_interval": "60"}},
@@ -429,7 +475,7 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.addr).collect::<Vec<_>>(), vec![12, 14, 10]);
         assert_eq!(rows[2].level, None);
         assert_eq!(rows[2].cells, [
-            "10".to_string(), "12 s".into(), "-72 dBm".into(), "83%".into(), "✓".into(), "41".into(), "0.2.0+abc".into(), "received".into()
+            "10".to_string(), "12 s".into(), "-72 dBm".into(), "83%".into(), "✓".into(), "41 °C".into(), "41".into(), "0.2.0+abc".into(), "received".into()
         ]);
         assert_eq!(rows[1].cells[1], "never");
         assert_eq!(rows[0].level, Some(Level::Alarm));
@@ -438,6 +484,8 @@ mod tests {
     #[test]
     fn node_details_formats_config_status_pings() {
         let d = node_details(&snap(), 10);
+        assert_eq!(d[0], "temperature: chip 41 °C");
+        let d = &d[1..];
         assert_eq!(d[0], "config 3 min ago: 433.92 MHz SF11 BW125 CR4/5 sync 0x12 10 dBm, heartbeat 60 s, sends to 1");
         assert_eq!(d[1], "status 60 s ago: 0 punch(es) held, up 3 h 12 min");
         assert_eq!(d[2], "ping 1→10→12: -72, -104 / -101, -70 dBm, 6.1 s");
@@ -479,9 +527,27 @@ mod tests {
         assert_eq!(cell_tone(n10, 4), Tone::Good);
         assert_eq!(cell_tone(n12, 4), Tone::Bad);
         // Version is quiet, test punch "received" is good, empty cells dim.
-        assert_eq!(cell_tone(n10, 6), Tone::Dim);
-        assert_eq!(cell_tone(n10, 7), Tone::Good);
+        assert_eq!(cell_tone(n10, 7), Tone::Dim);
+        assert_eq!(cell_tone(n10, 8), Tone::Good);
         assert_eq!(cell_tone(n14, 2), Tone::Dim);
+    }
+
+    #[test]
+    fn temperatures_in_table_status_and_details() {
+        let mut s = snap();
+        s["base_temp_c"] = serde_json::json!(45.1);
+        s["nodes"][0]["battery_temp_c"] = serde_json::json!(29);
+        let now = Instant::now();
+        assert!(status_line(Some(&(s.clone(), now)), now).summary.ends_with("  temp 45 °C"));
+        let rows = node_rows(&s);
+        let n10 = rows.iter().find(|r| r.addr == 10).unwrap();
+        assert_eq!(n10.cells[5], "41/29 °C");
+        assert_eq!(cell_tone(n10, 5), Tone::Good);
+        assert!(node_details(&s, 10).contains(&"temperature: chip 41 °C, battery 29 °C".to_string()));
+        // Hot chip: the cell turns yellow at the warning threshold.
+        s["nodes"][0]["chip_temp_c"] = serde_json::json!(72);
+        let rows = node_rows(&s);
+        assert_eq!(cell_tone(rows.iter().find(|r| r.addr == 10).unwrap(), 5), Tone::Warn);
     }
 
     #[test]

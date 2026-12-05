@@ -220,6 +220,8 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
+    ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
+      v.base_temp_c > 82 ? "bad" : ""),
     ...fact("Waiting for roc-server", v.push ? v.push.unsent + (v.push.unsent ? ", oldest " + ago(v.push.oldest_unsent_secs_ago) : "") : "–",
       v.push && v.push.unsent && v.push.oldest_unsent_secs_ago > 60 ? "bad" : ""),
   );
@@ -235,6 +237,8 @@ function render(v) {
       ...fact("Signal", n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
       ...fact("Battery", n.battery_pct != null ? n.battery_pct + " %" : "–"),
       ...fact("SI master", n.si_present == null ? "–" : n.si_present ? "Connected" : "Not connected"),
+      ...fact("Temperature", [n.chip_temp_c != null ? "chip " + n.chip_temp_c + " °C" : null,
+        n.battery_temp_c != null ? "battery " + n.battery_temp_c + " °C" : null].filter(Boolean).join(", ") || "–"),
       ...fact("Punches", n.punch_count + (n.last_punch_secs_ago != null ? ", last " + ago(n.last_punch_secs_ago) : "")),
       ...fact("Version", n.version || "–")),
     ...nodeResults(v.own_addr, n),
