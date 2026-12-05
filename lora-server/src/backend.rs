@@ -342,6 +342,7 @@ fn run_spi(args: Args) -> Result<()> {
             settings: Arc::new(Mutex::new(crate::settings::load(&punch_buffer, &args.expected_nodes, args.test_card_id))),
             dashboard_url: args.dashboard_url.clone(),
             thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
+            firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
     );
 

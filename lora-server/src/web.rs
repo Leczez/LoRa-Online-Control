@@ -50,6 +50,8 @@ struct NodeView {
     pings: Vec<PingView>,
     /// The last reboot requested and how far it got.
     reboot: Option<RebootView>,
+    /// The last firmware update requested and how far it got.
+    update: Option<UpdateView>,
     /// See daemon_state::NodeStatus::version — null until this node has
     /// reported at least once (boot announcement or a /queryversion reply).
     version: Option<String>,
@@ -80,6 +82,22 @@ struct PingView {
     rssis: Vec<Option<i16>>,
     rtt_ms: Option<u64>,
     secs_ago: u64,
+}
+
+#[derive(Serialize)]
+struct UpdateView {
+    /// See daemon_state::UpdateState::as_str.
+    state: &'static str,
+    /// Failure reason, or the server's version when up to date.
+    detail: Option<String>,
+    /// The version the node said it was downloading.
+    target_version: Option<String>,
+    secs_ago: u64,
+}
+
+#[derive(Serialize)]
+struct FirmwareView {
+    version: String,
 }
 
 #[derive(Serialize)]
@@ -147,6 +165,8 @@ struct StatusView {
     dashboard_url: Option<String>,
     /// This base station's CPU temperature in °C (one decimal), if readable.
     base_temp_c: Option<f64>,
+    /// The esp32-node build published for OTA updates, if any.
+    firmware: Option<FirmwareView>,
 }
 
 #[derive(Serialize)]
@@ -200,6 +220,9 @@ pub struct WebContext {
     /// Where this machine's CPU temperature is read (millidegrees °C), e.g.
     /// /sys/class/thermal/thermal_zone0/temp on a Pi. None = don't report.
     pub thermal_path: Option<std::path::PathBuf>,
+    /// Where the published esp32-node firmware lives (see firmware.rs).
+    /// None = no firmware is served.
+    pub firmware_dir: Option<std::path::PathBuf>,
 }
 
 /// A sysfs thermal reading ("45123" = 45.1 °C).
@@ -277,6 +300,12 @@ fn build_status(ctx: &WebContext) -> StatusView {
             status: s.status.map(|(at, queue, uptime_s)| NodeStatusView { secs_ago: secs_ago(at), queue, uptime_s }),
             pings: s.pings.iter().map(ping_view).collect(),
             reboot: s.reboot.map(|(at, r)| RebootView { state: r.as_str(), secs_ago: secs_ago(at) }),
+            update: s.update.as_ref().map(|u| UpdateView {
+                state: u.state.as_str(),
+                detail: u.detail.clone(),
+                target_version: u.target_version.clone(),
+                secs_ago: secs_ago(u.at),
+            }),
             version: s.version.clone(),
             punch_count: s.punch_count,
         })
@@ -314,6 +343,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
         node_test_punches,
         dashboard_url: ctx.dashboard_url.clone(),
         base_temp_c: ctx.thermal_path.as_deref().and_then(read_temp_c),
+        firmware: ctx.firmware_dir.as_deref().and_then(crate::firmware::load).map(|m| FirmwareView { version: m.version }),
     }
 }
 
@@ -413,6 +443,18 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `POST /update` form → daemon command: `addr` = a node or `all` (needs at
+/// least one known node), `force=1` optional.
+fn update_command(form: &HashMap<&str, &str>, state: &SharedState) -> Result<String, String> {
+    let who = match form.get("addr").map(|a| a.trim()) {
+        Some("all") if state.lock().unwrap().nodes.is_empty() => return Err("no known nodes".to_string()),
+        Some("all") => "all".to_string(),
+        _ => addr_command(form, "")?.trim().to_string(),
+    };
+    let force = if form.get("force").is_some_and(|f| *f == "1") { " force" } else { "" };
+    Ok(format!("UPDATE {who}{force}"))
+}
+
 fn parse_form(body: &str) -> HashMap<&str, &str> {
     body.split('&').filter_map(|pair| pair.split_once('=')).collect()
 }
@@ -456,6 +498,43 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         let body = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string());
                         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                         Response::from_string(body).with_header(header)
+                    }
+                    // The published esp32-node build for OTA updates (see
+                    // firmware.rs): its version line, and the image itself.
+                    (Method::Get, "/firmware/esp32-node") => {
+                        match ctx.firmware_dir.as_deref().and_then(crate::firmware::load) {
+                            Some(meta) => Response::from_string(meta.line()),
+                            None => Response::from_string("no firmware published").with_status_code(404),
+                        }
+                    }
+                    (Method::Get, "/firmware/esp32-node.bin") => {
+                        let file = ctx
+                            .firmware_dir
+                            .as_deref()
+                            .filter(|dir| crate::firmware::load(dir).is_some())
+                            .and_then(|dir| std::fs::File::open(dir.join(crate::firmware::BIN_FILE)).ok());
+                        match file {
+                            Some(file) => {
+                                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
+                                if let Err(e) = request.respond(Response::from_file(file).with_header(header)) {
+                                    log::warn!("firmware download failed: {}", e);
+                                }
+                                continue;
+                            }
+                            None => Response::from_string("no firmware published").with_status_code(404),
+                        }
+                    }
+                    (Method::Post, "/update") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        match update_command(&form, &ctx.state) {
+                            Ok(cmd) => match cmd_tx.send(cmd) {
+                                Ok(()) => Response::from_string("ok"),
+                                Err(_) => command_channel_down(),
+                            },
+                            Err(e) => Response::from_string(e).with_status_code(400),
+                        }
                     }
                     (Method::Get, "/") => {
                         let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
@@ -714,6 +793,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         settings: Default::default(),
         dashboard_url: None,
         thermal_path: None,
+        firmware_dir: None,
     }
 }
 
@@ -886,6 +966,114 @@ mod tests {
         assert_eq!(addr_command(&form(&[("addr", "10")]), "REBOOT"), Ok("REBOOT 10".to_string()));
         assert!(addr_command(&form(&[("addr", "x")]), "CFGQUERY").is_err());
         assert!(addr_command(&form(&[]), "STATQUERY").is_err());
+    }
+
+    const FW_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A firmware dir holding a published 5-byte build "0.4.0+a1b2c3d4".
+    fn firmware_dir(name: &str, with_build: bool) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("webfw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if with_build {
+            std::fs::write(dir.join(crate::firmware::BIN_FILE), b"\x01\x02abc").unwrap();
+            std::fs::write(dir.join(crate::firmware::VERSION_FILE), format!("0.4.0+a1b2c3d4 5 {FW_SHA}\n")).unwrap();
+        }
+        dir
+    }
+
+    fn serve(ctx: WebContext) -> String {
+        let listen = free_listen_addr();
+        spawn_server(listen.clone(), ctx);
+        wait_up(&listen);
+        format!("http://{listen}")
+    }
+
+    #[test]
+    fn firmware_routes_serve_published_build() {
+        let dir = firmware_dir("serve", true);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.firmware_dir = Some(dir.clone());
+        let base = serve(ctx);
+        let meta = ureq::get(&format!("{base}/firmware/esp32-node")).call().unwrap().into_string().unwrap();
+        assert_eq!(meta, format!("0.4.0+a1b2c3d4 5 {FW_SHA}\n"));
+        let resp = ureq::get(&format!("{base}/firmware/esp32-node.bin")).call().unwrap();
+        assert_eq!(resp.header("Content-Length"), Some("5"));
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut body).unwrap();
+        assert_eq!(body, b"\x01\x02abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firmware_routes_404_without_build() {
+        let dir = firmware_dir("empty", false);
+        for fw in [Some(dir.clone()), None] {
+            let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+            let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+            ctx.firmware_dir = fw;
+            let base = serve(ctx);
+            for route in ["firmware/esp32-node", "firmware/esp32-node.bin"] {
+                assert!(matches!(ureq::get(&format!("{base}/{route}")).call(), Err(ureq::Error::Status(404, _))), "{route}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_json_firmware_field() {
+        let dir = firmware_dir("status", true);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.firmware_dir = Some(dir.clone());
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        assert_eq!(v["firmware"], serde_json::json!({"version": "0.4.0+a1b2c3d4"}));
+        ctx.firmware_dir = None;
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        assert!(v["firmware"].is_null(), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_json_node_update_field() {
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let ctx = test_ctx(Arc::clone(&state), Arc::new(AtomicBool::new(true)), cmd_tx);
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        assert!(v["nodes"][0]["update"].is_null());
+        state.lock().unwrap().record_ota(10, &crate::protocol::OtaProgress::Downloading("0.4.1+x".into()));
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        let u = &v["nodes"][0]["update"];
+        assert_eq!(u["state"], "downloading");
+        assert_eq!(u["target_version"], "0.4.1+x");
+        assert!(u["detail"].is_null());
+        assert!(u["secs_ago"].is_u64());
+    }
+
+    #[test]
+    fn update_route_sends_command() {
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let base = serve(test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx));
+        for (body, want) in [("addr=10", "UPDATE 10"), ("addr=10&force=1", "UPDATE 10 force"), ("addr=all", "UPDATE all")] {
+            ureq::post(&format!("{base}/update")).send_string(body).unwrap();
+            assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn update_route_rejects() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let base = serve(test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        assert!(matches!(ureq::post(&format!("{base}/update")).send_string("addr=x"), Err(ureq::Error::Status(400, _))));
+        match ureq::post(&format!("{base}/update")).send_string("addr=all") {
+            Err(ureq::Error::Status(400, r)) => assert_eq!(r.into_string().unwrap(), "no known nodes"),
+            other => panic!("expected 400, got {other:?}"),
+        }
+        assert!(cmd_rx.try_recv().is_err(), "nothing may be sent");
     }
 
     #[test]

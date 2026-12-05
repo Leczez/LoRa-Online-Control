@@ -151,4 +151,9 @@ pub struct Args {
     /// The competition monitor's address, linked from the status page.
     #[arg(long, env = "LORA_DASHBOARD_URL")]
     pub dashboard_url: Option<String>,
+
+    /// Where the esp32-node firmware build for OTA updates is published
+    /// (esp32-node.bin + esp32-node.version, put there by deploy.py).
+    #[arg(long, env = "LORA_FIRMWARE_DIR", default_value = "/var/lib/lora-server/firmware")]
+    pub firmware_dir: String,
 }

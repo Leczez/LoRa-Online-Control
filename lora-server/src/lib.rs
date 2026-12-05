@@ -2,6 +2,7 @@ pub mod app;
 pub mod args;
 pub mod backend;
 pub mod daemon_state;
+pub mod firmware;
 pub mod health;
 pub mod protocol;
 pub mod punch_buffer;
