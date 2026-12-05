@@ -501,6 +501,13 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                     }
                     // The published esp32-node build for OTA updates (see
                     // firmware.rs): its version line, and the image itself.
+                    // Only while some node is updating: the image holds the
+                    // home Wi-Fi password (see docs/devices/esp32-s3/ota-updates.md).
+                    (Method::Get, "/firmware/esp32-node" | "/firmware/esp32-node.bin")
+                        if !ctx.state.lock().unwrap().update_in_progress() =>
+                    {
+                        Response::from_string("no update in progress").with_status_code(404)
+                    }
                     (Method::Get, "/firmware/esp32-node") => {
                         match ctx.firmware_dir.as_deref().and_then(crate::firmware::load) {
                             Some(meta) => Response::from_string(meta.line()),
@@ -515,9 +522,17 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             .and_then(|dir| std::fs::File::open(dir.join(crate::firmware::BIN_FILE)).ok());
                         match file {
                             Some(file) => {
+                                // On its own thread: a node writes flash as it
+                                // reads, and a stalled one mustn't block the page,
+                                // lora-tui or other nodes.
                                 let header = Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
-                                if let Err(e) = request.respond(Response::from_file(file).with_header(header)) {
-                                    log::warn!("firmware download failed: {}", e);
+                                let spawned = std::thread::Builder::new().name("firmware-download".into()).spawn(move || {
+                                    if let Err(e) = request.respond(Response::from_file(file).with_header(header)) {
+                                        log::warn!("firmware download failed: {}", e);
+                                    }
+                                });
+                                if let Err(e) = spawned {
+                                    log::error!("couldn't start firmware download thread: {}", e);
                                 }
                                 continue;
                             }
@@ -993,7 +1008,9 @@ mod tests {
     fn firmware_routes_serve_published_build() {
         let dir = firmware_dir("serve", true);
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
-        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().set_update(10, crate::daemon_state::UpdateState::Requested);
+        let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
         ctx.firmware_dir = Some(dir.clone());
         let base = serve(ctx);
         let meta = ureq::get(&format!("{base}/firmware/esp32-node")).call().unwrap().into_string().unwrap();
@@ -1003,6 +1020,51 @@ mod tests {
         let mut body = Vec::new();
         std::io::Read::read_to_end(&mut resp.into_reader(), &mut body).unwrap();
         assert_eq!(body, b"\x01\x02abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firmware_served_only_while_an_update_runs() {
+        use crate::daemon_state::UpdateState;
+        let dir = firmware_dir("gate", true);
+        let state = crate::daemon_state::new_shared();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(Arc::clone(&state), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.firmware_dir = Some(dir.clone());
+        let base = serve(ctx);
+        let get = |route: &str| ureq::get(&format!("{base}/{route}")).call();
+        // The image holds the Wi-Fi password: not served when nobody updates.
+        assert!(matches!(get("firmware/esp32-node.bin"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(get("firmware/esp32-node"), Err(ureq::Error::Status(404, _))));
+        for running in [UpdateState::Requested, UpdateState::Acked, UpdateState::Checking, UpdateState::Downloading] {
+            state.lock().unwrap().set_update(10, running);
+            assert!(get("firmware/esp32-node.bin").is_ok(), "{running:?}");
+        }
+        state.lock().unwrap().set_update(10, UpdateState::Updated);
+        assert!(matches!(get("firmware/esp32-node.bin"), Err(ureq::Error::Status(404, _))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_answers_while_a_firmware_download_is_stuck() {
+        let dir = firmware_dir("slow", false);
+        let size = 16 * 1024 * 1024;
+        std::fs::write(dir.join(crate::firmware::BIN_FILE), vec![0u8; size]).unwrap();
+        std::fs::write(dir.join(crate::firmware::VERSION_FILE), format!("0.4.0+a {size} {FW_SHA}\n")).unwrap();
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().set_update(10, crate::daemon_state::UpdateState::Downloading);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.firmware_dir = Some(dir.clone());
+        let base = serve(ctx);
+        // A node that asked for the image and then stopped reading.
+        let mut stuck = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+        std::io::Write::write_all(&mut stuck, b"GET /firmware/esp32-node.bin HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let ok = ureq::get(&format!("{base}/status.json")).timeout(Duration::from_secs(3)).call().is_ok();
+        assert!(ok && started.elapsed() < Duration::from_secs(3), "status.json blocked behind the download");
+        drop(stuck);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

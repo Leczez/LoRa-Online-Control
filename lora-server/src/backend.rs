@@ -745,6 +745,10 @@ fn run_daemon_loop(
     let mut last_radio_check = Instant::now();
     let mut dest = dest;
     let mut pending_commands: Vec<PendingCommand> = Vec::new();
+    // Nodes waiting for their `update=` command: sent one at a time (the
+    // next once the previous one answered or gave up), so their acks and
+    // first OTA reports don't collide on air.
+    let mut update_queue: std::collections::VecDeque<(u16, bool)> = std::collections::VecDeque::new();
     // Sequence number for pings this daemon originates.
     let mut ping_seq: u16 = 0;
     let mut pending_punch: Option<PendingPunch> = None;
@@ -879,11 +883,9 @@ fn run_daemon_loop(
                 };
                 match (targets, force, words.next()) {
                     (Some(targets), Some(force), None) => {
-                        let setting = Setting::Update { force };
                         for target in targets {
                             state.lock().unwrap().set_update(target, crate::daemon_state::UpdateState::Requested);
-                            send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
-                            pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
+                            update_queue.push_back((target, force));
                         }
                     }
                     _ => log::error!("UPDATE expects <addr|all> [force]: {:?}", rest),
@@ -984,7 +986,7 @@ fn run_daemon_loop(
                     state.lock().unwrap().set_reboot(cmd.target, crate::daemon_state::RebootState::NoAnswer);
                 }
                 if matches!(cmd.setting, Setting::Update { .. }) {
-                    state.lock().unwrap().set_update(cmd.target, crate::daemon_state::UpdateState::NoAnswer);
+                    state.lock().unwrap().update_no_answer(cmd.target);
                 }
                 return false;
             }
@@ -993,6 +995,13 @@ fn run_daemon_loop(
             send_command_frame(radio.as_mut(), &state, dest, cmd.target, own_addr, cmd.setting);
             true
         });
+        if !pending_commands.iter().any(|p| matches!(p.setting, Setting::Update { .. })) {
+            if let Some((target, force)) = update_queue.pop_front() {
+                let setting = Setting::Update { force };
+                send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
+            }
+        }
 
         if let Some(period) = heartbeat_period {
             if last_heartbeat.elapsed() >= period {
@@ -1217,6 +1226,8 @@ fn run_daemon_loop(
                         // overheard it and not relayed — same accepted
                         // limitation as VERSION/HB.
                         Frame::Ota { origin, progress } => {
+                            // A report proves the command arrived: stop retrying.
+                            pending_commands.retain(|p| !(p.target == origin && matches!(p.setting, Setting::Update { .. })));
                             state.lock().unwrap().record_ota(origin, &progress);
                             log_event(&state, format!("OTARX {}", payload.strip_prefix("OTA ").unwrap_or(&payload)));
                         }
@@ -1294,7 +1305,7 @@ fn run_daemon_loop(
                                     state.lock().unwrap().set_reboot(origin, crate::daemon_state::RebootState::Acked);
                                 }
                                 if matches!(setting, Setting::Update { .. }) {
-                                    state.lock().unwrap().set_update(origin, crate::daemon_state::UpdateState::Acked);
+                                    state.lock().unwrap().update_acked(origin);
                                 }
                             }
                         }
@@ -2625,13 +2636,31 @@ mod tests {
     }
 
     #[test]
-    fn update_all_sends_to_every_known_node() {
-        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+    fn update_all_sends_one_node_at_a_time() {
+        use crate::daemon_state::UpdateState;
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         state.lock().unwrap().record_heartbeat(10, None, None, None);
         state.lock().unwrap().record_heartbeat(11, None, None, None);
         cmd_tx.send("UPDATE all".to_string()).unwrap();
         wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update sent to 10");
-        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 update=1", "update sent to 11");
+        wait_update(&state, 11, UpdateState::Requested, "11 never marked requested");
+        std::thread::sleep(Duration::from_millis(500));
+        let sent_11 = state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 update=1");
+        assert!(!sent_11, "node 11 must wait until node 10 answered");
+        inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 update=1"));
+        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 update=1", "update sent to 11 after 10 acked");
+    }
+
+    #[test]
+    fn ota_frame_clears_pending_update_retry() {
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("UPDATE 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        inbox.lock().unwrap().push_back(packet(10, "OTA 10 checking"));
+        wait_for_log(&state, |l| l == "OTARX 10 checking", "OTA frame received");
+        std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        assert_eq!(sends, 1, "an OTA report proves the command arrived — no retry");
     }
 
     #[test]

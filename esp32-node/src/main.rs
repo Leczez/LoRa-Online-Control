@@ -567,6 +567,9 @@ fn main() -> anyhow::Result<()> {
     // The radio is up and the main loop starts: if this boot is the first
     // after an OTA update, keep the new firmware (cancels the rollback).
     ota::mark_running_valid();
+    // Set when a finished update is waiting for held punches to be
+    // delivered before the restart (punches always win over an update).
+    let mut restart_pending = false;
 
     loop {
         // Firmware update progress from ota.rs's thread → the base.
@@ -584,11 +587,20 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 ota::OtaEvent::ReadyToRestart => {
-                    log::warn!("restarting into the new firmware");
-                    persistent_log::append(&mut nvs.lock().unwrap(), "ota: restarting into new firmware");
-                    esp_idf_hal::reset::restart();
+                    // Punches that arrived during the update (it runs for a
+                    // minute or more) live in RAM: deliver them first. The
+                    // new image is already marked for boot, so a power cycle
+                    // meanwhile lands on it too.
+                    log::warn!("new firmware installed — restarting once no punches are held");
+                    persistent_log::append(&mut nvs.lock().unwrap(), "ota: installed, restart pending");
+                    restart_pending = true;
                 }
             }
+        }
+        if restart_pending && punch_queue.is_empty() && pending_punch.is_none() {
+            log::warn!("restarting into the new firmware");
+            persistent_log::append(&mut nvs.lock().unwrap(), "ota: restarting into new firmware");
+            esp_idf_hal::reset::restart();
         }
 
         match protocol::receive_raw(&mut radio) {

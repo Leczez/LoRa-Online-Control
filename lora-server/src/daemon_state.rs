@@ -345,6 +345,35 @@ impl DaemonState {
         entry.update = Some(UpdateStatus { state, detail, target_version, at: SystemTime::now() });
     }
 
+    /// The node acked `update=`: only moves a request forward, so a late ack
+    /// (from a retry) can't overwrite progress the node already reported.
+    pub fn update_acked(&mut self, node: u16) {
+        if self.update_state_is(node, &[UpdateState::Requested, UpdateState::NoAnswer]) {
+            self.set_update(node, UpdateState::Acked);
+        }
+    }
+
+    /// All retries of `update=` went unacked: only a still-unanswered request
+    /// becomes `NoAnswer` (OTA frames may have arrived meanwhile).
+    pub fn update_no_answer(&mut self, node: u16) {
+        if self.update_state_is(node, &[UpdateState::Requested]) {
+            self.set_update(node, UpdateState::NoAnswer);
+        }
+    }
+
+    fn update_state_is(&self, node: u16, states: &[UpdateState]) -> bool {
+        self.nodes.get(&node).and_then(|n| n.update.as_ref()).is_some_and(|u| states.contains(&u.state))
+    }
+
+    /// Whether some node is updating right now (requested within the last
+    /// few minutes and not finished) — the firmware is only served then.
+    pub fn update_in_progress(&self) -> bool {
+        const ACTIVE: [UpdateState; 4] =
+            [UpdateState::Requested, UpdateState::Acked, UpdateState::Checking, UpdateState::Downloading];
+        let fresh = |at: SystemTime| at.elapsed().is_ok_and(|d| d < std::time::Duration::from_secs(300));
+        self.nodes.values().filter_map(|n| n.update.as_ref()).any(|u| ACTIVE.contains(&u.state) && fresh(u.at))
+    }
+
     /// Records an `OTA` progress frame from a node.
     pub fn record_ota(&mut self, node: u16, progress: &OtaProgress) {
         match progress {
@@ -399,6 +428,25 @@ mod tests {
 
     fn update_state(s: &DaemonState, node: u16) -> Option<(UpdateState, Option<String>, Option<String>)> {
         s.nodes.get(&node)?.update.as_ref().map(|u| (u.state, u.detail.clone(), u.target_version.clone()))
+    }
+
+    #[test]
+    fn late_ack_and_no_answer_dont_regress_progress() {
+        let mut s = DaemonState::default();
+        s.record_ota(10, &OtaProgress::Downloading("0.4.1+x".into()));
+        s.update_acked(10);
+        assert_eq!(update_state(&s, 10).unwrap().0, UpdateState::Downloading);
+        s.set_update(11, UpdateState::Requested);
+        s.update_acked(11);
+        assert_eq!(update_state(&s, 11).unwrap().0, UpdateState::Acked);
+        s.record_ota(12, &OtaProgress::Checking);
+        s.update_no_answer(12);
+        assert_eq!(update_state(&s, 12).unwrap().0, UpdateState::Checking);
+        s.set_update(13, UpdateState::Requested);
+        s.update_no_answer(13);
+        assert_eq!(update_state(&s, 13).unwrap().0, UpdateState::NoAnswer);
+        s.update_acked(13);
+        assert_eq!(update_state(&s, 13).unwrap().0, UpdateState::Acked);
     }
 
     #[test]

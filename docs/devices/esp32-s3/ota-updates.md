@@ -26,11 +26,14 @@ all nodes, then switch the router. Afterwards make the new network the first
 one. Otherwise the nodes can't reach the new network to fetch the build that
 knows it, and need USB.
 
-## 2. First flash over USB (once per node)
+## 2. Flashing over USB (first time, and any later USB flash)
 
 The OTA firmware uses a new flash layout (two app slots), so the first
 install has to be over USB with the bootloader and partition table that come
-with the build:
+with the build. Use the same command for **every** USB flash afterwards:
+`--erase-data-parts otadata` clears the "which slot to boot" record, so the
+node really boots what you just flashed instead of an image an earlier OTA
+update put in the other slot.
 
 ```bash
 cd esp32-node
@@ -39,6 +42,7 @@ cargo build --release
 espflash flash --monitor \
   --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin \
   --partition-table partitions.csv \
+  --erase-data-parts otadata \
   target/xtensa-esp32s3-espidf/release/esp32-node
 ```
 
@@ -58,6 +62,13 @@ shows it as "Node firmware to install". The script refuses without
 `OTA_WIFI_SSID` (nodes updated to such a build could only be updated over USB
 again) and skips the copy if the same build is already published.
 
+**The firmware contains your Wi-Fi password** (anyone with the file can
+read it). lora-server therefore only hands it out while a node is updating
+(requested within the last 5 minutes and not finished); the rest of the
+time, including at competitions, `/firmware/…` answers 404. The file itself
+stays on the Pi in `/var/lib/lora-server/firmware` — delete it there if the
+Pi goes somewhere you don't trust.
+
 Only a **newer** version installs (SemVer from the repo's `VERSION` file),
 so bump `VERSION` before publishing a change — or tick "Reinstall even if not
 newer" / use `force` to install the published build anyway (also the way to
@@ -68,6 +79,11 @@ roll back to an older one).
 - **lora-tui:** select the node and press `u`, or type `/update 10`,
   `/update all` or `/update 10 force`; confirm with `y`.
 - **lora-server page:** "Update" on a node card, or "Update all nodes".
+
+"Update all" sends the command to one node at a time: the next node gets it
+once the previous one has acked (or given up), so their replies don't
+collide on air. A node that finishes downloading while it still holds
+punches delivers them first and restarts afterwards.
 
 Each node's progress shows in its details: requested → acknowledged →
 checking → downloading X → updated to X. Other outcomes: already up to date,

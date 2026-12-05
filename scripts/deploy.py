@@ -569,12 +569,15 @@ def publish_firmware_commands(tmp_dir: str, firmware_dir: str) -> list[str]:
     return cmds
 
 
-def build_firmware_image() -> bytes:
-    """Builds esp32-node (release) and returns its app image."""
+def build_firmware_image(sha: str) -> bytes:
+    """Builds esp32-node (release) with `sha` as its GIT_SHA — the same one
+    the published version line gets, so a node that installed it reports
+    exactly that version — and returns its app image."""
     export = Path.home() / "export-esp.sh"
     prefix = f"source {shlex.quote(str(export))} && " if export.exists() else ""
     info("building esp32-node (release)")
-    subprocess.run(["bash", "-c", prefix + "cargo build --release"], cwd=WORKSPACE_ROOT / "esp32-node", check=True)
+    subprocess.run(["bash", "-c", prefix + "cargo build --release"], cwd=WORKSPACE_ROOT / "esp32-node", check=True,
+                   env={**os.environ, "GIT_SHA": sha})
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "esp32-node.bin"
         subprocess.run(["espflash", "save-image", "--chip", "esp32s3", str(WORKSPACE_ROOT / ESP32_NODE_ELF), str(out)],
@@ -583,7 +586,7 @@ def build_firmware_image() -> bytes:
 
 
 def deploy_firmware(remote: Remote, *, dry_run: bool, ota_env_text: str | None,
-                    build: Callable[[], bytes] = build_firmware_image) -> int:
+                    build: Callable[[str], bytes] = build_firmware_image) -> int:
     """Builds the node firmware and publishes it for OTA updates."""
     errors = check_ota_env(ota_env_text)
     if errors:
@@ -591,13 +594,14 @@ def deploy_firmware(remote: Remote, *, dry_run: bool, ota_env_text: str | None,
     if dry_run:
         info(f"dry run: would build esp32-node and publish it to {remote.host}:{FIRMWARE_DIR}; nothing changed")
         return 0
+    sha = git_sha()
     try:
-        image = build()
+        image = build(sha)
     except subprocess.CalledProcessError as e:
         raise DeployError(f"building esp32-node failed: {(e.stderr or '').strip() or e}") from e
     if len(image) > FIRMWARE_SLOT_SIZE:
         raise DeployError(f"esp32-node image is {len(image)} bytes, more than an OTA slot holds ({FIRMWARE_SLOT_SIZE})")
-    line = firmware_version_line(f"{read_version()}+{git_sha()}", image)
+    line = firmware_version_line(f"{read_version()}+{sha}", image)
     version_path = f"{FIRMWARE_DIR}/esp32-node.version"
     if read_remote_file(remote, version_path) == line:
         info(f"{remote.host} already publishes this build: {line.split()[0]}")

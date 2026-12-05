@@ -47,6 +47,14 @@ fn emit_version() {
     println!("cargo:rustc-env=SEMVER={semver}");
     println!("cargo:rerun-if-changed=../VERSION");
 
+    // deploy.py sets GIT_SHA so the image and its published version line
+    // agree; without it, ask git (the value then only refreshes when this
+    // script reruns).
+    println!("cargo:rerun-if-env-changed=GIT_SHA");
+    if let Some(sha) = std::env::var("GIT_SHA").ok().filter(|s| !s.is_empty()) {
+        println!("cargo:rustc-env=GIT_SHA={sha}");
+        return;
+    }
     let sha = std::process::Command::new("git")
         .args(["describe", "--always", "--dirty=.dirty", "--abbrev=8"])
         .output()

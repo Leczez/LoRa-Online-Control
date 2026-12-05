@@ -483,6 +483,14 @@ node or `all`, optional `force=1`; `all` needs at least one known node).
 no_answer`. lora-tui: `/update <addr|all> [force]` and the `u` key, both with
 a y/n confirmation.
 
+lora-server sends `update=` to one node at a time (the next once the previous
+one acked, reported progress or gave up) and stops retrying as soon as an
+`OTA` frame arrives; a late ack never moves a node's state backwards. The two
+firmware routes answer 404 unless some node is updating (requested within
+5 min and not finished), because the image contains the home Wi-Fi details.
+The node delivers any punches it still holds before it restarts into the new
+image, and erases the spare slot before it starts the download.
+
 ## Version Reporting
 
 Every node and lora-server instance embeds its own build version

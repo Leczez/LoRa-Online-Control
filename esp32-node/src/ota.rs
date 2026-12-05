@@ -211,6 +211,10 @@ fn http_get_text(url: &str) -> Option<String> {
 /// Streams the image into the spare slot, checking size and SHA-256; on
 /// any error the partial update is dropped (= aborted).
 fn download(meta: &ota_meta::VersionLine, deadline: Instant) -> Result<(), Reason> {
+    // Erase the spare slot first (it takes seconds): starting the request
+    // only afterwards keeps the server from waiting on an idle connection.
+    let mut ota = EspOta::new().map_err(|_| "download")?;
+    let mut update = ota.initiate_update().map_err(|_| "download")?;
     let mut client = http_client().ok_or("server")?;
     let url = format!("{BASE_URL}/firmware/esp32-node.bin");
     let mut resp = client.get(&url).map_err(|_| "download")?.submit().map_err(|_| "download")?;
@@ -218,8 +222,6 @@ fn download(meta: &ota_meta::VersionLine, deadline: Instant) -> Result<(), Reaso
         log::warn!("OTA: {} answered {}", url, resp.status());
         return Err("download");
     }
-    let mut ota = EspOta::new().map_err(|_| "download")?;
-    let mut update = ota.initiate_update().map_err(|_| "download")?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK];
     let mut total: u32 = 0;

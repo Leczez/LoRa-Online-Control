@@ -353,7 +353,7 @@ def test_image_larger_than_slot_refused():
     remote = FakeRemote()
     with pytest.raises(deploy.DeployError, match="slot"):
         deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home",
-                               build=lambda: b"\0" * (deploy.FIRMWARE_SLOT_SIZE + 1))
+                               build=lambda sha: b"\0" * (deploy.FIRMWARE_SLOT_SIZE + 1))
     assert remote.copies == [] and remote.sudo_scripts == []
 
 
@@ -361,7 +361,7 @@ def test_missing_wifi_details_refused_before_building():
     built = []
     with pytest.raises(deploy.DeployError, match="OTA_WIFI_SSID"):
         deploy.deploy_firmware(FakeRemote(), dry_run=False, ota_env_text="",
-                               build=lambda: built.append(1) or b"x")
+                               build=lambda sha: built.append(1) or b"x")
     assert built == []
 
 
@@ -379,13 +379,13 @@ def test_publish_copies_and_skips_when_already_published(monkeypatch):
     monkeypatch.setattr(deploy, "git_sha", lambda: "a1b2c3d4")
     monkeypatch.setattr(deploy, "read_version", lambda: "0.4.0")
     remote = FakeRemote()
-    assert deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda: b"abc") == 0
+    assert deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda sha: b"abc") == 0
     assert remote.copies == ["/tmp/fw.X/esp32-node.bin"]
     assert remote.files["/tmp/fw.X/esp32-node.version"].startswith("0.4.0+a1b2c3d4 3 ")
     assert len(remote.sudo_scripts) == 1
 
     again = FakeRemote(published=remote.files["/tmp/fw.X/esp32-node.version"])
-    assert deploy.deploy_firmware(again, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda: b"abc") == 0
+    assert deploy.deploy_firmware(again, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda sha: b"abc") == 0
     assert again.copies == [] and again.sudo_scripts == []
 
 
@@ -394,3 +394,15 @@ def test_esp32_node_is_a_valid_target(monkeypatch, tmp_path):
     env.write_text("OTA_WIFI_SSID=home\n")
     monkeypatch.setattr(deploy, "OTA_ENV_PATH", env)
     assert deploy.main(["esp32-node", "h", "--dry-run"]) == 0
+
+
+def test_build_and_version_line_share_one_sha(monkeypatch):
+    shas = iter(["a1b2c3d4", "ffffffff"])
+    monkeypatch.setattr(deploy, "git_sha", lambda: next(shas))
+    monkeypatch.setattr(deploy, "read_version", lambda: "0.4.0")
+    built_with = []
+    remote = FakeRemote()
+    deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home",
+                           build=lambda sha: built_with.append(sha) or b"abc")
+    assert built_with == ["a1b2c3d4"]
+    assert remote.files["/tmp/fw.X/esp32-node.version"].startswith("0.4.0+a1b2c3d4 ")
