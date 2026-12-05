@@ -9327,7 +9327,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "OLED (GND VCC SCL SDA)"
+		(property "Value" "OLED Qwiic (GND 3V3 SDA SCL)"
 			(at 213.36 73.66 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -9338,7 +9338,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Connector_JST:JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal"
 			(at 210.82 64.77 0)
 			(hide yes)
 			(show_name no)
@@ -9784,7 +9784,7 @@
 	)
 	(wire
 		(pts
-			(xy 195.58 60.96) (xy 195.58 59.69)
+			(xy 195.58 60.96) (xy 195.58 62.23)
 		)
 		(stroke
 			(width 0)
@@ -9794,7 +9794,7 @@
 	)
 	(wire
 		(pts
-			(xy 195.58 59.69) (xy 205.74 59.69)
+			(xy 195.58 62.23) (xy 205.74 62.23)
 		)
 		(stroke
 			(width 0)
@@ -9814,7 +9814,7 @@
 	)
 	(wire
 		(pts
-			(xy 198.12 63.5) (xy 198.12 62.23)
+			(xy 198.12 63.5) (xy 198.12 59.69)
 		)
 		(stroke
 			(width 0)
@@ -9824,7 +9824,7 @@
 	)
 	(wire
 		(pts
-			(xy 198.12 62.23) (xy 205.74 62.23)
+			(xy 198.12 59.69) (xy 205.74 59.69)
 		)
 		(stroke
 			(width 0)
@@ -13221,7 +13221,7 @@
 		)
 		(uuid "4c553720-59c3-57f3-a1bd-3c8df004926c")
 	)
-	(text "NODE NOTES\n- Power: 5V from the power module over J2 (XT30, 1 = +5V, 2 = GND) -> LM66100 ideal diode -> +5V. A PC on USB-C can also\n  power the board through D2 (Schottky). Neither source can feed back into the other. AP7361C makes +3V3.\n- I2C (IO8 SDA / IO18 SCL): to the power module's MAX17048 fuel gauge (0x36) over J6 (JST-PH 3P: 1 = SDA, 2 = SCL, 3 = GND),\n  and to the OLED header (0x3C). 4.7k pull-ups and ESD protection are here on the node.\n- USB-C: 5.1k on CC1/CC2 = device role towards a PC (programming). For the SI master (via a USB-C to A\n  adapter) the firmware first checks VBUS_DET (IO4): no VBUS = no PC, so it enables VBUS_EN (IO5) to\n  power the SI master and switches the USB to host mode. TPS2051C: 0.5A current limit, blocks reverse\n  current, VBUS_FLT (IO6) low = overcurrent. VBUS capacitance kept at 10uF (USB device limit).\n- LoRa: Ra-01S (SX1268): SPI on IO9-IO13 as the current firmware, DIO1 (IRQ) on IO7, BUSY on IO14.\n  Needs an SX126x driver (sync word 0x12 <-> 0x1424 on the air).\n- J6 is a different connector type than J2 on purpose: the two plugs can't be swapped (5V on SDA/SCL\n  would kill the ESP32 and the gauge). No I2C cable = no gauge = no battery data; the node still runs.\n  J3 (OLED) footprint is left empty until the display's mounting is decided."
+	(text "NODE NOTES\n- Power: 5V from the power module over J2 (XT30, 1 = +5V, 2 = GND) -> LM66100 ideal diode -> +5V. A PC on USB-C can also\n  power the board through D2 (Schottky). Neither source can feed back into the other. AP7361C makes +3V3.\n- I2C (IO8 SDA / IO18 SCL): to the power module's MAX17048 fuel gauge (0x36) over J6 (JST-PH 3P: 1 = SDA, 2 = SCL, 3 = GND),\n  and to the OLED header (0x3C). 4.7k pull-ups and ESD protection are here on the node.\n- USB-C: 5.1k on CC1/CC2 = device role towards a PC (programming). For the SI master (via a USB-C to A\n  adapter) the firmware first checks VBUS_DET (IO4): no VBUS = no PC, so it enables VBUS_EN (IO5) to\n  power the SI master and switches the USB to host mode. TPS2051C: 0.5A current limit, blocks reverse\n  current, VBUS_FLT (IO6) low = overcurrent. VBUS capacitance kept at 10uF (USB device limit).\n- LoRa: Ra-01S (SX1268): SPI on IO9-IO13 as the current firmware, DIO1 (IRQ) on IO7, BUSY on IO14.\n  Needs an SX126x driver (sync word 0x12 <-> 0x1424 on the air).\n- J6 is a different connector type than J2 on purpose: the two plugs can't be swapped (5V on SDA/SCL\n  would kill the ESP32 and the gauge). No I2C cable = no gauge = no battery data; the node still runs.\n  J3 (OLED): Qwiic / STEMMA QT, JST-SH 1.0 mm, pins 1 GND, 2 3V3, 3 SDA, 4 SCL — plugs straight\n  into Qwiic/STEMMA OLEDs (SSD1306 / SH1106, I2C 0x3C/0x3D); those usually add their own pull-ups."
 		(exclude_from_sim no)
 		(at 114.3 157.48 0)
 		(effects
