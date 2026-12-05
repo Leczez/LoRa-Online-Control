@@ -1,5 +1,21 @@
 # ESP32-S3-WROOM-2 — module reference for custom PCB design
 
+> **The node board now uses the ESP32-S3-WROOM-1-N8R2** (LCSC C2913204),
+> switched 2026-12-05: the WROOM-2's 8 MB-PSRAM variants are discontinued and
+> out of stock at JLCPCB, its octal PSRAM limits it to 65 °C, and it costs
+> ~$11 against ~$4.50. Everything below about power, decoupling, the EN RC,
+> strapping pins and the pinout applies unchanged — same 18×25.5 mm
+> footprint, same pin numbers. Differences on the WROOM-1-N8R2:
+> - memory: 8 MB **quad** flash + 2 MB **quad** PSRAM at 3.3 V — the same
+>   PSRAM mode as the dev board's ESP32-S3FH4R2, so `esp32-node/
+>   sdkconfig.defaults` (`CONFIG_SPIRAM_MODE_QUAD`) works as is;
+> - module pins 28–30 are IO35–IO37 (NC on the WROOM-2); unused on the board;
+> - operating temperature −40 to 85 °C;
+> - schematic symbol `lora-node:ESP32-S3-WROOM-1` (the WROOM-2 drawing with
+>   pins 28–30 renamed), footprint `RF_Module:ESP32-S3-WROOM-1`.
+> A WROOM-2 still fits the same pads if ever needed (firmware then needs
+> octal flash/PSRAM settings).
+
 Reference notes for designing a custom PCB around the ESP32-S3-WROOM-2
 module (candidate replacement for the diymore ESP32-S3-Zero clone
 documented alongside this file — see `../diymore_esp32-s3_mini_dev_board/
