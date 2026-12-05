@@ -38,6 +38,10 @@ struct NodeView {
     /// Heartbeat or punch, whichever is newer.
     last_heard_secs_ago: Option<u64>,
     punch_count: u64,
+    /// The node's chip temperature (°C) from its last heartbeat.
+    chip_temp_c: Option<i8>,
+    /// Its battery temperature (°C), when the power module reports one.
+    battery_temp_c: Option<i8>,
     /// The node's last answer to "ask config".
     config: Option<ConfigView>,
     /// The node's last answer to "ask status".
@@ -141,6 +145,8 @@ struct StatusView {
     node_test_punches: Vec<NodeTestPunchView>,
     /// The competition monitor's address, if configured.
     dashboard_url: Option<String>,
+    /// This base station's CPU temperature in °C (one decimal), if readable.
+    base_temp_c: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -191,6 +197,15 @@ pub struct WebContext {
     pub settings: SharedSettings,
     /// The competition monitor's address, linked from the page (optional).
     pub dashboard_url: Option<String>,
+    /// Where this machine's CPU temperature is read (millidegrees °C), e.g.
+    /// /sys/class/thermal/thermal_zone0/temp on a Pi. None = don't report.
+    pub thermal_path: Option<std::path::PathBuf>,
+}
+
+/// A sysfs thermal reading ("45123" = 45.1 °C).
+fn read_temp_c(path: &std::path::Path) -> Option<f64> {
+    let milli: f64 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    Some((milli / 100.0).round() / 10.0)
 }
 
 fn unix_secs_ago(unix: i64) -> u64 {
@@ -256,6 +271,8 @@ fn build_status(ctx: &WebContext) -> StatusView {
             last_punch_secs_ago: s.last_punch.map(secs_ago),
             last_rssi: s.last_rssi,
             last_heard_secs_ago: s.last_heard().map(secs_ago),
+            chip_temp_c: s.chip_temp_c,
+            battery_temp_c: s.battery_temp_c,
             config: s.config.as_ref().map(|(at, f)| ConfigView { secs_ago: secs_ago(*at), fields: f.iter().cloned().collect() }),
             status: s.status.map(|(at, queue, uptime_s)| NodeStatusView { secs_ago: secs_ago(at), queue, uptime_s }),
             pings: s.pings.iter().map(ping_view).collect(),
@@ -296,6 +313,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
         test_card_id: settings.test_card_id,
         node_test_punches,
         dashboard_url: ctx.dashboard_url.clone(),
+        base_temp_c: ctx.thermal_path.as_deref().and_then(read_temp_c),
     }
 }
 
@@ -695,6 +713,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         heartbeat_interval_secs: 60,
         settings: Default::default(),
         dashboard_url: None,
+        thermal_path: None,
     }
 }
 
@@ -891,6 +910,30 @@ mod tests {
             assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), want);
         }
         assert!(matches!(ureq::post(&format!("{base}/ping")).send_string("path=x"), Err(ureq::Error::Status(400, _))));
+    }
+
+    #[test]
+    fn status_reports_node_and_base_station_temperatures() {
+        let dir = std::env::temp_dir().join(format!("thermal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let thermal = dir.join("temp");
+        std::fs::write(&thermal, "45123\n").unwrap();
+
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        state.lock().unwrap().record_temps(10, Some(41), Some(-3));
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.thermal_path = Some(thermal.clone());
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        assert_eq!(v["base_temp_c"], 45.1);
+        assert_eq!(v["nodes"][0]["chip_temp_c"], 41);
+        assert_eq!(v["nodes"][0]["battery_temp_c"], -3);
+
+        ctx.thermal_path = Some(dir.join("missing"));
+        let v: serde_json::Value = serde_json::to_value(build_status(&ctx)).unwrap();
+        assert!(v["base_temp_c"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Real spawn_server() against real HTTP requests: confirms node data

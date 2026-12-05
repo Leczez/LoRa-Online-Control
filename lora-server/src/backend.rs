@@ -341,6 +341,7 @@ fn run_spi(args: Args) -> Result<()> {
             heartbeat_interval_secs: args.heartbeat_interval,
             settings: Arc::new(Mutex::new(crate::settings::load(&punch_buffer, &args.expected_nodes, args.test_card_id))),
             dashboard_url: args.dashboard_url.clone(),
+            thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
         },
     );
 
@@ -444,13 +445,16 @@ struct PendingPunch {
 // Wire tag byte for the binary HB frame — see sportident.rs's TAG_PUNCH doc
 // comment for the full tag registry.
 const TAG_HB: u8 = 0x03;
-// tag + flags + battery_pct + battery_mv(2) — always this exact length,
-// unused fields zeroed, so parsing never has to branch on which of several
-// shapes it's looking at (the old text format supported three).
+// tag + flags + battery_pct + battery_mv(2): the part every heartbeat has.
+// Optional fields follow (see parse_heartbeat); unused ones are zeroed.
 const HB_LEN: usize = 5;
-const HB_FLAG_BATTERY_VALID: u8 = 0b001;
-const HB_FLAG_SI_KNOWN: u8 = 0b010;
-const HB_FLAG_SI_CONNECTED: u8 = 0b100;
+const HB_FLAG_BATTERY_VALID: u8 = 0b00001;
+const HB_FLAG_SI_KNOWN: u8 = 0b00010;
+const HB_FLAG_SI_CONNECTED: u8 = 0b00100;
+/// Byte 5 holds the node's chip temperature (°C, signed).
+const HB_FLAG_CHIP_TEMP: u8 = 0b01000;
+/// Byte 6 holds the battery temperature (°C, signed).
+const HB_FLAG_BATTERY_TEMP: u8 = 0b10000;
 
 /// A parsed heartbeat payload — see `parse_heartbeat`'s doc comment for the
 /// wire layout.
@@ -463,6 +467,29 @@ struct Heartbeat {
     /// because it's a mains-powered relay with no SI-reader concept at all
     /// (lora-server's own bare heartbeat) or older firmware.
     si_present: Option<bool>,
+    /// The sending node's chip temperature in °C (ESP32 internal sensor —
+    /// runs warmer than the air around it).
+    chip_temp_c: Option<i8>,
+    /// The battery's temperature in °C (sensor on the power module).
+    battery_temp_c: Option<i8>,
+}
+
+/// A node's 7-byte heartbeat: the 5 base bytes plus chip and battery
+/// temperature (each zeroed and unflagged when not known). lora-server's own
+/// heartbeat stays at 5 bytes (encode_heartbeat).
+pub(crate) fn encode_node_heartbeat(
+    battery: Option<(u8, u16)>, si_present: Option<bool>, chip_temp_c: Option<i8>, battery_temp_c: Option<i8>,
+) -> Vec<u8> {
+    let mut hb = encode_heartbeat(battery, si_present);
+    if chip_temp_c.is_some() {
+        hb[1] |= HB_FLAG_CHIP_TEMP;
+    }
+    if battery_temp_c.is_some() {
+        hb[1] |= HB_FLAG_BATTERY_TEMP;
+    }
+    hb.push(chip_temp_c.unwrap_or(0) as u8);
+    hb.push(battery_temp_c.unwrap_or(0) as u8);
+    hb
 }
 
 /// Binary wire format: `[tag:1][flags:1][battery_pct:1][battery_mv:2]`
@@ -493,19 +520,26 @@ pub(crate) fn encode_heartbeat(battery: Option<(u8, u16)>, si_present: Option<bo
     vec![TAG_HB, flags, pct, mv_bytes[0], mv_bytes[1]]
 }
 
-/// Inverse of `encode_heartbeat`. Returns `None` if `bytes` isn't a
-/// well-formed HB frame (wrong tag or wrong length) rather than a heartbeat
-/// at all — the fixed length means there's no partial/truncated case to
-/// handle beyond a flat length check.
+/// Parses a heartbeat: the tag and the 5 base bytes are required; byte 5
+/// (chip temperature) and byte 6 (battery temperature) are read when their
+/// flag is set and the byte is there; anything after is ignored, so the
+/// format can grow without breaking this version. Corruption is already
+/// caught by the radio's CRC — this only has to tell a heartbeat apart.
 fn parse_heartbeat(bytes: &[u8]) -> Option<Heartbeat> {
-    if bytes.len() != HB_LEN || bytes[0] != TAG_HB {
+    if bytes.len() < HB_LEN || bytes[0] != TAG_HB {
         return None;
     }
     let flags = bytes[1];
     let battery = (flags & HB_FLAG_BATTERY_VALID != 0)
         .then(|| (bytes[2], u16::from_be_bytes([bytes[3], bytes[4]])));
     let si_present = (flags & HB_FLAG_SI_KNOWN != 0).then_some(flags & HB_FLAG_SI_CONNECTED != 0);
-    Some(Heartbeat { battery, si_present })
+    let optional = |flag: u8, at: usize| (flags & flag != 0).then(|| bytes.get(at).map(|b| *b as i8)).flatten();
+    Some(Heartbeat {
+        battery,
+        si_present,
+        chip_temp_c: optional(HB_FLAG_CHIP_TEMP, 5),
+        battery_temp_c: optional(HB_FLAG_BATTERY_TEMP, 6),
+    })
 }
 
 /// Decodes a binary hot-path payload (PUNCH/PUNCH_ACK/HB) into a
@@ -538,7 +572,11 @@ pub(crate) fn describe_payload(bytes: &[u8]) -> String {
             Some(false) => ", SI master not connected",
             None => "",
         };
-        return format!("HB {}{}", battery, si);
+        let temps: String = [("chip", hb.chip_temp_c), ("battery", hb.battery_temp_c)]
+            .iter()
+            .filter_map(|(what, t)| t.map(|t| format!(", {what} {t} °C")))
+            .collect();
+        return format!("HB {}{}{}", battery, si, temps);
     }
     // Not one of the three binary shapes — most likely one of the plain-text
     // control frames (CMD/ACK/VQUERY/VERSION/CACK), which are valid UTF-8 by
@@ -1098,6 +1136,7 @@ fn run_daemon_loop(
                         forward(radio.as_mut(), &state, node, &pkt.payload);
                     }
                 } else if let Some(hb) = parse_heartbeat(&pkt.payload) {
+                    state.lock().unwrap().record_temps(pkt.src_addr, hb.chip_temp_c, hb.battery_temp_c);
                     payload_display = describe_payload(&pkt.payload);
                     log::info!("RX from {}: {}{}", pkt.src_addr, payload_display, rssi_suffix);
                     // Heartbeats don't carry an origin field yet (they can't
@@ -1914,10 +1953,42 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_with_temperatures_round_trips() {
+        let encoded = encode_node_heartbeat(Some((82, 3950)), Some(true), Some(41), Some(-5));
+        assert_eq!(encoded.len(), 7);
+        assert_eq!(
+            parse_heartbeat(&encoded),
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: Some(41), battery_temp_c: Some(-5) })
+        );
+        let no_battery_temp = encode_node_heartbeat(None, None, Some(41), None);
+        let hb = parse_heartbeat(&no_battery_temp).unwrap();
+        assert_eq!((hb.chip_temp_c, hb.battery_temp_c), (Some(41), None));
+    }
+
+    #[test]
+    fn heartbeat_parse_is_lenient_about_length() {
+        // Old 5-byte heartbeats still parse, without temperatures.
+        let old = encode_heartbeat(Some((80, 3900)), Some(true));
+        assert_eq!(parse_heartbeat(&old).unwrap().chip_temp_c, None);
+        // Unknown bytes after the known fields are ignored (future additions).
+        let mut longer = encode_node_heartbeat(None, None, Some(30), Some(20));
+        longer.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(parse_heartbeat(&longer).unwrap().battery_temp_c, Some(20));
+        // A temperature flagged but missing its byte is just absent.
+        let mut cut = encode_node_heartbeat(None, None, Some(30), Some(20));
+        cut.truncate(6);
+        let hb = parse_heartbeat(&cut).unwrap();
+        assert_eq!((hb.chip_temp_c, hb.battery_temp_c), (Some(30), None));
+        // Still rejected: too short for the base fields, or not a heartbeat.
+        assert_eq!(parse_heartbeat(&[TAG_HB, 0, 0, 0]), None);
+        assert_eq!(parse_heartbeat(&[0x01, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
     fn test_heartbeat_round_trips_bare() {
         let encoded = encode_heartbeat(None, None);
         assert_eq!(encoded, vec![TAG_HB, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: None }));
+        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: None, chip_temp_c: None, battery_temp_c: None }));
     }
 
     #[test]
@@ -1925,19 +1996,19 @@ mod tests {
         let encoded = encode_heartbeat(Some((82, 3950)), Some(true));
         assert_eq!(
             parse_heartbeat(&encoded),
-            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true) })
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: None, battery_temp_c: None })
         );
         let encoded = encode_heartbeat(Some((82, 3950)), Some(false));
         assert_eq!(
             parse_heartbeat(&encoded),
-            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(false) })
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(false), chip_temp_c: None, battery_temp_c: None })
         );
     }
 
     #[test]
     fn test_heartbeat_round_trips_no_battery_but_si_present() {
         let encoded = encode_heartbeat(None, Some(true));
-        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: Some(true) }));
+        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: Some(true), chip_temp_c: None, battery_temp_c: None }));
     }
 
     #[test]

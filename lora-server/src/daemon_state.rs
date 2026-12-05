@@ -53,6 +53,10 @@ pub struct NodeStatus {
     /// station punches. Since this daemon process started — not persisted
     /// across restarts, same as the rest of this struct.
     pub punch_count: u64,
+    /// Chip temperature (°C) from the node's last heartbeat that had one.
+    pub chip_temp_c: Option<i8>,
+    /// Battery temperature (°C) from the node's last heartbeat that had one.
+    pub battery_temp_c: Option<i8>,
     /// The node's last `CFG` reply: when, and its key=value pairs.
     pub config: Option<(SystemTime, Vec<(String, String)>)>,
     /// The node's last `STAT` reply: when, punches still held, uptime (s).
@@ -224,6 +228,17 @@ impl DaemonState {
         }
     }
 
+    /// Temperatures from a heartbeat; a missing one keeps the last value.
+    pub fn record_temps(&mut self, node: u16, chip_temp_c: Option<i8>, battery_temp_c: Option<i8>) {
+        let entry = self.nodes.entry(node).or_default();
+        if chip_temp_c.is_some() {
+            entry.chip_temp_c = chip_temp_c;
+        }
+        if battery_temp_c.is_some() {
+            entry.battery_temp_c = battery_temp_c;
+        }
+    }
+
     pub fn record_config(&mut self, node: u16, fields: Vec<(String, String)>) {
         self.nodes.entry(node).or_default().config = Some((SystemTime::now(), fields));
     }
@@ -315,6 +330,15 @@ mod tests {
         // reset to 1 just because earlier entries were evicted.
         assert_eq!(state.log.front().unwrap().seq, 6);
         assert_eq!(state.log.back().unwrap().seq, (LOG_CAPACITY + 5) as u64);
+    }
+
+    #[test]
+    fn record_temps_keeps_last_known_values() {
+        let mut state = DaemonState::default();
+        state.record_temps(10, Some(41), None);
+        state.record_temps(10, None, Some(25));
+        let n = &state.nodes[&10];
+        assert_eq!((n.chip_temp_c, n.battery_temp_c), (Some(41), Some(25)));
     }
 
     #[test]
