@@ -85,6 +85,10 @@ pub enum Setting {
     TestPunch { card_id: u32, station: u8, time_s: u32 },
     /// Ack, then restart. See lora-server's protocol.rs.
     Reboot,
+    /// Ack, then fetch newer firmware over Wi-Fi and install it (`force`:
+    /// also when not newer), reporting `OTA` frames. See ota.rs and
+    /// lora-server's protocol.rs.
+    Update { force: bool },
 }
 
 impl Setting {
@@ -102,6 +106,7 @@ impl Setting {
             Setting::Cr(v) => std::format!("cr={}", v),
             Setting::TestPunch { card_id, station, time_s } => std::format!("testpunch={}/{}/{}", card_id, station, time_s),
             Setting::Reboot => "reboot=1".to_string(),
+            Setting::Update { force } => std::format!("update={}", if *force { "force" } else { "1" }),
         }
     }
 
@@ -123,6 +128,11 @@ impl Setting {
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
             "reboot" => (val == "1").then_some(Setting::Reboot),
+            "update" => match val {
+                "1" => Some(Setting::Update { force: false }),
+                "force" => Some(Setting::Update { force: true }),
+                _ => None,
+            },
             "testpunch" => {
                 let mut f = val.split('/');
                 let card_id = f.next()?.parse().ok()?;
@@ -326,6 +336,29 @@ pub fn encode_ack(origin: u16, commander: u16, setting: Setting) -> String {
 /// the chip even demodulates a mismatched packet — see
 /// docs/protocols/lora_online_control_protocol.md, "Network Identification"
 /// and NodeConfig::sync_word).
+/// How a firmware update is going — sent to the base as `OTA <origin>
+/// <state> [detail]`, matching lora-server's `Frame::Ota`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaProgress {
+    Checking,
+    /// Nothing newer on the server; carries the server's version.
+    UpToDate(String),
+    /// Writing this version into the spare slot.
+    Downloading(String),
+    /// Gave up: `disabled`, `busy`, `wifi`, `server`, `download`, `verify`
+    /// or `timeout`. The node keeps its current firmware.
+    Failed(&'static str),
+}
+
+pub fn encode_ota_report(origin: u16, progress: &OtaProgress) -> String {
+    match progress {
+        OtaProgress::Checking => std::format!("OTA {} checking", origin),
+        OtaProgress::UpToDate(v) => std::format!("OTA {} uptodate {}", origin, v),
+        OtaProgress::Downloading(v) => std::format!("OTA {} downloading {}", origin, v),
+        OtaProgress::Failed(r) => std::format!("OTA {} failed {}", origin, r),
+    }
+}
+
 pub fn receive_raw<R: sx127x::LoraRadio>(
     radio: &mut R,
 ) -> Result<Option<(u16, Option<i16>, Vec<u8>)>, R::Error> {
@@ -336,6 +369,23 @@ pub fn receive_raw<R: sx127x::LoraRadio>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_setting_roundtrip() {
+        assert_eq!(Setting::parse("update=1"), Some(Setting::Update { force: false }));
+        assert_eq!(Setting::parse("update=force"), Some(Setting::Update { force: true }));
+        assert_eq!(Setting::Update { force: false }.encode(), "update=1");
+        assert_eq!(Setting::Update { force: true }.encode(), "update=force");
+        assert_eq!(Setting::parse("update=0"), None);
+    }
+
+    #[test]
+    fn ota_reports_match_lora_server() {
+        assert_eq!(encode_ota_report(10, &OtaProgress::Checking), "OTA 10 checking");
+        assert_eq!(encode_ota_report(10, &OtaProgress::UpToDate("0.4.0+a1b2c3d4".into())), "OTA 10 uptodate 0.4.0+a1b2c3d4");
+        assert_eq!(encode_ota_report(10, &OtaProgress::Downloading("0.4.1+deadbeef.dirty".into())), "OTA 10 downloading 0.4.1+deadbeef.dirty");
+        assert_eq!(encode_ota_report(10, &OtaProgress::Failed("wifi")), "OTA 10 failed wifi");
+    }
 
     #[test]
     fn heartbeat_bytes_match_lora_server() {
