@@ -241,6 +241,15 @@ fn temp_tone(text: &str) -> Tone {
 
 /// The tone of one details line.
 pub fn detail_tone(line: &str) -> Tone {
+    if line.starts_with("update ") {
+        return if line.contains("failed") || line.contains("rolled back") || line.contains("no answer") {
+            Tone::Bad
+        } else if line.contains("updated to") || line.contains("up to date") {
+            Tone::Good
+        } else {
+            Tone::Warn
+        };
+    }
     if line.contains("no answer") {
         Tone::Bad
     } else if line.contains("waiting") || line.contains("requested") || line.contains("restarting") {
@@ -318,8 +327,24 @@ pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
         };
         out.push(format!("reboot {}: {}", ago(r["secs_ago"].as_u64().unwrap_or(0)), label));
     }
+    if let Some(u) = n["update"].as_object() {
+        let target = u["target_version"].as_str().unwrap_or("?");
+        let detail = u["detail"].as_str().unwrap_or("?");
+        let label = match u["state"].as_str() {
+            Some("requested") => "requested".to_string(),
+            Some("acked") => "acknowledged, starting".to_string(),
+            Some("checking") => "checking for a new version".to_string(),
+            Some("downloading") => format!("downloading {target}"),
+            Some("updated") => format!("updated to {target}"),
+            Some("uptodate") => format!("already up to date ({detail})"),
+            Some("rolled_back") => format!("rolled back, {target} didn't start"),
+            Some("failed") => format!("failed ({detail})"),
+            _ => "no answer".to_string(),
+        };
+        out.push(format!("update {}: {}", ago(u["secs_ago"].as_u64().unwrap_or(0)), label));
+    }
     if out.is_empty() {
-        out.push("no config, status or pings yet (keys: c s p)".to_string());
+        out.push("no config, status or pings yet (keys: c s p u)".to_string());
     }
     out
 }
@@ -335,6 +360,8 @@ pub enum TuiCommand {
     AskStatus(u16),
     Ping { target: u16, via: Vec<u16> },
     Reboot(u16),
+    /// Firmware update over Wi-Fi; `target: None` = every known node.
+    Update { target: Option<u16>, force: bool },
 }
 
 impl TuiCommand {
@@ -361,6 +388,13 @@ impl TuiCommand {
                 ("/ping", vec![("path", path.join(","))])
             }
             TuiCommand::Reboot(a) => ("/reboot", vec![("addr", a.to_string())]),
+            TuiCommand::Update { target, force } => {
+                let mut f = vec![("addr", target.map_or("all".to_string(), |a| a.to_string()))];
+                if *force {
+                    f.push(("force", "1".to_string()));
+                }
+                ("/update", f)
+            }
         }
     }
 }
@@ -399,6 +433,19 @@ pub fn parse_command(line: &str) -> Option<Result<TuiCommand, String>> {
         "/askconfig" => addr(words.next(), "/askconfig").map(TuiCommand::AskConfig),
         "/askstatus" => addr(words.next(), "/askstatus").map(TuiCommand::AskStatus),
         "/reboot" => addr(words.next(), "/reboot").map(TuiCommand::Reboot),
+        "/update" => (|| {
+            let usage = "usage: /update <node|all> [force]";
+            let target = match words.next() {
+                Some("all") => None,
+                other => Some(addr(other, "/update")?),
+            };
+            let force = match (words.next(), words.next()) {
+                (None, _) => false,
+                (Some("force"), None) => true,
+                _ => return Err(usage.to_string()),
+            };
+            Ok(TuiCommand::Update { target, force })
+        })(),
         "/ping" => (|| {
             let target = addr(words.next(), "/ping")?;
             let via: Vec<u16> = match (words.next(), words.next()) {
@@ -481,6 +528,50 @@ mod tests {
         assert_eq!(rows[0].level, Some(Level::Alarm));
     }
 
+    fn node_with_update(update: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"nodes": [{"addr": 10, "chip_temp_c": null, "battery_temp_c": null, "config": null,
+            "status": null, "pings": [], "reboot": null, "update": update}]})
+    }
+
+    #[test]
+    fn parse_update_commands() {
+        use TuiCommand::Update;
+        let p = |s: &str| parse_command(s).unwrap();
+        assert_eq!(p("/update 10"), Ok(Update { target: Some(10), force: false }));
+        assert_eq!(p("/update all force"), Ok(Update { target: None, force: true }));
+        assert_eq!(p("/update 10 force"), Ok(Update { target: Some(10), force: true }));
+        for bad in ["/update", "/update x", "/update 10 now", "/update 10 force extra"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn update_command_form() {
+        assert_eq!(
+            TuiCommand::Update { target: Some(10), force: true }.route_and_form(),
+            ("/update", vec![("addr", "10".to_string()), ("force", "1".to_string())])
+        );
+        assert_eq!(TuiCommand::Update { target: None, force: false }.route_and_form(), ("/update", vec![("addr", "all".to_string())]));
+    }
+
+    #[test]
+    fn node_details_shows_update() {
+        let line = |u| node_details(&node_with_update(u), 10).into_iter().find(|l| l.starts_with("update ")).unwrap();
+        let d = line(serde_json::json!({"state": "downloading", "detail": null, "target_version": "0.4.1+x", "secs_ago": 5}));
+        assert_eq!(d, "update 5 s ago: downloading 0.4.1+x");
+        assert_eq!(detail_tone(&d), Tone::Warn);
+        let d = line(serde_json::json!({"state": "failed", "detail": "wifi", "target_version": null, "secs_ago": 5}));
+        assert_eq!(d, "update 5 s ago: failed (wifi)");
+        assert_eq!(detail_tone(&d), Tone::Bad);
+        let d = line(serde_json::json!({"state": "rolled_back", "detail": null, "target_version": "0.4.1+x", "secs_ago": 5}));
+        assert_eq!(detail_tone(&d), Tone::Bad);
+        let d = line(serde_json::json!({"state": "updated", "detail": null, "target_version": "0.4.1+x", "secs_ago": 5}));
+        assert_eq!(d, "update 5 s ago: updated to 0.4.1+x");
+        assert_eq!(detail_tone(&d), Tone::Good);
+        let d = line(serde_json::json!({"state": "uptodate", "detail": "0.4.0+y", "target_version": null, "secs_ago": 5}));
+        assert_eq!(detail_tone(&d), Tone::Good);
+    }
+
     #[test]
     fn node_details_formats_config_status_pings() {
         let d = node_details(&snap(), 10);
@@ -491,7 +582,7 @@ mod tests {
         assert_eq!(d[2], "ping 1→10→12: -72, -104 / -101, -70 dBm, 6.1 s");
         assert_eq!(d[3], "ping 1→10: no answer");
         assert_eq!(d[4], "reboot 10 min ago: done, node is back");
-        assert_eq!(node_details(&snap(), 12), vec!["no config, status or pings yet (keys: c s p)".to_string()]);
+        assert_eq!(node_details(&snap(), 12), vec!["no config, status or pings yet (keys: c s p u)".to_string()]);
     }
 
     #[test]

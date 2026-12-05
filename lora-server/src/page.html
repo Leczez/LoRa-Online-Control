@@ -44,6 +44,9 @@ label { display: flex; flex-direction: column; font-size: .85rem; color: var(--m
 input { font: inherit; padding: 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); min-height: 44px; min-width: 0; }
 input.wide { width: 14em; max-width: 100%; }
 input.narrow { width: 7em; }
+label.check { flex-direction: row; align-items: center; gap: 8px; font-size: .95rem; color: var(--ink); }
+label.check input { min-height: 0; width: 1.25em; height: 1.25em; accent-color: var(--course); }
+.row.center { align-items: center; }
 button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 14px; border: 1.5px solid var(--course); background: var(--paper); color: var(--course); cursor: pointer; min-height: 44px; }
 button.primary { background: var(--course); color: #fff; }
 button:disabled { border-color: var(--rule); color: var(--muted); cursor: not-allowed; }
@@ -73,6 +76,11 @@ summary { cursor: pointer; }
 
   <h2>Nodes</h2>
   <div class="nodes" id="nodes"></div>
+  <div class="row center">
+    <button type="button" id="update-all">Update all nodes</button>
+    <label class="check"><input type="checkbox" id="update-force"> Reinstall even if not newer</label>
+  </div>
+  <p class="hint">Updates go over the nodes' home Wi-Fi: each node fetches the firmware published on this base station.</p>
   <p class="msg" id="node-msg" role="status"></p>
 
   <h2>Settings</h2>
@@ -174,6 +182,15 @@ async function nodeAction(action, body, text) {
 
 const viaValues = {};
 
+// Firmware update over Wi-Fi for one node (addr) or every known node ("all").
+function updateNodes(addr) {
+  const force = $("update-force").checked;
+  const who = addr === "all" ? "all nodes" : "node " + addr;
+  if (!confirm("Update " + who + " over Wi-Fi" + (force ? ", reinstalling even if not newer" : "") + "?")) return;
+  nodeAction("/update", force ? { addr, force: 1 } : { addr }, "Update requested for " + who + ".");
+}
+$("update-all").addEventListener("click", () => updateNodes("all"));
+
 const hms = (s) => s < 3600 ? Math.floor(s / 60) + " min" : Math.floor(s / 3600) + " h " + Math.floor(s / 60) % 60 + " min";
 
 // Answers to the node queries, one line each.
@@ -203,6 +220,16 @@ function nodeResults(ownAddr, n) {
     const label = { requested: "requested", acked: "acknowledged, restarting", rebooted: "done, node is back", no_answer: "no answer" }[n.reboot.state];
     out.push(el("p", { class: "hint" + (n.reboot.state === "no_answer" ? " bad" : "") }, "Reboot " + ago(n.reboot.secs_ago) + ": " + label));
   }
+  if (n.update) {
+    const u = n.update, t = u.target_version || "?", d = u.detail || "?";
+    const label = {
+      requested: "requested", acked: "acknowledged, starting", checking: "checking for a new version",
+      downloading: "downloading " + t, updated: "updated to " + t, uptodate: "already up to date (" + d + ")",
+      rolled_back: "rolled back, " + t + " didn't start", failed: "failed (" + d + ")", no_answer: "no answer",
+    }[u.state];
+    const bad = ["failed", "rolled_back", "no_answer"].includes(u.state);
+    out.push(el("p", { class: "hint" + (bad ? " bad" : "") }, "Update " + ago(u.secs_ago) + ": " + label));
+  }
   return out;
 }
 
@@ -220,6 +247,7 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
+    ...fact("Node firmware to install", v.firmware ? v.firmware.version : "none published"),
     ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
       v.base_temp_c > 82 ? "bad" : ""),
     ...fact("Waiting for roc-server", v.push ? v.push.unsent + (v.push.unsent ? ", oldest " + ago(v.push.oldest_unsent_secs_ago) : "") : "–",
@@ -250,7 +278,8 @@ function render(v) {
       el("button", { onclick: () => nodeAction("/askstatus", { addr: n.addr }, "Asked node " + n.addr + " for its status.") }, "Ask status"),
       el("button", { onclick: () => {
         if (confirm("Reboot node " + n.addr + "? It drops out for about 30 s.")) nodeAction("/reboot", { addr: n.addr }, "Reboot requested for node " + n.addr + ".");
-      } }, "Reboot")),
+      } }, "Reboot"),
+      el("button", { onclick: () => updateNodes(n.addr) }, "Update")),
     el("div", { class: "row" },
       el("label", {}, "Ping via (optional)",
         el("input", { class: "narrow via", "data-addr": n.addr, value: viaValues[n.addr] || "", placeholder: "10,11", inputmode: "numeric",

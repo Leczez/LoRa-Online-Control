@@ -42,8 +42,9 @@ const HELP_TEXT: &[&str] = &[
     "  /askconfig <addr>  /askstatus <addr> ask a node for its settings / status",
     "  /ping <addr> [via <a,b,...>]         ping a node, optionally along a path",
     "  /reboot <addr>                       restart a node (asks y/n)",
+    "  /update <addr|all> [force]           update node firmware over Wi-Fi (asks y/n)",
     "  keys (attached, nothing typed): Tab or 1/2 switch views; in Nodes: ↑↓ select,",
-    "    c ask config, s ask status, p ping, t test punch, r reboot; q or Esc quits",
+    "    c ask config, s ask status, p ping, t test punch, r reboot, u update; q or Esc quits",
     "  /help                                show this text",
     "  anything else is sent as a raw payload to the current /dest",
 ];
@@ -83,9 +84,16 @@ fn render_attached(frame: &mut Frame, app: &App) {
     match app.view {
         View::Traffic => render_log(frame, app, rows[2]),
         View::Nodes => {
+            // The details pane grows with its lines (borders + up to 10),
+            // so reboot/update lines aren't cut off below the pings.
+            let detail_lines = app
+                .snapshot
+                .as_ref()
+                .zip(selected_node(app))
+                .map_or(0, |((snap, _), a)| tui_view::node_details(snap, a).len());
             let parts = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(4), Constraint::Length(7)])
+                .constraints([Constraint::Min(4), Constraint::Length((detail_lines as u16 + 2).clamp(7, 12))])
                 .split(rows[2]);
             render_node_table(frame, app, parts[0]);
             render_details(frame, app, parts[1]);
@@ -175,7 +183,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         }
     };
     let hint = match app.view {
-        View::Nodes => "  ↑↓ select  c config  s status  p ping  t test  r reboot  Tab /help",
+        View::Nodes => "  ↑↓ select  c config  s status  p ping  t test  r reboot  u update  Tab /help",
         View::Traffic => "  ↑↓ scroll  Tab /help",
     };
     let line = Line::from(vec![
@@ -395,10 +403,11 @@ fn render_log(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let (title, color) = match (&app.confirm_reboot, &app.flash) {
-        (Some(_), _) => (" Confirm ".to_string(), Color::Yellow),
-        (None, Some((msg, ok))) => (format!(" {msg} "), if *ok { Color::Green } else { Color::Red }),
-        (None, None) => (" Send ".to_string(), Color::White),
+    let confirming = app.confirm_reboot.is_some() || app.confirm_update.is_some();
+    let (title, color) = match (confirming, &app.flash) {
+        (true, _) => (" Confirm ".to_string(), Color::Yellow),
+        (false, Some((msg, ok))) => (format!(" {msg} "), if *ok { Color::Green } else { Color::Red }),
+        (false, None) => (" Send ".to_string(), Color::White),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -406,9 +415,12 @@ fn render_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         .border_style(Style::default().fg(color))
         .title(title);
 
-    let text = match app.confirm_reboot {
-        Some(a) => format!("Reboot node {a}? It drops out for about 30 s. y/n"),
-        None => format!("> {}_", app.input),
+    let force = |f: bool| if f { " (forced)" } else { "" };
+    let text = match (app.confirm_reboot, app.confirm_update) {
+        (Some(a), _) => format!("Reboot node {a}? It drops out for about 30 s. y/n"),
+        (None, Some((Some(a), f))) => format!("Update node {a} over Wi-Fi{}? y/n", force(f)),
+        (None, Some((None, f))) => format!("Update all nodes over Wi-Fi{}? y/n", force(f)),
+        (None, None) => format!("> {}_", app.input),
     };
     let para = Paragraph::new(text).block(block);
     frame.render_widget(para, area);
@@ -600,7 +612,15 @@ pub fn run_app(
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.confirm_reboot.is_some() {
+                if key.kind == KeyEventKind::Press && app.confirm_update.is_some() {
+                    // Waiting for y/n on an update: anything but y cancels.
+                    let (target, force) = app.confirm_update.take().unwrap();
+                    if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                        run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::Update { target, force });
+                    } else {
+                        app.flash = Some(("update cancelled".to_string(), true));
+                    }
+                } else if key.kind == KeyEventKind::Press && app.confirm_reboot.is_some() {
                     // Waiting for y/n on a reboot: anything but y cancels.
                     let addr = app.confirm_reboot.take().unwrap();
                     if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -611,7 +631,7 @@ pub fn run_app(
                 } else if key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && matches!(
                     key.code,
                     KeyCode::Tab | KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('c') | KeyCode::Char('s')
-                        | KeyCode::Char('p') | KeyCode::Char('t') | KeyCode::Char('r')
+                        | KeyCode::Char('p') | KeyCode::Char('t') | KeyCode::Char('r') | KeyCode::Char('u')
                 ) || (key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && app.view == View::Nodes
                     && matches!(key.code, KeyCode::Up | KeyCode::Down))
                 {
@@ -632,6 +652,7 @@ pub fn run_app(
                                         &mut app, radio.as_ref(), &tui_view::TuiCommand::NodeTestPunch { addr: a, station: None },
                                     ),
                                     KeyCode::Char('r') => app.confirm_reboot = Some(a),
+                                    KeyCode::Char('u') => app.confirm_update = Some((Some(a), false)),
                                     _ => {}
                                 }
                             }
@@ -660,6 +681,9 @@ pub fn run_app(
                                 if let Some(parsed) = tui_view::parse_command(&msg) {
                                     match parsed {
                                         Ok(tui_view::TuiCommand::Reboot(a)) => app.confirm_reboot = Some(a),
+                                        Ok(tui_view::TuiCommand::Update { target, force }) => {
+                                            app.confirm_update = Some((target, force))
+                                        }
                                         Ok(cmd) => run_tui_command(&mut app, radio.as_ref(), &cmd),
                                         Err(e) => {
                                             app.flash = Some((e.clone(), false));

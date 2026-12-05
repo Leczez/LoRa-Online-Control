@@ -115,6 +115,8 @@ pub struct App {
     pub selected: Option<u16>,
     /// A reboot waiting for y/n.
     pub confirm_reboot: Option<u16>,
+    /// A firmware update waiting for y/n: (node, None = all) and force.
+    pub confirm_update: Option<(Option<u16>, bool)>,
     /// The last command's outcome, shown in the Send line's title.
     pub flash: Option<(String, bool)>,
 }
@@ -140,6 +142,7 @@ impl App {
             view: View::Nodes,
             selected: None,
             confirm_reboot: None,
+            confirm_update: None,
             flash: None,
         }
     }
