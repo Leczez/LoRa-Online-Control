@@ -64,6 +64,7 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 use sx127x::{Bandwidth, CodingRate, Config as RadioConfig, LoraRadio, Sx127xSpi};
 
 mod battery;
+mod chip_temp;
 mod config;
 // Unreachable under the debug-console feature (main() skips
 // cp210x::install() entirely there) — see Cargo.toml's debug-console
@@ -129,37 +130,6 @@ struct PendingPunch {
     payload: Vec<u8>,
     sent_at: Instant,
     attempts: u32,
-}
-
-// Wire tag byte + fixed length for the binary HB frame — must match
-// lora-server's own backend.rs::TAG_HB/HB_LEN exactly. See sportident.rs's
-// TAG_PUNCH doc comment for the full tag registry.
-const TAG_HB: u8 = 0x03;
-const HB_FLAG_BATTERY_VALID: u8 = 0b001;
-const HB_FLAG_SI_KNOWN: u8 = 0b010;
-const HB_FLAG_SI_CONNECTED: u8 = 0b100;
-
-/// Binary wire format: `[tag:1][flags:1][battery_pct:1][battery_mv:2]`,
-/// big-endian, always 5 bytes — must match lora-server's own
-/// `encode_heartbeat`/`parse_heartbeat` exactly. See
-/// docs/protocols/lora_online_control_protocol.md, "Wire Format".
-fn encode_heartbeat(battery: Option<(u8, u16)>, si_present: Option<bool>) -> [u8; 5] {
-    let mut flags = 0u8;
-    let (pct, mv) = match battery {
-        Some((pct, mv)) => {
-            flags |= HB_FLAG_BATTERY_VALID;
-            (pct, mv)
-        }
-        None => (0, 0),
-    };
-    if let Some(si) = si_present {
-        flags |= HB_FLAG_SI_KNOWN;
-        if si {
-            flags |= HB_FLAG_SI_CONNECTED;
-        }
-    }
-    let mv_bytes = mv.to_be_bytes();
-    [TAG_HB, flags, pct, mv_bytes[0], mv_bytes[1]]
 }
 
 /// Owns the SI master connection end-to-end: (re)connecting, reading
@@ -492,6 +462,11 @@ fn main() -> anyhow::Result<()> {
     // GPIO4: placeholder battery-sense pin, see battery.rs and the wiring
     // doc — the actual voltage-divider circuit isn't built yet.
     let mut battery = battery::BatteryMonitor::new(peripherals.adc1, pins.gpio4)?;
+    // The ESP32-S3's own temperature sensor (the chip, not the air). A
+    // failure only means heartbeats go out without a chip temperature.
+    let chip_temp = chip_temp::ChipTemp::new()
+        .inspect_err(|e| log::warn!("chip temperature sensor unavailable: {:?}", e))
+        .ok();
     // Live-changeable via Setting::HeartbeatIntervalSecs (see main loop's
     // Command dispatch) — not persisted, resets to
     // DEFAULT_HEARTBEAT_INTERVAL on reboot.
@@ -889,7 +864,10 @@ fn main() -> anyhow::Result<()> {
                 }
             };
             let si = si_present.load(Ordering::SeqCst);
-            let hb_payload = encode_heartbeat(battery_reading, Some(si));
+            let chip_temp_c = chip_temp.as_ref().and_then(|t| t.read_c());
+            // Battery temperature comes from the power module's TMP1075 over
+            // I2C once that hardware exists; until then it's not sent.
+            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, None);
             hb_attempt += 1;
             match radio.send(current.dest, &hb_payload) {
                 Ok(()) => {
