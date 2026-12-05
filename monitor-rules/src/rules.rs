@@ -39,6 +39,15 @@ pub struct Thresholds {
     pub reject_window: u64,
     pub unfetched_warn: u64,
     pub unfetched_alarm: u64,
+    /// °C. The Pi slows itself down at 85.
+    pub base_temp_warn: f64,
+    pub base_temp_alarm: f64,
+    /// °C, the ESP32's chip (runs warmer than the air).
+    pub chip_temp_warn: i64,
+    pub chip_temp_alarm: i64,
+    /// °C. Li-ion cells are rated for discharge up to about 60.
+    pub battery_temp_warn: i64,
+    pub battery_temp_alarm: i64,
 }
 
 impl Default for Thresholds {
@@ -54,6 +63,12 @@ impl Default for Thresholds {
             reject_window: 120,
             unfetched_warn: 30,
             unfetched_alarm: 90,
+            base_temp_warn: 75.0,
+            base_temp_alarm: 82.0,
+            chip_temp_warn: 70,
+            chip_temp_alarm: 80,
+            battery_temp_warn: 45,
+            battery_temp_alarm: 55,
         }
     }
 }
@@ -78,6 +93,16 @@ fn level_for(age: u64, warn: u64, alarm: u64) -> Option<Level> {
     }
 }
 
+fn level_for_i64(value: i64, warn: i64, alarm: i64) -> Option<Level> {
+    if value > alarm {
+        Some(Level::Alarm)
+    } else if value > warn {
+        Some(Level::Warn)
+    } else {
+        None
+    }
+}
+
 /// Every current problem, alarms first. `Err` = that service didn't answer
 /// the dashboard (the text is the error, not shown in the banner).
 /// `roc` is `None` where no roc-server data is available at all (lora-tui):
@@ -96,6 +121,18 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
             if lora.radio_ready == Some(false) {
                 add(Level::Alarm, "radio".into(), "Radio not ready".into());
             }
+            if let Some(temp) = lora.base_temp_c {
+                let level = if temp > t.base_temp_alarm {
+                    Some(Level::Alarm)
+                } else if temp > t.base_temp_warn {
+                    Some(Level::Warn)
+                } else {
+                    None
+                };
+                if let Some(level) = level {
+                    add(level, "base-temp".into(), format!("Base station is hot: {:.0} °C", temp));
+                }
+            }
             if lora.roc_reachable == Some(false) {
                 roc_unreachable = true;
             }
@@ -105,6 +142,21 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
                 if let Some(age) = n.heard_secs_ago() {
                     if let Some(level) = level_for(age, t.node_warn, t.node_alarm) {
                         add(level, format!("node:{}", n.addr), format!("Node {} silent for {}", n.addr, duration(age)));
+                    }
+                }
+            }
+            // Temperatures — filed under the node's key, so its card shows it.
+            let mut by_addr: Vec<_> = lora.nodes.iter().collect();
+            by_addr.sort_by_key(|n| n.addr);
+            for n in by_addr {
+                if let Some(c) = n.chip_temp_c {
+                    if let Some(level) = level_for_i64(c, t.chip_temp_warn, t.chip_temp_alarm) {
+                        add(level, format!("node:{}", n.addr), format!("Node {} is hot: chip {c} °C", n.addr));
+                    }
+                }
+                if let Some(b) = n.battery_temp_c {
+                    if let Some(level) = level_for_i64(b, t.battery_temp_warn, t.battery_temp_alarm) {
+                        add(level, format!("node:{}", n.addr), format!("Node {} battery is hot: {b} °C", n.addr));
                     }
                 }
             }
@@ -223,6 +275,36 @@ mod tests {
         lora.roc_reachable = Some(true);
         lora.nodes = vec![node(12, 301)];
         assert_eq!(keys(&problems(Ok(&lora), None, &t())), vec![(Level::Alarm, "node:12".into())]);
+    }
+
+    #[test]
+    fn rules_base_station_temperature() {
+        let mut lora = lora_ok();
+        lora.base_temp_c = Some(74.9);
+        assert!(problems(Ok(&lora), None, &t()).is_empty());
+        lora.base_temp_c = Some(76.0);
+        assert_eq!(keys(&problems(Ok(&lora), None, &t())), vec![(Level::Warn, "base-temp".into())]);
+        lora.base_temp_c = Some(83.4);
+        let p = problems(Ok(&lora), None, &t());
+        assert_eq!(keys(&p), vec![(Level::Alarm, "base-temp".into())]);
+        assert_eq!(p[0].message, "Base station is hot: 83 °C");
+    }
+
+    #[test]
+    fn rules_node_chip_and_battery_temperature() {
+        let mut lora = lora_ok();
+        let mut n = node(10, 5);
+        n.chip_temp_c = Some(71);
+        lora.nodes = vec![n.clone()];
+        let p = problems(Ok(&lora), None, &t());
+        assert_eq!(keys(&p), vec![(Level::Warn, "node:10".into())]);
+        assert_eq!(p[0].message, "Node 10 is hot: chip 71 °C");
+        n.chip_temp_c = Some(40);
+        n.battery_temp_c = Some(56);
+        lora.nodes = vec![n];
+        let p = problems(Ok(&lora), None, &t());
+        assert_eq!(keys(&p), vec![(Level::Alarm, "node:10".into())]);
+        assert_eq!(p[0].message, "Node 10 battery is hot: 56 °C");
     }
 
     #[test]

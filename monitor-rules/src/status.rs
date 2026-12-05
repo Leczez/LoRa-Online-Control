@@ -17,6 +17,8 @@ pub struct LoraStatus {
     pub started_secs_ago: Option<u64>,
     pub push: Option<LoraPush>,
     pub expected_nodes: Vec<u16>,
+    /// The base station's CPU temperature, °C.
+    pub base_temp_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -26,6 +28,8 @@ pub struct LoraNode {
     pub last_heard_secs_ago: Option<u64>,
     pub last_heartbeat_secs_ago: Option<u64>,
     pub last_punch_secs_ago: Option<u64>,
+    pub chip_temp_c: Option<i64>,
+    pub battery_temp_c: Option<i64>,
 }
 
 impl LoraNode {

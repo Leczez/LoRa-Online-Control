@@ -52,6 +52,18 @@ struct Args {
     unfetched_warn_secs: u64,
     #[arg(long, env = "DASHBOARD_UNFETCHED_ALARM_SECS", default_value_t = 90)]
     unfetched_alarm_secs: u64,
+    #[arg(long, env = "DASHBOARD_BASE_TEMP_WARN_C", default_value_t = 75.0)]
+    base_temp_warn_c: f64,
+    #[arg(long, env = "DASHBOARD_BASE_TEMP_ALARM_C", default_value_t = 82.0)]
+    base_temp_alarm_c: f64,
+    #[arg(long, env = "DASHBOARD_CHIP_TEMP_WARN_C", default_value_t = 70)]
+    chip_temp_warn_c: i64,
+    #[arg(long, env = "DASHBOARD_CHIP_TEMP_ALARM_C", default_value_t = 80)]
+    chip_temp_alarm_c: i64,
+    #[arg(long, env = "DASHBOARD_BATTERY_TEMP_WARN_C", default_value_t = 45)]
+    battery_temp_warn_c: i64,
+    #[arg(long, env = "DASHBOARD_BATTERY_TEMP_ALARM_C", default_value_t = 55)]
+    battery_temp_alarm_c: i64,
 }
 
 struct Config {
@@ -75,6 +87,12 @@ fn main() -> Result<()> {
         reject_window: a.reject_window_secs,
         unfetched_warn: a.unfetched_warn_secs,
         unfetched_alarm: a.unfetched_alarm_secs,
+        base_temp_warn: a.base_temp_warn_c,
+        base_temp_alarm: a.base_temp_alarm_c,
+        chip_temp_warn: a.chip_temp_warn_c,
+        chip_temp_alarm: a.chip_temp_alarm_c,
+        battery_temp_warn: a.battery_temp_warn_c,
+        battery_temp_alarm: a.battery_temp_alarm_c,
     };
     run_server(&a.listen, Config { lora_url: trim_slash(a.lora_url), roc_url: trim_slash(a.roc_url), thresholds })
 }
