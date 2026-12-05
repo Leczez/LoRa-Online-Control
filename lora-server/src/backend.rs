@@ -860,6 +860,33 @@ fn run_daemon_loop(
                     }
                     Err(_) => log::error!("REBOOT needs a node address: {:?}", rest),
                 }
+            } else if let Some(rest) = cmd.strip_prefix("UPDATE ") {
+                // `UPDATE <addr|all> [force]` — see Setting::Update.
+                let mut words = rest.split_whitespace();
+                let who = words.next().unwrap_or("");
+                let force = match words.next() {
+                    None => Some(false),
+                    Some("force") => Some(true),
+                    Some(_) => None,
+                };
+                let targets: Option<Vec<u16>> = if who == "all" {
+                    let mut all: Vec<u16> = state.lock().unwrap().nodes.keys().copied().collect();
+                    all.sort_unstable();
+                    Some(all)
+                } else {
+                    who.parse::<u16>().ok().map(|a| vec![a])
+                };
+                match (targets, force, words.next()) {
+                    (Some(targets), Some(force), None) => {
+                        let setting = Setting::Update { force };
+                        for target in targets {
+                            state.lock().unwrap().set_update(target, crate::daemon_state::UpdateState::Requested);
+                            send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                            pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
+                        }
+                    }
+                    _ => log::error!("UPDATE expects <addr|all> [force]: {:?}", rest),
+                }
             } else if let Some(rest) = cmd.strip_prefix("QUERYVERSION ") {
                 if let Ok(target) = rest.trim().parse::<u16>() {
                     // Fire-and-forget, unlike CMD's retry-tracked
@@ -954,6 +981,9 @@ fn run_daemon_loop(
                 }
                 if cmd.setting == Setting::Reboot {
                     state.lock().unwrap().set_reboot(cmd.target, crate::daemon_state::RebootState::NoAnswer);
+                }
+                if matches!(cmd.setting, Setting::Update { .. }) {
+                    state.lock().unwrap().set_update(cmd.target, crate::daemon_state::UpdateState::NoAnswer);
                 }
                 return false;
             }
@@ -1182,8 +1212,13 @@ fn run_daemon_loop(
                     match frame {
                         // Only nodes answer config/status queries.
                         Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
-                        // Firmware update progress — not tracked yet.
-                        Frame::Ota { .. } => {}
+                        // Firmware update progress. Recorded from whoever
+                        // overheard it and not relayed — same accepted
+                        // limitation as VERSION/HB.
+                        Frame::Ota { origin, progress } => {
+                            state.lock().unwrap().record_ota(origin, &progress);
+                            log_event(&state, format!("OTARX {}", payload.strip_prefix("OTA ").unwrap_or(&payload)));
+                        }
                         Frame::ConfigReport { origin, fields } => {
                             state.lock().unwrap().record_config(origin, fields);
                         }
@@ -1257,6 +1292,9 @@ fn run_daemon_loop(
                                 if setting == Setting::Reboot {
                                     state.lock().unwrap().set_reboot(origin, crate::daemon_state::RebootState::Acked);
                                 }
+                                if matches!(setting, Setting::Update { .. }) {
+                                    state.lock().unwrap().set_update(origin, crate::daemon_state::UpdateState::Acked);
+                                }
                             }
                         }
                         Frame::Ack { commander, .. } if relay => {
@@ -1297,6 +1335,10 @@ fn run_daemon_loop(
                             // retrying, or the retry would reboot it again.
                             let had = pending_commands.len();
                             pending_commands.retain(|p| !(p.target == origin && p.setting == Setting::Reboot));
+                            // Same for an update: the boot announcement after
+                            // installing proves the command arrived.
+                            pending_commands.retain(|p| !(p.target == origin && matches!(p.setting, Setting::Update { .. })));
+                            state.lock().unwrap().update_version_seen(origin, &version);
                             if pending_commands.len() < had
                                 || state.lock().unwrap().nodes.get(&origin).and_then(|n| n.reboot).is_some_and(|(_, r)| r == crate::daemon_state::RebootState::Acked)
                             {
@@ -2547,6 +2589,73 @@ mod tests {
             assert!(Instant::now() < deadline, "CFG/STAT never recorded");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait_update(state: &crate::daemon_state::SharedState, node: u16, want: crate::daemon_state::UpdateState, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if state.lock().unwrap().nodes.get(&node).and_then(|n| n.update.as_ref()).is_some_and(|u| u.state == want) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn update_command_sends_cmd_and_tracks_ack() {
+        use crate::daemon_state::UpdateState;
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("UPDATE 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        wait_update(&state, 10, UpdateState::Requested, "update never marked requested");
+        inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 update=1"));
+        wait_update(&state, 10, UpdateState::Acked, "update never marked acked");
+        std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        assert_eq!(sends, 1, "an acked update must not be re-sent");
+    }
+
+    #[test]
+    fn update_force_wire() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("UPDATE 10 force".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=force", "forced update command sent");
+    }
+
+    #[test]
+    fn update_all_sends_to_every_known_node() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        state.lock().unwrap().record_heartbeat(11, None, None, None);
+        cmd_tx.send("UPDATE all".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update sent to 10");
+        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 update=1", "update sent to 11");
+    }
+
+    #[test]
+    fn ota_frames_and_version_complete_update() {
+        use crate::daemon_state::UpdateState;
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("UPDATE 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        for p in ["ACK 10 2 update=1", "OTA 10 checking", "OTA 10 downloading 0.4.1+x", "VERSION 10 0.4.1+x"] {
+            inbox.lock().unwrap().push_back(packet(10, p));
+        }
+        wait_update(&state, 10, UpdateState::Updated, "update never marked updated");
+        wait_for_log(&state, |l| l == "OTARX 10 downloading 0.4.1+x", "OTA frame logged");
+    }
+
+    #[test]
+    fn version_clears_pending_update_retry() {
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("UPDATE 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        inbox.lock().unwrap().push_back(packet(10, "VERSION 10 0.4.1+x"));
+        wait_for_log(&state, |l| l == "VERSIONRX 10 0.4.1+x", "version received");
+        std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        assert_eq!(sends, 1, "the update must not be re-sent once the node announced itself");
     }
 
     #[test]
