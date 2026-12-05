@@ -6,9 +6,370 @@
 	(paper "A3")
 	(title_block
 		(title "LoRa node power module")
-		(comment 1 "1x 18650, USB-C charging, protection, 5V out, MAX17048 fuel gauge over JST-PH I2C")
+		(comment 1 "1x 18650, USB-C charging, protection, 5V out, MAX17048 fuel gauge + TMP1075 battery temperature over JST-PH I2C")
 	)
 	(lib_symbols
+(symbol "Sensor_Temperature:LM75C"
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(duplicate_pin_numbers_are_jumpers no)
+		(property "Reference" "U"
+			(at -6.604 6.35 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "LM75C"
+			(at 2.032 6.35 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" ""
+			(at -2.794 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "http://www.ti.com/lit/ds/symlink/lm75b.pdf"
+			(at -17.018 9.525 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Digital Temperature Sensor & Thermal Watchdog, SOIC-8 and VSSOP-8"
+			(at -17.018 9.525 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_keywords" "Temperature sensor"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "ki_fp_filters" "SOIC*3.9x4.9mm*P1.27mm* VSSOP*3x3mm*P0.65mm*"
+			(at 0 0 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(hide yes)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(symbol "LM75C_0_1"
+			(rectangle
+				(start -7.62 5.08)
+				(end 7.62 -5.08)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type background)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 3.175) (xy -3.556 0)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 3.175) (xy -2.921 3.175)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 2.54) (xy -2.921 2.54)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 1.905) (xy -2.921 1.905)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 1.27) (xy -2.921 1.27)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(polyline
+				(pts
+					(xy -3.556 0.635) (xy -2.921 0.635)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(rectangle
+				(start -3.556 0)
+				(end -2.286 -1.905)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type outline)
+				)
+			)
+			(arc
+				(start -3.556 3.175)
+				(mid -2.921 3.8073)
+				(end -2.286 3.175)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+			(circle
+				(center -2.921 -2.54)
+				(radius 1.27)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type outline)
+				)
+			)
+			(polyline
+				(pts
+					(xy -2.286 3.175) (xy -2.286 0)
+				)
+				(stroke
+					(width 0.254)
+					(type default)
+				)
+				(fill
+					(type none)
+				)
+			)
+		)
+		(symbol "LM75C_1_1"
+			(pin bidirectional line
+				(at 10.16 2.54 180)
+				(length 2.54)
+				(name "SDA"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin input line
+				(at 10.16 0 180)
+				(length 2.54)
+				(name "SCL"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin open_collector line
+				(at 10.16 -2.54 180)
+				(length 2.54)
+				(name "O.S."
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "3"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin power_in line
+				(at 0 -7.62 90)
+				(length 2.54)
+				(name "GND"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "4"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin input line
+				(at -10.16 -2.54 0)
+				(length 2.54)
+				(name "A2"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "5"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin input line
+				(at -10.16 0 0)
+				(length 2.54)
+				(name "A1"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "6"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin input line
+				(at -10.16 2.54 0)
+				(length 2.54)
+				(name "A0"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "7"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+			(pin power_in line
+				(at 0 7.62 270)
+				(length 2.54)
+				(name "+Vs"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+				(number "8"
+					(effects
+						(font
+							(size 1.27 1.27)
+						)
+					)
+				)
+			)
+		)
+		(embedded_fonts no)
+	)
 (symbol "Device:Thermistor_NTC"
 		(pin_numbers
 			(hide yes)
@@ -4822,6 +5183,567 @@
 	)
 	(wire
 		(pts
+			(xy 182.88 165.1) (xy 182.88 195.58)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "3e2d914c-0125-4a2b-8d9c-130b7ba8ea23")
+	)
+	(wire
+		(pts
+			(xy 182.88 195.58) (xy 215.9 195.58)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d36b880c-ea05-45a9-a439-5e53a8e54acc")
+	)
+	(wire
+		(pts
+			(xy 215.9 195.58) (xy 215.9 198.12)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "ba0db096-cd5b-484a-b51b-7b2efb4b950d")
+	)
+	(wire
+		(pts
+			(xy 205.74 203.2) (xy 203.2 203.2)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "0b6cec60-77c7-4688-9101-599d77326d11")
+	)
+	(wire
+		(pts
+			(xy 205.74 205.74) (xy 203.2 205.74)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "62d4fa57-4a58-4d28-abff-fe51dd197e55")
+	)
+	(wire
+		(pts
+			(xy 205.74 208.28) (xy 203.2 208.28)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "44568a82-e876-4afd-b7f7-c7662f5eb6be")
+	)
+	(wire
+		(pts
+			(xy 203.2 203.2) (xy 203.2 210.82)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "364b38a6-147d-4299-ba88-a42c5f3ca2d5")
+	)
+	(wire
+		(pts
+			(xy 226.06 203.2) (xy 228.6 203.2)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "527a58e5-e86b-4db5-b50c-c672fa2da697")
+	)
+	(wire
+		(pts
+			(xy 228.6 203.2) (xy 228.6 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "940d2db6-a511-4b1e-9c6f-ffac93269bc9")
+	)
+	(wire
+		(pts
+			(xy 226.06 205.74) (xy 231.14 205.74)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d0b5a32a-40bb-454c-9acf-c4005a983ccd")
+	)
+	(wire
+		(pts
+			(xy 231.14 205.74) (xy 231.14 170.18)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "81dc3f79-bc08-44cb-944c-3fabf84f0d8c")
+	)
+	(junction
+		(at 182.88 165.1)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "8d6a521d-3319-4b5b-b93a-3783f4767e1a")
+	)
+	(junction
+		(at 187.96 195.58)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "54eb403b-a65b-4f28-9667-3a33eca8737d")
+	)
+	(junction
+		(at 203.2 205.74)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "15515dea-277d-4148-b859-d40c62c95c2b")
+	)
+	(junction
+		(at 203.2 208.28)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "aac1d923-538e-4a2b-a06f-6b69e9e9ce99")
+	)
+	(junction
+		(at 228.6 167.64)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "ae1c8c0f-6c0b-4666-85d5-33085d637144")
+	)
+	(junction
+		(at 231.14 170.18)
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "fec66ebc-eae9-4989-931d-5440f55aa6ec")
+	)
+	(no_connect
+		(at 226.06 208.28)
+		(uuid "f2170811-f7c6-475c-ae3f-7fbe83a250c7")
+	)
+	(symbol
+		(lib_id "Sensor_Temperature:LM75C")
+		(at 215.9 205.74 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "c92e295a-f760-46ef-a828-525b109165b9")
+		(property "Reference" "U5"
+			(at 218.44 194.31 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "TMP1075"
+			(at 218.44 217.17000000000002 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+			(at 215.9 205.74 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "https://www.ti.com/lit/ds/symlink/tmp1075.pdf"
+			(at 215.9 205.74 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Battery temperature sensor, I2C 0x48 (A0-A2 = GND), 1.62-5.5 V; LM75-compatible pinout"
+			(at 215.9 205.74 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "0c56fff8-1126-4aae-ba23-10d033d3ae89")
+		)
+		(pin "2"
+			(uuid "a43b07b2-1297-454f-bd60-adf492ea9a62")
+		)
+		(pin "3"
+			(uuid "b026e36d-451e-423b-8af9-aafffb72a48f")
+		)
+		(pin "4"
+			(uuid "b0573843-99fc-49e5-87a7-339f213687e9")
+		)
+		(pin "5"
+			(uuid "2ffdf0e4-132b-4fb1-994c-bdbd356c8fc6")
+		)
+		(pin "6"
+			(uuid "97661111-7c77-48dc-8ecb-abde84f59268")
+		)
+		(pin "7"
+			(uuid "619b3314-85d4-4d20-bceb-4c1d36f382e8")
+		)
+		(pin "8"
+			(uuid "94c6bbb8-362d-4066-b218-a3e28c851605")
+		)
+		(instances
+			(project "lora-power-module"
+				(path "/528ec587-74b4-5d51-bd59-df5b9a018f3e"
+					(reference "U5")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Device:C")
+		(at 187.96 199.39 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "3beacad9-6b9d-4f59-8c40-0e0c10e2a23d")
+		(property "Reference" "C8"
+			(at 190.5 198.11999999999998 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "100nF"
+			(at 190.5 200.66 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
+			(at 187.96 199.39 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 190.5 172.72 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Unpolarized capacitor"
+			(at 190.5 172.72 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "b3018643-89ba-4840-9fca-42407f4705af")
+		)
+		(pin "2"
+			(uuid "676fdd1f-5614-430f-810c-c3e90e1051c4")
+		)
+		(instances
+			(project "lora-power-module"
+				(path "/528ec587-74b4-5d51-bd59-df5b9a018f3e"
+					(reference "C8")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 215.9 213.36 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom no)
+		(on_board yes)
+		(in_pos_files no)
+		(dnp no)
+		(uuid "42206f6f-ad00-4cb6-9199-5349e1ae6e82")
+		(property "Reference" "#PWR023"
+			(at 215.9 219.71 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 215.9 217.17000000000002 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 215.9 213.36 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 215.9 213.36 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Power symbol creates a global label with name \"GND\" , ground"
+			(at 71.12 92.71 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "6ba20c0c-4a40-4ce7-919f-9056f97c6543")
+		)
+		(instances
+			(project "lora-power-module"
+				(path "/528ec587-74b4-5d51-bd59-df5b9a018f3e"
+					(reference "#PWR023")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 203.2 210.82 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom no)
+		(on_board yes)
+		(in_pos_files no)
+		(dnp no)
+		(uuid "ab2e979a-caa5-40c8-b4d6-557101da9b81")
+		(property "Reference" "#PWR024"
+			(at 203.2 217.17 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 203.2 214.63 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 203.2 210.82 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 203.2 210.82 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Power symbol creates a global label with name \"GND\" , ground"
+			(at 71.12 92.71 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "71f589e9-0ea6-4ca9-8100-33cf6e0386e1")
+		)
+		(instances
+			(project "lora-power-module"
+				(path "/528ec587-74b4-5d51-bd59-df5b9a018f3e"
+					(reference "#PWR024")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 187.96 203.2 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom no)
+		(on_board yes)
+		(in_pos_files no)
+		(dnp no)
+		(uuid "14b75bd7-cd45-4c7b-9e9a-32113a3e3cc4")
+		(property "Reference" "#PWR025"
+			(at 187.96 209.54999999999998 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 187.96 207.01 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 187.96 203.2 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" "~"
+			(at 187.96 203.2 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Power symbol creates a global label with name \"GND\" , ground"
+			(at 71.12 92.71 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "fb382bc5-1588-40c7-a1da-34ee56f4535c")
+		)
+		(instances
+			(project "lora-power-module"
+				(path "/528ec587-74b4-5d51-bd59-df5b9a018f3e"
+					(reference "#PWR025")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
 			(xy 139.7 68.58) (xy 139.7 60.96)
 		)
 		(stroke
@@ -7607,7 +8529,7 @@
 	)
 	(rectangle
 		(start 172.72 152.4)
-		(end 233.68 190.5)
+		(end 236.22 220.98)
 		(stroke
 			(width 0)
 			(type dash)
@@ -7617,7 +8539,7 @@
 		)
 		(uuid "ad5d8efb-b42e-5742-9c1c-9ea53f3cc946")
 	)
-	(text "FUEL GAUGE (MAX17048, I2C 0x36)"
+	(text "FUEL GAUGE (0x36) + BATTERY TEMP (0x48)"
 		(exclude_from_sim no)
 		(at 173.99 153.67 0)
 		(effects
@@ -9942,7 +10864,7 @@
 		)
 		(uuid "25b91946-d57d-54d6-abd2-5036b296cd2a")
 	)
-	(text "NOTES\n- Output (to the node): J2 XT30, module side FEMALE: 1 = +5V, 2 = GND. J3 JST-PH 3P (I2C to the gauge):\n  1 = SDA, 2 = SCL, 3 = GND, straight 1:1 cable. Different connector types so they can't be swapped.\n  I2C pull-ups (4.7k) are on the node board.\n- Charging: 5V USB-C, 5.1k CC pull-downs. D1 red = charging, D2 green = full. R3 = 1.2k -> 1A (2k -> ~580mA).\n  TH1 (10k NTC, B3380, e.g. Murata NCP18XH103F03RB) + R10 6.2k on TEMP: charges only between ~3 and ~44 C.\n  Place TH1 against the cell / under the holder, away from U1's heat. R10 is fed from VCHG: no drain off USB.\n  The node can run while charging; the TP4056 then also carries the node's current.\n- Protection: DW01A + 2x AO3400A in the cell's minus lead. BAT- is the cell minus only;\n  GND (after Q2) is the system ground.\n- SW1 is on the LOAD side: the protection IC never restarts at switch-on, the cell still charges\n  with SW1 off, and the fuel gauge keeps tracking the cell.\n- Boost: TPS61022, VOUT = 0.6V x (1 + R8/R9) = 5.0V. MODE low = auto PFM (light-load efficiency).\n  L1 1uH, saturation current >= 6A.\n- Fuel gauge: MAX17048 on the cell side of SW1 (draws ~3-23uA). CTG, QSTRT to GND. ALRT unused.\n  Footprint: generic 2x2mm DFN-8 — check pad and exposed-pad sizes against the MAX17048 land pattern."
+	(text "NOTES\n- Output (to the node): J2 XT30, module side FEMALE: 1 = +5V, 2 = GND. J3 JST-PH 3P (I2C to the gauge):\n  1 = SDA, 2 = SCL, 3 = GND, straight 1:1 cable. Different connector types so they can't be swapped.\n  I2C pull-ups (4.7k) are on the node board.\n- Charging: 5V USB-C, 5.1k CC pull-downs. D1 red = charging, D2 green = full. R3 = 1.2k -> 1A (2k -> ~580mA).\n  TH1 (10k NTC, B3380, e.g. Murata NCP18XH103F03RB) + R10 6.2k on TEMP: charges only between ~3 and ~44 C.\n  Place TH1 against the cell / under the holder, away from U1's heat. R10 is fed from VCHG: no drain off USB.\n  The node can run while charging; the TP4056 then also carries the node's current.\n- Protection: DW01A + 2x AO3400A in the cell's minus lead. BAT- is the cell minus only;\n  GND (after Q2) is the system ground.\n- SW1 is on the LOAD side: the protection IC never restarts at switch-on, the cell still charges\n  with SW1 off, and the fuel gauge keeps tracking the cell.\n- Boost: TPS61022, VOUT = 0.6V x (1 + R8/R9) = 5.0V. MODE low = auto PFM (light-load efficiency).\n  L1 1uH, saturation current >= 6A.\n- Fuel gauge: MAX17048 on the cell side of SW1 (draws ~3-23uA). CTG, QSTRT to GND. ALRT unused.\n- Battery temperature: TMP1075 (U5) next to the cell, on VBAT like the gauge (~3-10uA), I2C 0x48\n  (A0-A2 = GND), ALERT unused. LM75 pinout. Place it against the cell / under the holder.\n  Footprint: generic 2x2mm DFN-8 — check pad and exposed-pad sizes against the MAX17048 land pattern."
 		(exclude_from_sim no)
 		(at 22.86 200.66 0)
 		(effects
