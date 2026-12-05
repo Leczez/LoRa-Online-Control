@@ -138,13 +138,15 @@ impl Setting {
     }
 }
 
-/// Heartbeat: `[tag 0x03][flags][battery %][battery mV, big-endian][chip °C]
-/// [battery °C]` — 7 bytes, must match lora-server's parse_heartbeat. Flags:
-/// 0x01 battery valid, 0x02 SI status known, 0x04 SI connected, 0x08 chip
-/// temperature valid, 0x10 battery temperature valid; unused fields are 0.
+/// Heartbeat: 5 base bytes `[tag 0x03][flags][battery %][battery mV,
+/// big-endian]` (flags: 0x01 battery valid, 0x02 SI status known, 0x04 SI
+/// connected), then one field per known value, `[type << 4 | length]
+/// [value]`: type 1 = chip °C, type 2 = battery °C (each one signed byte).
+/// Must match lora-server's parse_heartbeat, which skips field types it
+/// doesn't know by their length — so new fields can be added here freely.
 pub fn encode_heartbeat(
     battery: Option<(u8, u16)>, si_present: Option<bool>, chip_temp_c: Option<i8>, battery_temp_c: Option<i8>,
-) -> [u8; 7] {
+) -> Vec<u8> {
     let mut flags = 0u8;
     let (pct, mv) = battery.map_or((0, 0), |b| {
         flags |= 0x01;
@@ -156,14 +158,14 @@ pub fn encode_heartbeat(
             flags |= 0x04;
         }
     }
-    if chip_temp_c.is_some() {
-        flags |= 0x08;
-    }
-    if battery_temp_c.is_some() {
-        flags |= 0x10;
-    }
     let mv = mv.to_be_bytes();
-    [0x03, flags, pct, mv[0], mv[1], chip_temp_c.unwrap_or(0) as u8, battery_temp_c.unwrap_or(0) as u8]
+    let mut hb = vec![0x03, flags, pct, mv[0], mv[1]];
+    for (field, value) in [(1u8, chip_temp_c), (2u8, battery_temp_c)] {
+        if let Some(v) = value {
+            hb.extend_from_slice(&[field << 4 | 1, v as u8]);
+        }
+    }
+    hb
 }
 
 /// Parses `CFGQUERY <target>` — must match lora-server's Frame::ConfigQuery.
@@ -337,12 +339,14 @@ mod tests {
 
     #[test]
     fn heartbeat_bytes_match_lora_server() {
-        // [tag][flags][pct][mv hi][mv lo][chip °C][battery °C]; flags: battery
-        // valid 0x01, SI known 0x02, SI connected 0x04, chip temp 0x08,
-        // battery temp 0x10 — lora-server's parse_heartbeat reads exactly this.
-        assert_eq!(encode_heartbeat(Some((82, 3950)), Some(true), Some(41), None), [0x03, 0x0F, 82, 0x0F, 0x6E, 41, 0]);
-        assert_eq!(encode_heartbeat(None, None, None, Some(-5)), [0x03, 0x10, 0, 0, 0, 0, 0xFB]);
-        assert_eq!(encode_heartbeat(None, Some(false), None, None), [0x03, 0x02, 0, 0, 0, 0, 0]);
+        // 5 base bytes, then fields [type<<4 | len][value]: chip 0x11, battery
+        // 0x21 — the same bytes lora-server's parse_heartbeat tests expect.
+        assert_eq!(
+            encode_heartbeat(Some((82, 3950)), Some(true), Some(41), Some(-5)),
+            vec![0x03, 0x07, 82, 0x0F, 0x6E, 0x11, 41, 0x21, 0xFB]
+        );
+        assert_eq!(encode_heartbeat(None, None, None, Some(-5)), vec![0x03, 0x00, 0, 0, 0, 0x21, 0xFB]);
+        assert_eq!(encode_heartbeat(None, Some(false), None, None), vec![0x03, 0x02, 0, 0, 0]);
     }
 
     #[test]

@@ -285,17 +285,24 @@ each `fetched` once MeOS has polled past its id).
 
 ## Heartbeats
 
-**Heartbeat format (binary, tag `0x03`).** `[0x03][flags][battery %]
-[battery mV, big-endian][chip °C][battery °C]`. Flags: `0x01` battery
-valid, `0x02` SI status known, `0x04` SI master connected, `0x08` chip
-temperature valid, `0x10` battery temperature valid (temperatures are
-signed whole °C). Only the first 5 bytes are required: a receiver reads an
-optional field when its flag is set and its byte is present, and ignores
-anything after the fields it knows, so the format can grow. Corrupted
-packets never get this far — the radio's CRC drops them. Nodes send 7
-bytes; lora-server's own heartbeat is the 5-byte base. **Deploy order:**
-lora-server versions before this change accept exactly 5 bytes, so update
-the base station before flashing nodes that send 7.
+**Heartbeat format (binary, tag `0x03`).** Five base bytes `[0x03][flags]
+[battery %][battery mV, big-endian]` (flags: `0x01` battery valid, `0x02` SI
+status known, `0x04` SI master connected), then any number of **fields**,
+each `[type << 4 | length][value…]` — the header byte carries the field's
+type (top 4 bits) and its value's length in bytes (bottom 4, 0–15). Type 15
+is an escape: the real type is the next byte. Defined types: `1` chip
+temperature, `2` battery temperature (each one signed byte, °C). A field
+whose value is unknown is simply not sent.
+
+A receiver skips any field type it doesn't know by its length, ignores a
+known type with an unexpected length, and drops a field cut off by the end of
+the packet — so new fields can be added without updating every base station,
+and no total length is needed in the payload (LoRa's explicit header already
+carries it, and the radio's CRC rejects corrupted packets). Cost: one header
+byte per field; a heartbeat with both temperatures is 9 bytes, the same
+airtime at SF11 as 7. **Deploy order:** lora-server versions before this
+change accept exactly 5 bytes, so update the base station before flashing
+nodes that send fields.
 
 Uplink, `HB` — plain and untracked, no ack, no retry, just a liveness
 signal. Binary now (see "Wire Format" above) — one fixed 5-byte shape
