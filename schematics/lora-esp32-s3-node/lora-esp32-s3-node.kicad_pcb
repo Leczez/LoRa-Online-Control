@@ -8966,7 +8966,7 @@
 			(uuid "50b5ee62-f9de-40dc-9a1a-ef97819ffdcc")
 		)
 		(embedded_fonts no)
-		(model "${KICAD10_3DMODEL_DIR}/RF_Module.3dshapes/Ai-Thinker-Ra-01-LoRa.step"
+		(model "${KIPRJMOD}/3dmodels/Ra-01S.step"
 			(offset
 				(xyz 0 0 0)
 			)
