@@ -8591,7 +8591,7 @@
 			)
 		)
 	)
-	(footprint "RF_Module:Ai-Thinker-Ra-01-LoRa"
+	(footprint "lora-node:Ai-Thinker-Ra-01S"
 		(layer "F.Cu")
 		(uuid "f100272a-d9e4-44fe-a29a-250c6ad8716e")
 		(at 138 81 90)

@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "lora-node")(type "KiCad")(uri "${KIPRJMOD}/lora-node.pretty")(options "")(descr "Project footprints (Ra-01S with its 3D model)"))
+)
