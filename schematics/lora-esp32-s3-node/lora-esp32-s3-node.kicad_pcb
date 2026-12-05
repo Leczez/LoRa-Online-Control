@@ -133,7 +133,7 @@
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R6"
-			(at 0 -1.43 0)
+			(at 0 2.025 0)
 			(layer "F.SilkS")
 			(uuid "dbf7183a-c028-4d66-b78b-32af09f2629b")
 			(effects
@@ -279,7 +279,7 @@
 		(descr "Capacitor SMD 0805 (2012 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf, https://docs.google.com/spreadsheets/d/1BsfQQcO9C6DZCsRaXUlFlo91Tg2WpOkGARC1WS5S8t0/edit?usp=sharing)")
 		(tags "capacitor")
 		(property "Reference" "C6"
-			(at 0 -1.68 0)
+			(at -2.996191 0 0)
 			(layer "F.SilkS")
 			(uuid "cd11a39b-2537-489a-a263-1493dba46295")
 			(effects
@@ -421,17 +421,17 @@
 	(footprint "Capacitor_SMD:C_0402_1005Metric"
 		(layer "F.Cu")
 		(uuid "1861706c-8978-42c3-83d7-ccd76f6ccc4b")
-		(at 132.9 92)
+		(at 134 93.4)
 		(descr "Capacitor SMD 0402 (1005 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C12"
-			(at 0 -1.16 0)
+			(at 3.566905 0 0)
 			(layer "F.SilkS")
 			(uuid "e6897801-8c54-4f35-bb55-44d59c21e8a2")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 			)
 		)
@@ -567,11 +567,11 @@
 	(footprint "Capacitor_SMD:C_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "271cf3ed-0782-445d-8605-e34d173003db")
-		(at 121.5 61)
+		(at 121.5 65.4)
 		(descr "Capacitor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C7"
-			(at 0 -1.43 0)
+			(at 2.77619 0 0)
 			(layer "F.SilkS")
 			(uuid "4a99ff3c-f2aa-4f93-8e86-8a94e4a3e7e6")
 			(effects
@@ -713,11 +713,11 @@
 	(footprint "Capacitor_SMD:C_0805_2012Metric"
 		(layer "F.Cu")
 		(uuid "335fdcb5-cd01-4275-9f2f-95b312554c15")
-		(at 118.6 88.6)
+		(at 119.6 88.6)
 		(descr "Capacitor SMD 0805 (2012 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf, https://docs.google.com/spreadsheets/d/1BsfQQcO9C6DZCsRaXUlFlo91Tg2WpOkGARC1WS5S8t0/edit?usp=sharing)")
 		(tags "capacitor")
 		(property "Reference" "C5"
-			(at 0 -1.68 0)
+			(at -2.995 0 90)
 			(layer "F.SilkS")
 			(uuid "9fe1ead0-bc76-4c3e-bdd1-c25df0857dbd")
 			(effects
@@ -859,11 +859,11 @@
 	(footprint "Capacitor_SMD:C_0805_2012Metric"
 		(layer "F.Cu")
 		(uuid "382fb252-7472-4ce6-af70-8038100398d9")
-		(at 135.4 94.5)
+		(at 137.2 94.8)
 		(descr "Capacitor SMD 0805 (2012 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf, https://docs.google.com/spreadsheets/d/1BsfQQcO9C6DZCsRaXUlFlo91Tg2WpOkGARC1WS5S8t0/edit?usp=sharing)")
 		(tags "capacitor")
 		(property "Reference" "C10"
-			(at 0 -1.68 0)
+			(at 3.472381 0 0)
 			(layer "F.SilkS")
 			(uuid "fd02dd13-5eb5-4013-888c-39f3cfabd485")
 			(effects
@@ -1009,13 +1009,13 @@
 		(descr "Low-profile SMD Tactile Switch, https://www.e-switch.com/system/asset/product_line/data_sheet/165/TL3342.pdf")
 		(tags "SPST Tactile Switch")
 		(property "Reference" "SW2"
-			(at 0 -3.75 90)
+			(at 5.545 -2 0)
 			(layer "F.SilkS")
 			(uuid "f1887f81-a601-4e84-b9dd-badd0b62a846")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 			)
 		)
@@ -1581,11 +1581,11 @@
 	(footprint "Diode_SMD:D_SMA"
 		(layer "F.Cu")
 		(uuid "3cd6a86d-01a7-48de-95f7-8732bbcc2a85")
-		(at 122.3 84.5 90)
+		(at 123.3 84.5 90)
 		(descr "Diode SMA (DO-214AC)")
 		(tags "Diode SMA (DO-214AC)")
 		(property "Reference" "D1"
-			(at 0 -2.5 90)
+			(at 0 3.04619 0)
 			(layer "F.SilkS")
 			(uuid "8d8933b5-0e82-44d7-992d-c34b4636bd1a")
 			(effects
@@ -1861,11 +1861,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "45831773-4464-41db-9098-c3655c62f935")
-		(at 121.5 69.3)
+		(at 121.5 74.2)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R4"
-			(at 0 -1.43 0)
+			(at -2.776191 -0.000001 0)
 			(layer "F.SilkS")
 			(uuid "92475220-0a7a-401d-ab4b-09c0e616911f")
 			(effects
@@ -2007,11 +2007,11 @@
 	(footprint "Connector_Coaxial:U.FL_Hirose_U.FL-R-SMT-1_Vertical"
 		(layer "F.Cu")
 		(uuid "4be39076-031b-4535-a28e-8dba2f627b53")
-		(at 130.6 95.4)
+		(at 131.199999 95.4)
 		(descr "Hirose U.FL Coaxial (https://www.hirose.com/en/product/document?clcode=CL0331-0472-2-01&productname=U.FL-R-SMT-1(01)&series=U.FL&documenttype=2DDrawing&lang=en&documentid=0000940668)")
 		(tags "Hirose U.FL Coaxial")
 		(property "Reference" "J5"
-			(at 0 -3.2 0)
+			(at 2.977143 0 0)
 			(layer "F.SilkS")
 			(uuid "90016cdd-49fa-4565-ab96-87aa9f7a5544")
 			(effects
@@ -2373,7 +2373,7 @@
 			)
 			(polygon
 				(pts
-					(xy 131.7 94.45) (xy 129.61 94.45) (xy 129.61 96.35) (xy 131.7 96.35)
+					(xy 132.299999 94.45) (xy 130.209999 94.45) (xy 130.209999 96.35) (xy 132.299999 96.35)
 				)
 			)
 		)
@@ -2397,7 +2397,7 @@
 		(descr "Capacitor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C8"
-			(at 0 -1.43 0)
+			(at -2.776191 0 0)
 			(layer "F.SilkS")
 			(uuid "1c91237e-eeec-4382-ad7f-eba3537f59b6")
 			(effects
@@ -2539,11 +2539,11 @@
 	(footprint "Capacitor_SMD:C_0402_1005Metric"
 		(layer "F.Cu")
 		(uuid "565368f9-7066-49b1-9945-e92d3c10f128")
-		(at 128.3 91)
+		(at 128.8 91.1)
 		(descr "Capacitor SMD 0402 (1005 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C11"
-			(at 0 -1.16 0)
+			(at -2 -2.355 0)
 			(layer "F.SilkS")
 			(uuid "5b840508-21e6-4639-97c0-a5a6b42e915a")
 			(effects
@@ -2689,13 +2689,13 @@
 		(descr "2.4 GHz Wi­-Fi and Bluetooth 5 (LE) module: https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-2_datasheet_en.pdf")
 		(tags "Bluetooth WiFi Wi-Fi ESP WROOM")
 		(property "Reference" "U1"
-			(at -10.5 13.5 90)
+			(at 0 14.195 0)
 			(layer "F.SilkS")
 			(uuid "68632654-53a8-4b22-b139-fc1f1f4df340")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 				(justify left)
 			)
@@ -3559,7 +3559,7 @@
 		(descr "Low-profile SMD Tactile Switch, https://www.e-switch.com/system/asset/product_line/data_sheet/165/TL3342.pdf")
 		(tags "SPST Tactile Switch")
 		(property "Reference" "SW1"
-			(at 0 -3.75 90)
+			(at -5.545 0 0)
 			(layer "F.SilkS")
 			(uuid "cb4edd6e-bca1-419f-814a-87189770c77f")
 			(effects
@@ -4135,7 +4135,7 @@
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R1"
-			(at 0 -1.43 0)
+			(at -2.776191 0 0)
 			(layer "F.SilkS")
 			(uuid "e992f752-e449-409a-84bb-0ab118a82292")
 			(effects
@@ -4281,7 +4281,7 @@
 		(descr "Diode SMA (DO-214AC)")
 		(tags "Diode SMA (DO-214AC)")
 		(property "Reference" "D2"
-			(at 0 -2.5 90)
+			(at -4.795 -2 0)
 			(layer "F.SilkS")
 			(uuid "5c3ad875-d50e-4075-ac50-db0b08ebc34d")
 			(effects
@@ -4561,13 +4561,13 @@
 		(descr "SOT, 5 Pin (JEDEC MO-178 Var AA https://www.jedec.org/document_search?search_api_views_fulltext=MO-178)")
 		(tags "SOT TO_SOT_SMD")
 		(property "Reference" "U6"
-			(at 0 -2.4 0)
+			(at -3.145001 0 0)
 			(layer "F.SilkS")
 			(uuid "a0338810-74bf-4963-b70f-c86359241c62")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 			)
 		)
@@ -4947,11 +4947,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "733a8a26-746e-4a89-9191-3cdd11f3bf26")
-		(at 121.5 57)
+		(at 121.5 61)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R7"
-			(at 0 -1.43 0)
+			(at 2.77619 0 0)
 			(layer "F.SilkS")
 			(uuid "5313bec4-07b3-4556-8574-20d4becbfb2f")
 			(effects
@@ -5097,7 +5097,7 @@
 		(descr "USB 2.0 Type C Receptacle, GCT, 16P, top mounted, horizontal, 5A: https://gct.co/files/drawings/usb4105.pdf")
 		(tags "USB C Type-C Receptacle SMD USB 2.0 16P 16C USB4105-15-A USB4105-15-A-060 USB4105-15-A-120 USB4105-GF-A USB4105-GF-A-060 USB4105-GF-A-120")
 		(property "Reference" "J1"
-			(at 0 -5.5 270)
+			(at 0 -0.29 0)
 			(unlocked yes)
 			(layer "F.SilkS")
 			(uuid "88322f5d-8e08-44ca-9b0c-6c3287e9465b")
@@ -5478,7 +5478,7 @@
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R2"
-			(at 0 -1.43 90)
+			(at 2.775 -1 0)
 			(layer "F.SilkS")
 			(uuid "341d88fe-bc8c-4c41-9187-5b9b8c3b1497")
 			(effects
@@ -5624,7 +5624,7 @@
 		(descr "Through hole straight pin header, 1x06, 2.54mm pitch, single row")
 		(tags "Through hole pin header THT 1x06 2.54mm single row")
 		(property "Reference" "J4"
-			(at 0 -2.38 0)
+			(at -2.947143 6.349999 0)
 			(layer "F.SilkS")
 			(uuid "1d51d5c0-c562-4be2-900f-254aef9bea2b")
 			(effects
@@ -5893,11 +5893,11 @@
 	(footprint "Package_TO_SOT_SMD:SOT-363_SC-70-6"
 		(layer "F.Cu")
 		(uuid "83279e64-4dfd-409e-a6d1-309c6aff9f46")
-		(at 118.8 82)
+		(at 119.8 82)
 		(descr "SOT, 6 Pin (https://home.jeita.or.jp/tsc/std-pdf/ED-7500A.pdf#page=170, JEDEC MO-203, variant AB, https://www.jedec.org/document_search?search_api_views_fulltext=MO-203)")
 		(tags "SOT TO_SOT_SMD SC-88 SOT-363 SC-70-6 US6 UMT6 S-Mini6 TSSOP6")
 		(property "Reference" "U2"
-			(at 0 -1.8 0)
+			(at 0 -2.395 0)
 			(layer "F.SilkS")
 			(uuid "e329b49f-56c1-4152-ae09-372aed9032a2")
 			(effects
@@ -6247,7 +6247,7 @@
 		(descr "Capacitor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C3"
-			(at 0 -1.43 0)
+			(at -3.976191 0 0)
 			(layer "F.SilkS")
 			(uuid "40c2e2e5-fa28-4e04-a4f7-4a3b4f6459cf")
 			(effects
@@ -6393,7 +6393,7 @@
 		(descr "JST PH series connector, S3B-PH-K (http://www.jst-mfg.com/product/pdf/eng/ePH.pdf)")
 		(tags "connector JST PH horizontal")
 		(property "Reference" "J6"
-			(at 2 -2.55 90)
+			(at -3.145001 2.45 0)
 			(layer "F.SilkS")
 			(uuid "2dacfc23-41a6-49cc-8cfe-55cefe69cc37")
 			(effects
@@ -6826,7 +6826,7 @@
 		(descr "Capacitor SMD 0805 (2012 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf, https://docs.google.com/spreadsheets/d/1BsfQQcO9C6DZCsRaXUlFlo91Tg2WpOkGARC1WS5S8t0/edit?usp=sharing)")
 		(tags "capacitor")
 		(property "Reference" "C1"
-			(at 0 -1.68 0)
+			(at -2.996191 0 0)
 			(layer "F.SilkS")
 			(uuid "fcd13676-e51d-4456-a807-dcb46b05bb9a")
 			(effects
@@ -6972,7 +6972,7 @@
 		(descr "SOT, 6 Pin (JEDEC MO-178 Var AB https://www.jedec.org/document_search?search_api_views_fulltext=MO-178)")
 		(tags "SOT TO_SOT_SMD")
 		(property "Reference" "U4"
-			(at 0 -2.4 0)
+			(at 0 2.995 0)
 			(layer "F.SilkS")
 			(uuid "17341a57-13aa-4cc6-8a9e-1644183891de")
 			(effects
@@ -7318,11 +7318,11 @@
 	(footprint "Capacitor_SMD:C_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "bea9807d-3aac-4f3b-85f9-87ac54e4e410")
-		(at 136.3 91.8)
+		(at 135.6 91.3)
 		(descr "Capacitor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C9"
-			(at 0 -1.43 0)
+			(at 2.77619 0 0)
 			(layer "F.SilkS")
 			(uuid "8ea2e3e5-7273-43d2-8e8e-e5ee485740f8")
 			(effects
@@ -7468,7 +7468,7 @@
 		(descr "Capacitor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "capacitor")
 		(property "Reference" "C2"
-			(at 0 -1.43 0)
+			(at -2.776191 0 0)
 			(layer "F.SilkS")
 			(uuid "6bcffd6f-be4a-4a0e-8d81-0d025104fad0")
 			(effects
@@ -7614,7 +7614,7 @@
 		(descr "module CMS SOT223 4 pins")
 		(tags "CMS SOT")
 		(property "Reference" "U3"
-			(at 0 -4.5 0)
+			(at -5.695 0 90)
 			(layer "F.SilkS")
 			(uuid "e7101bc3-b2b8-4c1f-b98d-58025af0dbd2")
 			(effects
@@ -7882,11 +7882,11 @@
 	(footprint "Connector_JST:JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal"
 		(layer "F.Cu")
 		(uuid "d99d84d1-e3ef-43a1-93fd-97d0b91f4491")
-		(at 143.5 95)
+		(at 147 95)
 		(descr "JST SH series connector, SM04B-SRSS-TB (http://www.jst-mfg.com/product/pdf/eng/eSH.pdf)")
 		(tags "connector JST SH horizontal")
 		(property "Reference" "J3"
-			(at 0 -3.98 0)
+			(at 5.077143 0 0)
 			(layer "F.SilkS")
 			(uuid "5c30f372-41a4-424e-b3eb-85373d57b033")
 			(effects
@@ -8302,11 +8302,11 @@
 	(footprint "Capacitor_SMD:C_0805_2012Metric"
 		(layer "F.Cu")
 		(uuid "e7fe409a-0ee9-40d4-abf7-dddc15532e52")
-		(at 118.6 85.5)
+		(at 119.6 85.5)
 		(descr "Capacitor SMD 0805 (2012 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 76, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf, https://docs.google.com/spreadsheets/d/1BsfQQcO9C6DZCsRaXUlFlo91Tg2WpOkGARC1WS5S8t0/edit?usp=sharing)")
 		(tags "capacitor")
 		(property "Reference" "C4"
-			(at 0 -1.68 0)
+			(at -2.995 0 90)
 			(layer "F.SilkS")
 			(uuid "51c3925f-23f1-4e0e-8724-883d979caa19")
 			(effects
@@ -8452,7 +8452,7 @@
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R5"
-			(at 0 -1.43 0)
+			(at -2.775 -0.8 90)
 			(layer "F.SilkS")
 			(uuid "053ea8ab-121c-44f8-b85b-447517dc7cab")
 			(effects
@@ -8598,7 +8598,7 @@
 		(descr "Ai Thinker Ra-01 LoRa")
 		(tags "LoRa Ra-01")
 		(property "Reference" "U7"
-			(at 0 -1 90)
+			(at 0 0 0)
 			(layer "F.SilkS")
 			(uuid "18cb568b-66d3-431f-bfc6-03e7d85d2ada")
 			(effects
@@ -8981,17 +8981,17 @@
 	(footprint "Resistor_SMD:R_0402_1005Metric"
 		(layer "F.Cu")
 		(uuid "f167eddf-db77-438f-b928-15fa838dedc7")
-		(at 130.6 91.6 90)
+		(at 131 91.6 90)
 		(descr "Resistor SMD 0402 (1005 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R11"
-			(at 0 -1.17 90)
+			(at 0 1.926905 0)
 			(layer "F.SilkS")
 			(uuid "e3012457-0386-4476-801c-38066550b965")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 			)
 		)
@@ -9127,11 +9127,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "f2a9338b-c3d7-444d-abe1-352429786234")
-		(at 121.5 63)
+		(at 121.5 67.6)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R9"
-			(at 0 -1.43 0)
+			(at 2.77619 0 0)
 			(layer "F.SilkS")
 			(uuid "7fd136f7-5d3c-4d97-ac6c-2274c1479c01")
 			(effects
@@ -9273,11 +9273,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "f376233f-e5b0-4b12-9de4-ea16ace4e9aa")
-		(at 121.5 67.3)
+		(at 121.5 72)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R3"
-			(at 0 -1.43 0)
+			(at -2.776191 0 0)
 			(layer "F.SilkS")
 			(uuid "c9533d48-97ad-4dfe-a5f0-c4b8f7be742c")
 			(effects
@@ -9419,11 +9419,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "f4165d05-504a-4f89-8877-1daf97be7cb2")
-		(at 121.5 59)
+		(at 121.5 63.2)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R8"
-			(at 0 -1.43 0)
+			(at 2.77619 0 0)
 			(layer "F.SilkS")
 			(uuid "7c2720e0-67aa-4290-ad6e-a6e218af95c9")
 			(effects
@@ -9565,11 +9565,11 @@
 	(footprint "Resistor_SMD:R_0603_1608Metric"
 		(layer "F.Cu")
 		(uuid "f7f9b013-c2b8-44f2-9224-aef6cc24ee68")
-		(at 121.5 65)
+		(at 121.5 69.8)
 		(descr "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf)")
 		(tags "resistor")
 		(property "Reference" "R10"
-			(at 0 -1.43 0)
+			(at -3.252382 0 0)
 			(layer "F.SilkS")
 			(uuid "9f34a7d1-6afa-4e19-869b-757c6a00e3af")
 			(effects
@@ -9715,13 +9715,13 @@
 		(descr "SOT, 6 Pin (JEDEC MO-178 Var AB https://www.jedec.org/document_search?search_api_views_fulltext=MO-178)")
 		(tags "SOT TO_SOT_SMD")
 		(property "Reference" "U5"
-			(at 0 -2.4 0)
+			(at -3.145001 0 0)
 			(layer "F.SilkS")
 			(uuid "639446f9-6e95-48a7-a927-78ccb6a79572")
 			(effects
 				(font
-					(size 1 1)
-					(thickness 0.15)
+					(size 0.8 0.8)
+					(thickness 0.12)
 				)
 			)
 		)
@@ -10065,7 +10065,7 @@
 		(descr "Connector XT30 Horizontal PCB Male, https://www.tme.eu/Document/6eb2005a51a52592b3f19e8a450c54c8/XT30PW-M.pdf")
 		(tags "RC Connector XT30")
 		(property "Reference" "J2"
-			(at -2.5 -14.5 90)
+			(at -2.5 -5.675 0)
 			(layer "F.SilkS")
 			(uuid "fb3714a1-6b08-4ef1-ba3e-c231a948fd5e")
 			(effects
