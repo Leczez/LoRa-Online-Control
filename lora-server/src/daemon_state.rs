@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::protocol::OtaProgress;
+
 const LOG_CAPACITY: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -65,6 +67,52 @@ pub struct NodeStatus {
     pub pings: Vec<PingResult>,
     /// The last reboot requested for this node and how far it got.
     pub reboot: Option<(SystemTime, RebootState)>,
+    /// The last firmware update requested for this node and how far it got.
+    pub update: Option<UpdateStatus>,
+}
+
+/// How far a firmware update (`Setting::Update`) has got on a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateState {
+    Requested,
+    Acked,
+    Checking,
+    Downloading,
+    /// The node came back with the version it was downloading.
+    Updated,
+    UpToDate,
+    /// The node came back with another version than it downloaded.
+    RolledBack,
+    Failed,
+    /// No ack after all retries.
+    NoAnswer,
+}
+
+impl UpdateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateState::Requested => "requested",
+            UpdateState::Acked => "acked",
+            UpdateState::Checking => "checking",
+            UpdateState::Downloading => "downloading",
+            UpdateState::Updated => "updated",
+            UpdateState::UpToDate => "uptodate",
+            UpdateState::RolledBack => "rolled_back",
+            UpdateState::Failed => "failed",
+            UpdateState::NoAnswer => "no_answer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateStatus {
+    pub state: UpdateState,
+    /// Failure reason, or the server's version for `UpToDate`.
+    pub detail: Option<String>,
+    /// The version the node said it was downloading.
+    pub target_version: Option<String>,
+    /// When `state` was last set.
+    pub at: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,6 +333,46 @@ impl DaemonState {
         self.nodes.entry(node).or_default().reboot = Some((SystemTime::now(), state));
     }
 
+    /// Sets a node's update state, keeping the target version and clearing
+    /// the detail.
+    pub fn set_update(&mut self, node: u16, state: UpdateState) {
+        self.put_update(node, state, None, None);
+    }
+
+    fn put_update(&mut self, node: u16, state: UpdateState, detail: Option<String>, target: Option<String>) {
+        let entry = self.nodes.entry(node).or_default();
+        let target_version = target.or_else(|| entry.update.as_ref().and_then(|u| u.target_version.clone()));
+        entry.update = Some(UpdateStatus { state, detail, target_version, at: SystemTime::now() });
+    }
+
+    /// Records an `OTA` progress frame from a node.
+    pub fn record_ota(&mut self, node: u16, progress: &OtaProgress) {
+        match progress {
+            OtaProgress::Checking => self.put_update(node, UpdateState::Checking, None, None),
+            OtaProgress::UpToDate(v) => self.put_update(node, UpdateState::UpToDate, Some(v.clone()), None),
+            OtaProgress::Downloading(v) => self.put_update(node, UpdateState::Downloading, None, Some(v.clone())),
+            OtaProgress::Failed(r) => self.put_update(node, UpdateState::Failed, Some(r.clone()), None),
+        }
+    }
+
+    /// A node announced `version` (it booted, or answered a query): settles
+    /// an update in progress. After `Downloading`: the downloaded version
+    /// means updated, anything else rolled back. Before it (`Acked` or
+    /// `Checking`): the node restarted mid-update, which failed.
+    pub fn update_version_seen(&mut self, node: u16, version: &str) {
+        let Some(u) = self.nodes.get(&node).and_then(|n| n.update.as_ref()) else { return };
+        match u.state {
+            UpdateState::Downloading => {
+                let state = if u.target_version.as_deref() == Some(version) { UpdateState::Updated } else { UpdateState::RolledBack };
+                self.put_update(node, state, None, None);
+            }
+            UpdateState::Acked | UpdateState::Checking => {
+                self.put_update(node, UpdateState::Failed, Some("restarted".to_string()), None)
+            }
+            _ => {}
+        }
+    }
+
     pub fn record_version(&mut self, node: u16, version: String) {
         self.nodes.entry(node).or_default().version = Some(version);
     }
@@ -308,6 +396,65 @@ pub fn new_shared() -> SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update_state(s: &DaemonState, node: u16) -> Option<(UpdateState, Option<String>, Option<String>)> {
+        s.nodes.get(&node)?.update.as_ref().map(|u| (u.state, u.detail.clone(), u.target_version.clone()))
+    }
+
+    #[test]
+    fn record_ota_moves_states() {
+        let mut s = DaemonState::default();
+        s.record_ota(10, &OtaProgress::Checking);
+        assert_eq!(update_state(&s, 10).unwrap().0, UpdateState::Checking);
+        s.record_ota(10, &OtaProgress::Downloading("0.4.1+x".into()));
+        assert_eq!(update_state(&s, 10), Some((UpdateState::Downloading, None, Some("0.4.1+x".into()))));
+        s.record_ota(11, &OtaProgress::UpToDate("0.4.0+y".into()));
+        assert_eq!(update_state(&s, 11).map(|u| (u.0, u.1)), Some((UpdateState::UpToDate, Some("0.4.0+y".into()))));
+        s.record_ota(12, &OtaProgress::Failed("wifi".into()));
+        assert_eq!(update_state(&s, 12).map(|u| (u.0, u.1)), Some((UpdateState::Failed, Some("wifi".into()))));
+        assert_eq!(UpdateState::RolledBack.as_str(), "rolled_back");
+        assert_eq!(UpdateState::UpToDate.as_str(), "uptodate");
+        assert_eq!(UpdateState::NoAnswer.as_str(), "no_answer");
+    }
+
+    #[test]
+    fn version_after_download_marks_updated_or_rolled_back() {
+        let mut s = DaemonState::default();
+        s.record_ota(10, &OtaProgress::Downloading("0.4.1+x".into()));
+        s.update_version_seen(10, "0.4.1+x");
+        assert_eq!(update_state(&s, 10).unwrap().0, UpdateState::Updated);
+        s.record_ota(11, &OtaProgress::Downloading("0.4.1+x".into()));
+        s.update_version_seen(11, "0.4.0+old");
+        assert_eq!(update_state(&s, 11).unwrap().0, UpdateState::RolledBack);
+    }
+
+    #[test]
+    fn version_while_acked_or_checking_marks_failed_restarted() {
+        let mut s = DaemonState::default();
+        s.set_update(10, UpdateState::Acked);
+        s.update_version_seen(10, "0.4.0+a");
+        assert_eq!(update_state(&s, 10).map(|u| (u.0, u.1)), Some((UpdateState::Failed, Some("restarted".into()))));
+        s.record_ota(11, &OtaProgress::Checking);
+        s.update_version_seen(11, "0.4.0+a");
+        assert_eq!(update_state(&s, 11).map(|u| (u.0, u.1)), Some((UpdateState::Failed, Some("restarted".into()))));
+    }
+
+    #[test]
+    fn version_in_other_states_changes_nothing() {
+        let mut s = DaemonState::default();
+        s.update_version_seen(9, "0.4.0+a");
+        assert_eq!(update_state(&s, 9), None);
+        for (node, p) in [(10, OtaProgress::UpToDate("0.4.0+a".into())), (11, OtaProgress::Failed("wifi".into()))] {
+            s.record_ota(node, &p);
+            let before = update_state(&s, node);
+            s.update_version_seen(node, "0.5.0+z");
+            assert_eq!(update_state(&s, node), before);
+        }
+        s.record_ota(12, &OtaProgress::Downloading("0.4.1+x".into()));
+        s.update_version_seen(12, "0.4.1+x");
+        s.update_version_seen(12, "0.4.0+old");
+        assert_eq!(update_state(&s, 12).unwrap().0, UpdateState::Updated);
+    }
 
     #[test]
     fn test_push_log_evicts_oldest_past_capacity() {
