@@ -12,3 +12,17 @@ CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_TYPE_AUTO=y
 CONFIG_SPIRAM_SPEED_40M=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+
+# OTA updates over Wi-Fi (docs/superpowers/specs/2026-12-05-ota-updates-design.md):
+# two app slots from partitions.csv, 4 MB flash (fits the dev board and the
+# WROOM-1-N8R2 board), and bootloader rollback — a new image that doesn't
+# mark itself valid (ota::mark_running_valid) is replaced by the previous one
+# on the next boot.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+# Relative to esp-idf-sys's generated project (target/<triple>/<profile>/build/esp-idf-sys-*/out).
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partitions.csv"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# lwIP answers `lora-base-station.local` itself with a one-shot mDNS query
+# (ESP-IDF default, set explicitly because OTA_BASE_URL relies on it).
+CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES=y

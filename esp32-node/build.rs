@@ -1,6 +1,33 @@
 fn main() {
     embuild::espidf::sysenv::output();
     emit_version();
+    emit_ota_settings();
+}
+
+/// Wi-Fi details and lora-server's address for OTA updates, compiled in
+/// (see ota.rs): read from the git-ignored `ota.env` (KEY=VALUE lines, `#`
+/// comments) or, when a key isn't there, from the environment. Unset keys
+/// become empty strings (no SSID = OTA disabled on the node).
+fn emit_ota_settings() {
+    const KEYS: [&str; 5] = ["OTA_WIFI_SSID", "OTA_WIFI_PASS", "OTA_WIFI_SSID2", "OTA_WIFI_PASS2", "OTA_BASE_URL"];
+    println!("cargo:rerun-if-changed=ota.env");
+    let file = std::fs::read_to_string("ota.env").unwrap_or_default();
+    let from_file = |key: &str| {
+        file.lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    for key in KEYS {
+        println!("cargo:rerun-if-env-changed={key}");
+        let mut value = from_file(key).or_else(|| std::env::var(key).ok()).unwrap_or_default();
+        if key == "OTA_BASE_URL" && value.is_empty() {
+            value = "http://lora-base-station.local:8082".to_string();
+        }
+        println!("cargo:rustc-env={key}={value}");
+    }
 }
 
 /// Embeds SEMVER (from the repo-root VERSION file) and GIT_SHA (from `git

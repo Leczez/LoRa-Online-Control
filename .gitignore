@@ -211,3 +211,6 @@ __marimo__/
 /lora-server/container/lora-tui
 /roc-server/container/roc-server
 /dashboard/container/dashboard
+
+# Wi-Fi details compiled into the node firmware (see esp32-node/ota.env.example)
+esp32-node/ota.env

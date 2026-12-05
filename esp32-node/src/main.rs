@@ -71,6 +71,8 @@ mod config;
 // feature and main()'s own comment at that call site.
 #[cfg_attr(feature = "debug-console", allow(dead_code))]
 mod cp210x;
+mod ota;
+mod ota_meta;
 mod persistent_log;
 mod protocol;
 mod psram;
@@ -315,6 +317,14 @@ fn main() -> anyhow::Result<()> {
         wifi_config::run(peripherals.modem, sysloop, Arc::clone(&nvs), current)?;
     }
 
+    // Firmware updates over Wi-Fi (ota.rs). Not available in a
+    // wifi-config-portal build, which has already used the modem above.
+    #[cfg(not(feature = "wifi-config-portal"))]
+    let updater = Some(ota::Updater::new(peripherals.modem, esp_idf_svc::eventloop::EspSystemEventLoop::take()?, VERSION));
+    #[cfg(feature = "wifi-config-portal")]
+    let updater: Option<ota::Updater> = None;
+    let (ota_tx, ota_rx) = mpsc::channel::<ota::OtaEvent>();
+
     let pins = peripherals.pins;
 
     // Pin assignment matches the schematic's suggested wiring (Note 1: not
@@ -554,7 +564,33 @@ fn main() -> anyhow::Result<()> {
     // Last test punch queued by command — see protocol::is_repeat_test_punch.
     let mut last_test_punch: Option<(u32, u8, u32)> = None;
 
+    // The radio is up and the main loop starts: if this boot is the first
+    // after an OTA update, keep the new firmware (cancels the rollback).
+    ota::mark_running_valid();
+
     loop {
+        // Firmware update progress from ota.rs's thread → the base.
+        while let Ok(event) = ota_rx.try_recv() {
+            match event {
+                ota::OtaEvent::Progress(progress) => {
+                    let report = protocol::encode_ota_report(current.addr, &progress);
+                    persistent_log::append(&mut nvs.lock().unwrap(), &report);
+                    match radio.send(current.dest, report.as_bytes()) {
+                        Ok(()) => log::info!("{} to {:#06x}", report, current.dest),
+                        Err(e) => {
+                            log::warn!("OTA report failed: {:?}", e);
+                            recover_radio(&mut radio, &radio_config);
+                        }
+                    }
+                }
+                ota::OtaEvent::ReadyToRestart => {
+                    log::warn!("restarting into the new firmware");
+                    persistent_log::append(&mut nvs.lock().unwrap(), "ota: restarting into new firmware");
+                    esp_idf_hal::reset::restart();
+                }
+            }
+        }
+
         match protocol::receive_raw(&mut radio) {
             Ok(Some((src_addr, rssi, bytes))) => {
                 // PACK is binary (see protocol::parse_punch_ack) — checked
@@ -649,6 +685,8 @@ fn main() -> anyhow::Result<()> {
                         if target == current.addr {
                             use protocol::Setting;
                             log::info!("CMD from {:#06x}: {:?}", src_addr, setting);
+                            // Set by Setting::Update; handled after the ack.
+                            let mut ota_request: Option<bool> = None;
                             let applied = match setting {
                                 Setting::HeartbeatIntervalSecs(secs) => {
                                     heartbeat_interval = Duration::from_secs(secs as u64);
@@ -672,6 +710,12 @@ fn main() -> anyhow::Result<()> {
                                         }
                                         log::info!("TX power changed to {}dBm (saved) by command from {:#06x}", dbm, src_addr);
                                     }
+                                    true
+                                }
+                                // Acked below, then started (or refused with an
+                                // OTA report) once the ack is on air.
+                                Setting::Update { force } => {
+                                    ota_request = Some(force);
                                     true
                                 }
                                 Setting::SettingsMode(true) => {
@@ -771,6 +815,26 @@ fn main() -> anyhow::Result<()> {
                                         log::warn!("failed to ack command: {:?}", e);
                                         recover_radio(&mut radio, &radio_config);
                                     }
+                                }
+                            }
+                            if let Some(force) = ota_request {
+                                // Punches always win: never restart with any held.
+                                let busy = !punch_queue.is_empty() || pending_punch.is_some() || settings_mode.is_some();
+                                let refusal = match &updater {
+                                    Some(_) if !ota::Updater::enabled() => Some("disabled"),
+                                    None => Some("disabled"),
+                                    Some(_) if busy => Some("busy"),
+                                    Some(u) => {
+                                        if u.start(force, ota_tx.clone()) {
+                                            log::info!("firmware update started (force={}) by {:#06x}", force, src_addr);
+                                        } else {
+                                            log::info!("firmware update already running — ignoring repeat");
+                                        }
+                                        None
+                                    }
+                                };
+                                if let Some(reason) = refusal {
+                                    let _ = ota_tx.send(ota::OtaEvent::Progress(protocol::OtaProgress::Failed(reason)));
                                 }
                             }
                         }
