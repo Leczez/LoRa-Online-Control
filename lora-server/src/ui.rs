@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -591,7 +591,17 @@ pub fn run_app(
 ) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // No mouse capture: lora-tui has no mouse controls, and a terminal left
+    // in mouse-tracking mode (lora-tui killed, SSH dropped) prints raw codes
+    // like `35;71;15M` on every mouse move. Without it, text selection works.
+    execute!(stdout, EnterAlternateScreen)?;
+    // On a panic, give the terminal back before the message is printed.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+        default_hook(info);
+    }));
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -997,7 +1007,6 @@ pub fn run_app(
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture,
     )?;
     terminal.show_cursor()?;
 
