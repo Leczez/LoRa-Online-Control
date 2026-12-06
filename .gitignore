@@ -214,3 +214,12 @@ __marimo__/
 
 # Wi-Fi details compiled into the node firmware (see esp32-node/ota.env.example)
 esp32-node/ota.env
+
+# KiCad per-user / generated files (the design lives in .kicad_sch/.kicad_pcb/.kicad_pro)
+~*.lck
+*.kicad_prl
+schematics/**/.history/
+schematics/**/output/
+.kicad-mcp/
+fp-info-cache
+*-backups/
