@@ -163,9 +163,10 @@ Base reachability on the OLED:
 
 ### 5. Board in reports and OTA
 
-- `CFG` reply gains `board=<proto|pcb-v1>` (extra key; lora-server already
-  accepts extra keys and shows config fields) — the operator can see which
-  board a node is.
+- `CFG` reply gains `board=<n>` — a **number**, because every lora-server
+  so far (incl. the deployed 0.3.0) rejects a whole `CFG` frame if any value
+  isn't an integer: `1` = `proto`, `2` = `pcb-v1` (future boards get the next
+  number). Extra keys are accepted; lora-server ≥ 0.4.0 shows the name.
 - OTA per board: files `esp32-node-<board>.bin` / `.version` in
   `LORA_FIRMWARE_DIR`; routes `GET /firmware/esp32-node-<board>` and
   `/firmware/esp32-node-<board>.bin` (board validated against `proto`,
@@ -230,7 +231,7 @@ been deployed by then).
 
 ## Calls I made (for the user to check)
 
-- Board names `proto` / `pcb-v1`.
+- Board names `proto` / `pcb-v1`; on the wire `board=1` / `board=2`.
 - PC plugged in on a PCB node → device mode, no SI reading (as debug-console).
 - Reachable = heard the base within 3 minutes; any base frame counts.
 - OLED: SSD1306 at 0x3C only; refresh ≤ 1/s.
