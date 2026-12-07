@@ -309,16 +309,18 @@ class FakeRemote:
 
     host = "fake"
 
-    def __init__(self, published: str | None = None):
-        self.published = published
+    def __init__(self, published: dict[str, str] | None = None):
+        self.published = published or {}
         self.copies: list[str] = []
         self.files: dict[str, str] = {}
         self.sudo_scripts: list[str] = []
 
     def run(self, command, *, input=None, check=True, stream=False):
         if command.startswith("if [ -f"):
-            code = 0 if self.published is not None else 3
-            return subprocess.CompletedProcess(command, code, self.published or "", "")
+            path = command.split()[3]
+            if path in self.published:
+                return subprocess.CompletedProcess(command, 0, self.published[path], "")
+            return subprocess.CompletedProcess(command, 3, "", "")
         if command.startswith("mktemp"):
             return subprocess.CompletedProcess(command, 0, "/tmp/fw.X\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -337,9 +339,19 @@ class FakeRemote:
         return subprocess.CompletedProcess(script, 0, "", "")
 
 
+ENV = "OTA_WIFI_SSID=home"
+VER = "/var/lib/lora-server/firmware/esp32-node-{}.version"
+
+
+@pytest.fixture
+def fixed_version(monkeypatch):
+    monkeypatch.setattr(deploy, "git_sha", lambda: "a1b2c3d4")
+    monkeypatch.setattr(deploy, "read_version", lambda: "0.4.0")
+
+
 def test_firmware_version_line():
-    line = deploy.firmware_version_line("0.4.0+a1b2c3d4", b"abc")
-    assert line == "0.4.0+a1b2c3d4 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+    line = deploy.firmware_version_line("0.4.0+a1b2c3d4", b"abc", "pcb-v1")
+    assert line == "0.4.0+a1b2c3d4 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad pcb-v1\n"
 
 
 def test_check_ota_env():
@@ -349,11 +361,21 @@ def test_check_ota_env():
     assert deploy.check_ota_env("OTA_WIFI_SSID=home\nOTA_WIFI_PASS=x\n") == []
 
 
-def test_image_larger_than_slot_refused():
+def test_every_board_built_with_one_sha(fixed_version):
+    built = []
     remote = FakeRemote()
+    assert deploy.deploy_firmware(remote, dry_run=False, ota_env_text=ENV,
+                                  build=lambda sha, board: built.append((sha, board)) or b"abc") == 0
+    assert built == [("a1b2c3d4", "proto"), ("a1b2c3d4", "pcb-v1")]
+    assert remote.copies == ["/tmp/fw.X/esp32-node-proto.bin", "/tmp/fw.X/esp32-node-pcb-v1.bin"]
+    assert remote.files["/tmp/fw.X/esp32-node-pcb-v1.version"] == deploy.firmware_version_line("0.4.0+a1b2c3d4", b"abc", "pcb-v1")
+
+
+def test_image_larger_than_slot_refused(fixed_version):
+    remote = FakeRemote()
+    big = {"proto": b"x", "pcb-v1": b"\0" * (deploy.FIRMWARE_SLOT_SIZE + 1)}
     with pytest.raises(deploy.DeployError, match="slot"):
-        deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home",
-                               build=lambda sha: b"\0" * (deploy.FIRMWARE_SLOT_SIZE + 1))
+        deploy.deploy_firmware(remote, dry_run=False, ota_env_text=ENV, build=lambda sha, board: big[board])
     assert remote.copies == [] and remote.sudo_scripts == []
 
 
@@ -361,32 +383,30 @@ def test_missing_wifi_details_refused_before_building():
     built = []
     with pytest.raises(deploy.DeployError, match="OTA_WIFI_SSID"):
         deploy.deploy_firmware(FakeRemote(), dry_run=False, ota_env_text="",
-                               build=lambda sha: built.append(1) or b"x")
+                               build=lambda sha, board: built.append(1) or b"x")
     assert built == []
 
 
 def test_publish_writes_bin_before_version_via_rename():
-    cmds = deploy.publish_firmware_commands("/tmp/fw.X", "/var/lib/lora-server/firmware")
+    cmds = deploy.publish_firmware_commands("/tmp/fw.X", "/var/lib/lora-server/firmware", "pcb-v1")
     joined = "\n".join(cmds)
-    bin_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node.bin"))
-    ver_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node.version"))
+    bin_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node-pcb-v1.bin"))
+    ver_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node-pcb-v1.version"))
     assert bin_mv < ver_mv
     assert "install -d" in cmds[0]
-    assert "/tmp/fw.X/esp32-node.bin" in joined and "/tmp/fw.X/esp32-node.version" in joined
+    assert "/tmp/fw.X/esp32-node-pcb-v1.bin" in joined and "/tmp/fw.X/esp32-node-pcb-v1.version" in joined
 
 
-def test_publish_copies_and_skips_when_already_published(monkeypatch):
-    monkeypatch.setattr(deploy, "git_sha", lambda: "a1b2c3d4")
-    monkeypatch.setattr(deploy, "read_version", lambda: "0.4.0")
-    remote = FakeRemote()
-    assert deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda sha: b"abc") == 0
-    assert remote.copies == ["/tmp/fw.X/esp32-node.bin"]
-    assert remote.files["/tmp/fw.X/esp32-node.version"].startswith("0.4.0+a1b2c3d4 3 ")
-    assert len(remote.sudo_scripts) == 1
+def test_only_changed_boards_are_published(fixed_version):
+    proto_line = deploy.firmware_version_line("0.4.0+a1b2c3d4", b"abc", "proto")
+    remote = FakeRemote(published={VER.format("proto"): proto_line})
+    deploy.deploy_firmware(remote, dry_run=False, ota_env_text=ENV, build=lambda sha, board: b"abc")
+    assert remote.copies == ["/tmp/fw.X/esp32-node-pcb-v1.bin"]
+    assert len(remote.sudo_scripts) == 1 and "pcb-v1" in remote.sudo_scripts[0] and "esp32-node-proto" not in remote.sudo_scripts[0]
 
-    again = FakeRemote(published=remote.files["/tmp/fw.X/esp32-node.version"])
-    assert deploy.deploy_firmware(again, dry_run=False, ota_env_text="OTA_WIFI_SSID=home", build=lambda sha: b"abc") == 0
-    assert again.copies == [] and again.sudo_scripts == []
+    both = FakeRemote(published={VER.format(b): deploy.firmware_version_line("0.4.0+a1b2c3d4", b"abc", b) for b in deploy.NODE_BOARDS})
+    deploy.deploy_firmware(both, dry_run=False, ota_env_text=ENV, build=lambda sha, board: b"abc")
+    assert both.copies == [] and both.sudo_scripts == []
 
 
 def test_esp32_node_is_a_valid_target(monkeypatch, tmp_path):
@@ -394,15 +414,3 @@ def test_esp32_node_is_a_valid_target(monkeypatch, tmp_path):
     env.write_text("OTA_WIFI_SSID=home\n")
     monkeypatch.setattr(deploy, "OTA_ENV_PATH", env)
     assert deploy.main(["esp32-node", "h", "--dry-run"]) == 0
-
-
-def test_build_and_version_line_share_one_sha(monkeypatch):
-    shas = iter(["a1b2c3d4", "ffffffff"])
-    monkeypatch.setattr(deploy, "git_sha", lambda: next(shas))
-    monkeypatch.setattr(deploy, "read_version", lambda: "0.4.0")
-    built_with = []
-    remote = FakeRemote()
-    deploy.deploy_firmware(remote, dry_run=False, ota_env_text="OTA_WIFI_SSID=home",
-                           build=lambda sha: built_with.append(sha) or b"abc")
-    assert built_with == ["a1b2c3d4"]
-    assert remote.files["/tmp/fw.X/esp32-node.version"].startswith("0.4.0+a1b2c3d4 ")

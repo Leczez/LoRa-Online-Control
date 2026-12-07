@@ -31,8 +31,8 @@ lora-server's binaries are cross-compiled here (via `cross`, podman by
 default — set CROSS_CONTAINER_ENGINE=docker to override) and packed into a
 small image on the host; roc-server's image is built on the host from source.
 
-`esp32-node` builds the node firmware here (needs the esp toolchain:
-~/export-esp.sh) and publishes the app image to the host's
+`esp32-node` builds the node firmware here for every board (needs the esp
+toolchain: ~/export-esp.sh) and publishes one app image per board to the host's
 /var/lib/lora-server/firmware, where lora-server serves it to nodes that are
 told to update over Wi-Fi (docs/devices/esp32-s3/ota-updates.md). Refuses
 without Wi-Fi details in esp32-node/ota.env.
@@ -94,6 +94,8 @@ OTA_ENV_PATH = WORKSPACE_ROOT / "esp32-node" / "ota.env"
 FIRMWARE_DIR = "/var/lib/lora-server/firmware"      # lora-server's LORA_FIRMWARE_DIR default
 FIRMWARE_SLOT_SIZE = 0x1F0000                       # one app slot in esp32-node/partitions.csv
 ESP32_NODE_ELF = "esp32-node/target/xtensa-esp32s3-espidf/release/esp32-node"
+# One OTA image per node board (esp32-node's board-* features).
+NODE_BOARDS = ("proto", "pcb-v1")
 LEGACY_LORA_UNIT = "/etc/systemd/system/lora-server.service"
 LEGACY_LORA_ENV = "/etc/lora-cli/env"
 PLACEHOLDER_COMPETITION_ID = "your-competition-id"
@@ -540,9 +542,9 @@ def read_version() -> str:
     return (WORKSPACE_ROOT / "VERSION").read_text().strip()
 
 
-def firmware_version_line(version: str, image: bytes) -> str:
-    """The line lora-server serves to nodes: `<version> <size> <sha256-hex>`."""
-    return f"{version} {len(image)} {hashlib.sha256(image).hexdigest()}\n"
+def firmware_version_line(version: str, image: bytes, board: str) -> str:
+    """The line lora-server serves to nodes: `<version> <size> <sha256-hex> <board>`."""
+    return f"{version} {len(image)} {hashlib.sha256(image).hexdigest()} {board}\n"
 
 
 def check_ota_env(text: str | None) -> list[str]:
@@ -558,25 +560,25 @@ def check_ota_env(text: str | None) -> list[str]:
     return []
 
 
-def publish_firmware_commands(tmp_dir: str, firmware_dir: str) -> list[str]:
-    """Moves the uploaded files into place: the image first, then its version
-    line, each via a temp name + rename, so a node never reads a half-written
-    file or a version line for an image that isn't there yet."""
+def publish_firmware_commands(tmp_dir: str, firmware_dir: str, board: str) -> list[str]:
+    """Moves one board's uploaded files into place: the image first, then its
+    version line, each via a temp name + rename, so a node never reads a
+    half-written file or a version line for an image that isn't there yet."""
     cmds = [f"install -d -m 755 {firmware_dir}"]
-    for name in ("esp32-node.bin", "esp32-node.version"):
+    for name in (f"esp32-node-{board}.bin", f"esp32-node-{board}.version"):
         cmds += [f"install -m 644 {tmp_dir}/{name} {firmware_dir}/.{name}.new",
                  f"mv -f {firmware_dir}/.{name}.new {firmware_dir}/{name}"]
     return cmds
 
 
-def build_firmware_image(sha: str) -> bytes:
-    """Builds esp32-node (release) with `sha` as its GIT_SHA — the same one
-    the published version line gets, so a node that installed it reports
-    exactly that version — and returns its app image."""
+def build_firmware_image(sha: str, board: str) -> bytes:
+    """Builds esp32-node (release) for `board` with `sha` as its GIT_SHA —
+    the same one the published version line gets, so a node that installed
+    it reports exactly that version — and returns its app image."""
     export = Path.home() / "export-esp.sh"
     prefix = f"source {shlex.quote(str(export))} && " if export.exists() else ""
-    info("building esp32-node (release)")
-    subprocess.run(["bash", "-c", prefix + "cargo build --release"], cwd=WORKSPACE_ROOT / "esp32-node", check=True,
+    info(f"building esp32-node for {board} (release)")
+    subprocess.run(["bash", "-c", prefix + f"cargo build --release --features board-{board}"], cwd=WORKSPACE_ROOT / "esp32-node", check=True,
                    env={**os.environ, "GIT_SHA": sha})
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "esp32-node.bin"
@@ -586,39 +588,50 @@ def build_firmware_image(sha: str) -> bytes:
 
 
 def deploy_firmware(remote: Remote, *, dry_run: bool, ota_env_text: str | None,
-                    build: Callable[[str], bytes] = build_firmware_image) -> int:
-    """Builds the node firmware and publishes it for OTA updates."""
+                    build: Callable[[str, str], bytes] = build_firmware_image) -> int:
+    """Builds the node firmware for every board (one GIT_SHA for all) and
+    publishes the images that changed, for OTA updates."""
     errors = check_ota_env(ota_env_text)
     if errors:
         raise DeployError("; ".join(errors))
     if dry_run:
-        info(f"dry run: would build esp32-node and publish it to {remote.host}:{FIRMWARE_DIR}; nothing changed")
+        info(f"dry run: would build esp32-node for {', '.join(NODE_BOARDS)} and publish to "
+             f"{remote.host}:{FIRMWARE_DIR}; nothing changed")
         return 0
     sha = git_sha()
-    try:
-        image = build(sha)
-    except subprocess.CalledProcessError as e:
-        raise DeployError(f"building esp32-node failed: {(e.stderr or '').strip() or e}") from e
-    if len(image) > FIRMWARE_SLOT_SIZE:
-        raise DeployError(f"esp32-node image is {len(image)} bytes, more than an OTA slot holds ({FIRMWARE_SLOT_SIZE})")
-    line = firmware_version_line(f"{read_version()}+{sha}", image)
-    version_path = f"{FIRMWARE_DIR}/esp32-node.version"
-    if read_remote_file(remote, version_path) == line:
-        info(f"{remote.host} already publishes this build: {line.split()[0]}")
+    version = f"{read_version()}+{sha}"
+    images: dict[str, bytes] = {}
+    for board in NODE_BOARDS:
+        try:
+            images[board] = build(sha, board)
+        except subprocess.CalledProcessError as e:
+            raise DeployError(f"building esp32-node for {board} failed: {(e.stderr or '').strip() or e}") from e
+        if len(images[board]) > FIRMWARE_SLOT_SIZE:
+            raise DeployError(f"esp32-node {board} image is {len(images[board])} bytes, more than an OTA slot "
+                              f"holds ({FIRMWARE_SLOT_SIZE}); nothing published")
+    lines = {board: firmware_version_line(version, image, board) for board, image in images.items()}
+    changed = [b for b in NODE_BOARDS
+               if read_remote_file(remote, f"{FIRMWARE_DIR}/esp32-node-{b}.version") != lines[b]]
+    if not changed:
+        info(f"{remote.host} already publishes {version} for every board")
         return 0
     remote.authenticate_sudo()
     tmp = remote.run("mktemp -d").stdout.strip()
-    with tempfile.NamedTemporaryFile(delete=False) as f:
-        f.write(image)
-        local = f.name
-    try:
-        remote.copy(local, f"{tmp}/esp32-node.bin")
-    finally:
-        os.unlink(local)
-    remote.write_file(line, f"{tmp}/esp32-node.version")
-    remote.sudo(" && ".join(publish_firmware_commands(tmp, FIRMWARE_DIR)) + f" && rm -rf {tmp}")
-    info(f"published esp32-node {line.split()[0]} ({len(image)} bytes) on {remote.host}; "
-         "update nodes from lora-tui (u) or the lora-server page")
+    commands: list[str] = []
+    for board in changed:
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(images[board])
+            local = f.name
+        try:
+            remote.copy(local, f"{tmp}/esp32-node-{board}.bin")
+        finally:
+            os.unlink(local)
+        remote.write_file(lines[board], f"{tmp}/esp32-node-{board}.version")
+        commands += publish_firmware_commands(tmp, FIRMWARE_DIR, board)
+    remote.sudo(" && ".join(commands) + f" && rm -rf {tmp}")
+    for board in changed:
+        info(f"published esp32-node {version} for {board} ({len(images[board])} bytes) on {remote.host}")
+    print("    update nodes from lora-tui (u) or the lora-server page")
     return 0
 
 
