@@ -5,18 +5,20 @@
 /// Size of each OTA app slot in partitions.csv (`ota_0`, `ota_1`).
 pub const SLOT_SIZE: u32 = 0x1F0000;
 
-/// `<version> <size> <sha256-hex>` as served by lora-server.
+/// `<version> <size> <sha256-hex> <board>` as served by lora-server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionLine {
     pub version: String,
     pub size: u32,
     pub sha256: [u8; 32],
+    /// The board the image was built for (`proto`, `pcb-v1`).
+    pub board: String,
 }
 
 /// Parses a version line; `None` if malformed or the image can't fit a slot.
 pub fn parse_version_line(s: &str) -> Option<VersionLine> {
     let words: Vec<&str> = s.split_whitespace().collect();
-    let [version, size, hex] = words[..] else { return None };
+    let [version, size, hex, board] = words[..] else { return None };
     let size: u32 = size.parse().ok()?;
     if size > SLOT_SIZE || hex.len() != 64 {
         return None;
@@ -30,7 +32,7 @@ pub fn parse_version_line(s: &str) -> Option<VersionLine> {
         };
         *byte = digit(hex.as_bytes()[2 * i])? << 4 | digit(hex.as_bytes()[2 * i + 1])?;
     }
-    Some(VersionLine { version: version.to_string(), size, sha256 })
+    Some(VersionLine { version: version.to_string(), size, sha256, board: board.to_string() })
 }
 
 /// `MAJOR.MINOR.PATCH` and the pre-release identifiers (empty = release).
@@ -88,8 +90,9 @@ mod tests {
 
     #[test]
     fn parse_version_line_accepts_valid() {
-        let v = parse_version_line(&format!("0.4.0+a1b2c3d4 669856 {SHA}\n")).unwrap();
+        let v = parse_version_line(&format!("0.4.0+a1b2c3d4 669856 {SHA} pcb-v1\n")).unwrap();
         assert_eq!(v.version, "0.4.0+a1b2c3d4");
+        assert_eq!(v.board, "pcb-v1");
         assert_eq!(v.size, 669856);
         assert_eq!(v.sha256[0], 0x01);
         assert_eq!(v.sha256[31], 0xef);
@@ -98,17 +101,18 @@ mod tests {
     #[test]
     fn parse_version_line_rejects_bad() {
         for bad in [
+            format!("0.4.0 12 {SHA}"), // the old line without a board
+            format!("0.4.0 12 {SHA} proto extra"),
             format!("0.4.0 {SHA}"),
             format!("0.4.0 big {SHA}"),
             format!("0.4.0 12 {}", &SHA[1..]),
             format!("0.4.0 12 {}", SHA.to_uppercase()),
-            format!("0.4.0 12 {SHA} extra"),
-            format!("0.4.0 2031617 {SHA}"),
+            format!("0.4.0 2031617 {SHA} proto"),
             String::new(),
         ] {
             assert_eq!(parse_version_line(&bad), None, "{bad}");
         }
-        assert!(parse_version_line(&format!("0.4.0 2031616 {SHA}")).is_some());
+        assert!(parse_version_line(&format!("0.4.0 2031616 {SHA} proto")).is_some());
     }
 
     #[test]

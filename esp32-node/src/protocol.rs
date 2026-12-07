@@ -336,6 +336,15 @@ pub fn encode_ack(origin: u16, commander: u16, setting: Setting) -> String {
 /// the chip even demodulates a mismatched packet — see
 /// docs/protocols/lora_online_control_protocol.md, "Network Identification"
 /// and NodeConfig::sync_word).
+/// `BEACON <origin>` — lora-server's periodic "I'm here" (see node_status::BaseLink).
+pub fn parse_beacon(s: &str) -> Option<u16> {
+    let rest = s.strip_prefix("BEACON ")?;
+    if rest.contains(' ') {
+        return None;
+    }
+    rest.parse().ok()
+}
+
 /// How a firmware update is going — sent to the base as `OTA <origin>
 /// <state> [detail]`, matching lora-server's `Frame::Ota`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,6 +378,14 @@ pub fn receive_raw<R: sx127x::LoraRadio>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacon_parse() {
+        assert_eq!(parse_beacon("BEACON 1"), Some(1));
+        for bad in ["BEACON", "BEACON x", "BEACON 1 2", "BEACON "] {
+            assert_eq!(parse_beacon(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn update_setting_roundtrip() {

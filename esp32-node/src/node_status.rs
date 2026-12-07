@@ -1,0 +1,171 @@
+//! Pure node-status logic (no ESP-IDF, host-tested): base reachability from
+//! beacons, the USB role at boot on the pcb-v1 board, power-module sensor
+//! conversions, and the OLED status lines. See
+//! docs/superpowers/specs/2026-12-06-pcb-board-support-design.md.
+
+/// When the base station was last heard (beacon or any frame from it) and
+/// how strong — times in ms since boot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaseLink {
+    pub last_heard: Option<u64>,
+    pub rssi: Option<i16>,
+}
+
+/// Heard within this long = reachable (3 missed one-minute beacons).
+pub const REACHABLE_MS: u64 = 180_000;
+
+impl BaseLink {
+    pub fn heard(&mut self, now_ms: u64, rssi: Option<i16>) {
+        self.last_heard = Some(now_ms);
+        if rssi.is_some() {
+            self.rssi = rssi;
+        }
+    }
+
+    pub fn reachable(&self, now_ms: u64) -> bool {
+        self.last_heard.is_some_and(|t| now_ms.saturating_sub(t) <= REACHABLE_MS)
+    }
+}
+
+/// What the native USB port does at boot on the pcb-v1 board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbRole {
+    /// A PC supplies VBUS: stay a USB device, never switch VBUS on.
+    Device,
+    /// No VBUS: power the SI master and become USB host.
+    Host,
+}
+
+pub fn usb_role(vbus_present: bool) -> UsbRole {
+    if vbus_present {
+        UsbRole::Device
+    } else {
+        UsbRole::Host
+    }
+}
+
+/// MAX17048 SOC register → whole percent (high byte; low byte is 1/256 %).
+pub fn max17048_soc_pct(raw: u16) -> u8 {
+    ((raw >> 8) as u8).min(100)
+}
+
+/// MAX17048 VCELL register → mV (78.125 µV per LSB).
+pub fn max17048_vcell_mv(raw: u16) -> u16 {
+    ((raw as u32 * 78_125) / 1_000_000) as u16
+}
+
+/// TMP1075 temperature register → whole °C (12-bit, left-aligned,
+/// 0.0625 °C per LSB), rounded to nearest.
+pub fn tmp1075_c(raw: u16) -> i8 {
+    let sixteenths = (raw as i16 >> 4) as i32;
+    ((sixteenths * 10 + if sixteenths >= 0 { 80 } else { -80 }) / 160) as i8
+}
+
+/// Everything the OLED shows.
+#[derive(Debug, Clone)]
+pub struct StatusView {
+    pub addr: u16,
+    pub battery_pct: Option<u8>,
+    pub si_connected: bool,
+    pub base: BaseLink,
+    pub now_ms: u64,
+}
+
+fn age(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{}h", s / 3600)
+    }
+}
+
+/// The five OLED lines.
+pub fn oled_lines(v: &StatusView) -> [String; 5] {
+    let base = match v.base.last_heard {
+        None => "Base not heard".to_string(),
+        Some(t) => {
+            let ago = age(v.now_ms.saturating_sub(t));
+            if v.base.reachable(v.now_ms) {
+                format!("Base OK {ago}")
+            } else {
+                format!("Base lost {ago}")
+            }
+        }
+    };
+    [
+        format!("Node {}", v.addr),
+        v.battery_pct.map_or("Batt --".to_string(), |p| format!("Batt {p}%")),
+        if v.si_connected { "SI   connected" } else { "SI   not connected" }.to_string(),
+        base,
+        v.base.rssi.map_or("Sig --".to_string(), |r| format!("Sig {r} dBm")),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(battery_pct: Option<u8>, si: bool, base: BaseLink, now_ms: u64) -> StatusView {
+        StatusView { addr: 10, battery_pct, si_connected: si, base, now_ms }
+    }
+
+    #[test]
+    fn usb_role_never_powers_a_pc() {
+        assert_eq!(usb_role(true), UsbRole::Device);
+        assert_eq!(usb_role(false), UsbRole::Host);
+    }
+
+    #[test]
+    fn max17048_conversions() {
+        assert_eq!(max17048_soc_pct(0x5380), 83);
+        assert_eq!(max17048_soc_pct(0x6500), 100);
+        assert_eq!(max17048_vcell_mv(0xC800), 4000);
+    }
+
+    #[test]
+    fn tmp1075_conversion() {
+        assert_eq!(tmp1075_c(0x1900), 25);
+        assert_eq!(tmp1075_c(0xE700), -25);
+        assert_eq!(tmp1075_c(0x0080), 1); // 0.5 °C rounds up
+    }
+
+    #[test]
+    fn base_reachable_for_three_minutes() {
+        let mut b = BaseLink::default();
+        assert!(!b.reachable(0));
+        b.heard(0, Some(-85));
+        assert!(b.reachable(180_000));
+        assert!(!b.reachable(180_001));
+        b.heard(200_000, None);
+        assert_eq!(b.rssi, Some(-85), "a frame without RSSI keeps the last reading");
+    }
+
+    #[test]
+    fn oled_lines_all_known() {
+        let mut b = BaseLink::default();
+        b.heard(1_000, Some(-85));
+        assert_eq!(
+            oled_lines(&view(Some(83), true, b, 13_000)),
+            ["Node 10", "Batt 83%", "SI   connected", "Base OK 12s", "Sig -85 dBm"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn oled_lines_nothing_known() {
+        assert_eq!(
+            oled_lines(&view(None, false, BaseLink::default(), 5_000)),
+            ["Node 10", "Batt --", "SI   not connected", "Base not heard", "Sig --"].map(String::from)
+        );
+    }
+
+    #[test]
+    fn oled_lines_base_lost_and_ages() {
+        let mut b = BaseLink::default();
+        b.heard(0, Some(-101));
+        assert_eq!(oled_lines(&view(Some(50), true, b.clone(), 300_000))[3], "Base lost 5m");
+        assert_eq!(oled_lines(&view(Some(50), true, b, 7_200_000))[3], "Base lost 2h");
+    }
+}
