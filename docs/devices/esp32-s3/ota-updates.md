@@ -35,10 +35,14 @@ with the build. Use the same command for **every** USB flash afterwards:
 node really boots what you just flashed instead of an image an earlier OTA
 update put in the other slot.
 
+Pick the board: `board-proto` for the diymore + RFM96 prototype,
+`board-pcb-v1` for the custom PCB. A build without (or with both) stops with
+an error, and a node only ever installs updates for its own board.
+
 ```bash
 cd esp32-node
 source ~/export-esp.sh
-cargo build --release
+cargo build --release --features board-proto     # or board-pcb-v1
 espflash flash --monitor \
   --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin \
   --partition-table partitions.csv \
@@ -56,11 +60,13 @@ again over LoRa or the config portal.
 uv run scripts/deploy.py esp32-node lora-base-station
 ```
 
-This builds the firmware, makes the app image, and copies it with its version
-line to `/var/lib/lora-server/firmware` on the Pi. lora-server's page then
-shows it as "Node firmware to install". The script refuses without
-`OTA_WIFI_SSID` (nodes updated to such a build could only be updated over USB
-again) and skips the copy if the same build is already published.
+This builds the firmware for **both boards** (same version), makes the app
+images, and copies `esp32-node-proto.*` and `esp32-node-pcb-v1.*` with their
+version lines to `/var/lib/lora-server/firmware` on the Pi. lora-server's
+page then shows "Node firmware (proto)" and "(pcb-v1)". The script refuses
+without `OTA_WIFI_SSID` (nodes updated to such a build could only be updated
+over USB again), refuses if either build fails or doesn't fit a slot, and
+skips boards whose build is already published.
 
 **The firmware contains your Wi-Fi password** (anyone with the file can
 read it). lora-server therefore only hands it out while a node is updating

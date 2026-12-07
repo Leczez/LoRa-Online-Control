@@ -394,7 +394,7 @@ doesn't answer.
 
 | Purpose | Request | Reply |
 |---|---|---|
-| Ask config | `CFGQUERY <target>` | `CFG <origin> addr=<a> dest=<d> freq_hz=<f> sf=<n> bw_hz=<b> cr=<c> sync_word=<s> tx_power_dbm=<p> hb_interval=<secs>` (live values, all nine keys required) |
+| Ask config | `CFGQUERY <target>` | `CFG <origin> addr=<a> dest=<d> freq_hz=<f> sf=<n> bw_hz=<b> cr=<c> sync_word=<s> tx_power_dbm=<p> hb_interval=<secs> board=<n>` (live values, the first nine keys required; `board` = 1 prototype, 2 pcb-v1 — numeric because lora-server ≤ 0.3.0 drops a `CFG` with any non-integer value) |
 | Ask status | `STATQUERY <target>` | `STAT <origin> bat=<pct>/<mv>\|- si=<0\|1\|-> queue=<n> uptime=<secs>` (`queue` = punches the node still holds; counts as a heartbeat) |
 | Ping | `PING <seq> <path> <rssis>` | `PONG <seq> <path> <rssis>` |
 | Reboot | `CMD <target> <commander> reboot=1` | `ACK …`, then the node restarts |
@@ -446,10 +446,11 @@ path. The node acks, then — unless it refuses — runs the update in the
 background while it keeps handling punches and the radio:
 
 1. Join Wi-Fi (network details compiled into the firmware), send `checking`.
-2. `GET <base>/firmware/esp32-node` → one line `<version> <size> <sha256>`.
-   Not newer by SemVer precedence (build metadata ignored) and not forced →
-   `uptodate <server version>`.
-3. Send `downloading <version>`, stream `GET <base>/firmware/esp32-node.bin`
+2. `GET <base>/firmware/esp32-node-<board>` (its own board: `proto` or
+   `pcb-v1`) → one line `<version> <size> <sha256> <board>`. A line for
+   another board → `failed verify`. Not newer by SemVer precedence (build
+   metadata ignored) and not forced → `uptodate <server version>`.
+3. Send `downloading <version>`, stream `GET <base>/firmware/esp32-node-<board>.bin`
    into the spare app slot, check size and SHA-256, mark the slot for boot,
    restart. The boot `VERSION` announcement is the success report.
 
@@ -472,12 +473,14 @@ aren't relayed.
 recognise `update=` and doesn't ack (lora-server shows `no_answer`); an older
 lora-server ignores `OTA` frames.
 
-lora-server's web API for this: `GET /firmware/esp32-node` (the version line,
-404 if nothing is published), `GET /firmware/esp32-node.bin` (the image),
-both from `LORA_FIRMWARE_DIR` (default `/var/lib/lora-server/firmware`,
-filled by `scripts/deploy.py esp32-node <host>`); `POST /update` (`addr` = a
+lora-server's web API for this: `GET /firmware/esp32-node-<board>` (the
+version line) and `GET /firmware/esp32-node-<board>.bin` (the image), from
+`esp32-node-<board>.version` / `.bin` in `LORA_FIRMWARE_DIR` (default
+`/var/lib/lora-server/firmware`, filled for every board by
+`scripts/deploy.py esp32-node <host>`); unknown board, nothing published or
+no update in progress → 404. `POST /update` (`addr` = a
 node or `all`, optional `force=1`; `all` needs at least one known node).
-`/status.json` gains `firmware {version}` (or null) and per node
+`/status.json` gains `firmware {"proto": {version} | null, "pcb-v1": …}` and per node
 `update {state, detail, target_version, secs_ago}` with `state` one of
 `requested acked checking downloading updated uptodate rolled_back failed
 no_answer`. lora-tui: `/update <addr|all> [force]` and the `u` key, both with
@@ -490,6 +493,19 @@ firmware routes answer 404 unless some node is updating (requested within
 5 min and not finished), because the image contains the home Wi-Fi details.
 The node delivers any punches it still holds before it restarts into the new
 image, and erases the spare slot before it starts the download.
+
+## Base Station Beacon
+
+lora-server broadcasts `BEACON <origin>` every `LORA_BEACON_INTERVAL` seconds
+(default 60, 0 = off; ≈0.6 s on air at SF11, under 1 % of the base's
+airtime). Nodes treat the base as reachable when they heard a `BEACON` — or
+any frame from their `dest` — within the last 3 minutes, and record its
+RSSI; the pcb-v1 board shows both on its OLED ("Base OK 12s" / "Base lost
+5m" / "Base not heard", "Sig -85 dBm"). It is one-way: it tells a node it
+*hears* the base, which almost always also means the base hears it.
+Answering every node's heartbeat instead would exceed the 10 % duty cycle
+with about ten nodes at SF11. Older nodes ignore `BEACON`; a base ignores
+another base's beacon. Not relayed.
 
 ## Version Reporting
 
