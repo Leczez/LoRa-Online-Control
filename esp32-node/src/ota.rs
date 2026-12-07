@@ -127,8 +127,12 @@ fn run(
     let mut wifi = join_wifi(modem, sysloop)?;
     let result = (|| {
         let _ = events.send(OtaEvent::Progress(OtaProgress::Checking));
-        let line = http_get_text(&format!("{BASE_URL}/firmware/esp32-node")).ok_or("server")?;
+        let line = http_get_text(&format!("{BASE_URL}/firmware/esp32-node-{}", crate::board::NAME)).ok_or("server")?;
         let meta = ota_meta::parse_version_line(&line).ok_or("server")?;
+        if meta.board != crate::board::NAME {
+            log::warn!("OTA: server offers a {} image, this is a {} board", meta.board, crate::board::NAME);
+            return Err("verify");
+        }
         let newer = ota_meta::is_newer(&meta.version, running_version).ok_or("server")?;
         if !newer && !force {
             return Ok(Outcome::UpToDate(meta.version));
@@ -216,7 +220,7 @@ fn download(meta: &ota_meta::VersionLine, deadline: Instant) -> Result<(), Reaso
     let mut ota = EspOta::new().map_err(|_| "download")?;
     let mut update = ota.initiate_update().map_err(|_| "download")?;
     let mut client = http_client().ok_or("server")?;
-    let url = format!("{BASE_URL}/firmware/esp32-node.bin");
+    let url = format!("{BASE_URL}/firmware/esp32-node-{}.bin", crate::board::NAME);
     let mut resp = client.get(&url).map_err(|_| "download")?.submit().map_err(|_| "download")?;
     if resp.status() != 200 {
         log::warn!("OTA: {} answered {}", url, resp.status());

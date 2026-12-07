@@ -647,6 +647,7 @@ dependencies = [
  "libc",
  "log",
  "sha2",
+ "sx126x",
  "sx127x",
 ]
 
@@ -1315,6 +1316,15 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sx126x"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "heapless",
+ "sx127x",
 ]
 
 [[package]]

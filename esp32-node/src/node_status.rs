@@ -3,6 +3,9 @@
 //! conversions, and the OLED status lines. See
 //! docs/superpowers/specs/2026-12-06-pcb-board-support-design.md.
 
+// The USB role, sensor conversions and OLED lines are only used by pcb-v1.
+#![cfg_attr(feature = "board-proto", allow(dead_code))]
+
 /// When the base station was last heard (beacon or any frame from it) and
 /// how strong — times in ms since boot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

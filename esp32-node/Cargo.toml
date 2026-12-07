@@ -30,6 +30,12 @@ opt-level = "z"
 [features]
 default = ["std", "esp-idf-svc/native"]
 std = ["esp-idf-svc/binstart", "esp-idf-svc/std"]
+# Which node board this build is for — exactly one is required (see
+# src/board/mod.rs). OTA serves one image per board.
+#   board-proto:  diymore ESP32-S3-Zero + Adafruit RFM96 (SX1278)
+#   board-pcb-v1: schematics/lora-esp32-s3-node (WROOM-1 + Ra-01S / SX1268)
+board-proto = []
+board-pcb-v1 = []
 # Bench/debug build: skips cp210x::install() and the SI-reader thread
 # entirely (main.rs), so the native USB port stays in device/console mode
 # for the whole session instead of cp210x::install() switching it into host
@@ -73,6 +79,8 @@ libc = "0.2"
 # over-the-air format by construction (see docs/superpowers/specs/2026-08-25-
 # esp32-si-punch-node-design.md, "Risk 1").
 sx127x = { path = "../sx127x" }
+# SX1268 driver for the pcb-v1 board (same LoraRadio trait and on-air format).
+sx126x = { path = "../sx126x" }
 
 [build-dependencies]
 embuild = "0.33"

@@ -52,18 +52,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use embedded_hal::spi::MODE_0;
-use esp_idf_hal::delay::Delay;
-use esp_idf_hal::gpio::PinDriver;
 use esp_idf_hal::peripherals::Peripherals;
-use esp_idf_hal::prelude::*;
-use esp_idf_hal::spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver, SpiDriverConfig};
 #[cfg(feature = "wifi-config-portal")]
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 
-use sx127x::{Bandwidth, CodingRate, Config as RadioConfig, LoraRadio, Sx127xSpi};
+use sx127x::{Bandwidth, CodingRate, Config as RadioConfig, LoraRadio};
 
 mod battery;
+mod board;
+mod node_status;
 mod chip_temp;
 mod config;
 // Unreachable under the debug-console feature (main() skips
@@ -325,36 +322,11 @@ fn main() -> anyhow::Result<()> {
     let updater: Option<ota::Updater> = None;
     let (ota_tx, ota_rx) = mpsc::channel::<ota::OtaEvent>();
 
-    let pins = peripherals.pins;
-
-    // Pin assignment matches the schematic's suggested wiring (Note 1: not
-    // fixed, adjust freely if your board's silkscreen numbering differs).
-    let sclk = pins.gpio12;
-    let sdo = pins.gpio11; // MOSI
-    let sdi = pins.gpio13; // MISO
-    let cs = pins.gpio10; // NSS
-    let reset = PinDriver::output(pins.gpio9)?;
-    // DIO0 (GPIO7) is physically wired but deliberately unused — see this
-    // file's top doc comment: TX/CAD completion is detected via plain SPI
-    // IRQ_FLAGS polling instead, matching lora-server's own default.
-
-    let spi_driver = SpiDriver::new(
-        peripherals.spi2,
-        sclk,
-        sdo,
-        Some(sdi),
-        &SpiDriverConfig::new(),
-    )?;
-    let spi = SpiDeviceDriver::new(
-        spi_driver,
-        Some(cs),
-        &SpiConfig::new().baudrate(4.MHz().into()).data_mode(MODE_0),
-    )?;
-
-    // No DIO0 — TX/CAD completion is detected via plain SPI IRQ_FLAGS
-    // polling, matching lora-server's own default (see this file's top doc
-    // comment for why DIO0 was dropped).
-    let mut radio = Sx127xSpi::new(spi, reset, Delay::new_default());
+    // Everything that differs between node boards (radio, battery, USB
+    // power for the SI master, display) comes from the board module.
+    let board::Hardware { mut radio, mut battery, mut usb, mut display } =
+        board::take(peripherals.spi2, peripherals.adc1, peripherals.i2c0, peripherals.pins)?;
+    log::info!("board {}", board::NAME);
 
     // Live-changeable via Setting::TxPowerDbm (see main loop's Command
     // dispatch), saved to NVS on change, restored here on boot.
@@ -390,10 +362,7 @@ fn main() -> anyhow::Result<()> {
     // chip at all — wrong wiring, a dead/unpowered module, or a stuck
     // MISO/MOSI line — which would make every other radio.* result
     // meaningless regardless of DIO0 strategy or timeout tuning.
-    match radio.chip_version() {
-        Ok(v) => log::info!("sx127x chip version register: {:#04x} (expect 0x12)", v),
-        Err(e) => log::warn!("sx127x chip version read failed: {:?}", e),
-    }
+    board::radio_identify(&mut radio);
 
     log::info!(
         "esp32-node up: addr={} dest={} freq={}Hz sf={} bw={}Hz cr=4/{} sync_word={:#04x}",
@@ -469,9 +438,6 @@ fn main() -> anyhow::Result<()> {
     let mut config_pending = true;
     let mut last_config_verify_announce = Instant::now();
 
-    // GPIO4: placeholder battery-sense pin, see battery.rs and the wiring
-    // doc — the actual voltage-divider circuit isn't built yet.
-    let mut battery = battery::BatteryMonitor::new(peripherals.adc1, pins.gpio4)?;
     // The ESP32-S3's own temperature sensor (the chip, not the air). A
     // failure only means heartbeats go out without a chip temperature.
     let chip_temp = chip_temp::ChipTemp::new()
@@ -516,6 +482,12 @@ fn main() -> anyhow::Result<()> {
         // visibility for a normal build too, for its first few seconds:
         // subtracting what boot/radio/config setup already took means this
         // never waits longer than USB_HOST_DELAY total since power-on.
+        if !usb.host_power_on() {
+            // pcb-v1 with a PC on USB-C: stay a USB device (console and
+            // flashing keep working), never power VBUS, no SI master.
+            log::warn!("PC on USB: staying in device mode, no SI master");
+            persistent_log::append(&mut nvs.lock().unwrap(), "usb: PC connected, device mode");
+        } else {
         let elapsed = boot_instant.elapsed();
         if elapsed < USB_HOST_DELAY {
             std::thread::sleep(USB_HOST_DELAY - elapsed);
@@ -535,6 +507,7 @@ fn main() -> anyhow::Result<()> {
         log::info!("USB: host mode active, waiting for SI master");
         persistent_log::append(&mut nvs.lock().unwrap(), "usb host mode: ok");
         spawn_si_reader_thread(punch_tx, Arc::clone(&si_present));
+        }
     }
     #[cfg(feature = "debug-console")]
     {
@@ -567,6 +540,11 @@ fn main() -> anyhow::Result<()> {
     // The radio is up and the main loop starts: if this boot is the first
     // after an OTA update, keep the new firmware (cancels the rollback).
     ota::mark_running_valid();
+    // When the base station was last heard and how strong (BEACON or any
+    // frame from `current.dest`) — shown on the board's display.
+    let mut base_link = node_status::BaseLink::default();
+    let mut last_battery_pct: Option<u8> = None;
+    let mut last_display = Instant::now();
     // Set when a finished update is waiting for held punches to be
     // delivered before the restart (punches always win over an update).
     let mut restart_pending = false;
@@ -597,6 +575,19 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        if last_display.elapsed() >= Duration::from_secs(1) {
+            last_display = Instant::now();
+            display.show(&node_status::StatusView {
+                addr: current.addr,
+                battery_pct: last_battery_pct,
+                si_connected: si_present.load(Ordering::SeqCst),
+                base: base_link.clone(),
+                now_ms: boot_instant.elapsed().as_millis() as u64,
+            });
+        }
+        if usb.overcurrent() {
+            log::warn!("SI master USB power: overcurrent, switched off");
+        }
         if restart_pending && punch_queue.is_empty() && pending_punch.is_none() {
             log::warn!("restarting into the new firmware");
             persistent_log::append(&mut nvs.lock().unwrap(), "ota: restarting into new firmware");
@@ -605,6 +596,11 @@ fn main() -> anyhow::Result<()> {
 
         match protocol::receive_raw(&mut radio) {
             Ok(Some((src_addr, rssi, bytes))) => {
+                let now_ms = boot_instant.elapsed().as_millis() as u64;
+                let is_beacon = core::str::from_utf8(&bytes).ok().and_then(protocol::parse_beacon).is_some();
+                if src_addr == current.dest || is_beacon {
+                    base_link.heard(now_ms, rssi);
+                }
                 // PACK is binary (see protocol::parse_punch_ack) — checked
                 // directly against the raw bytes before any UTF-8
                 // conversion, since it's arbitrary binary and a lossy
@@ -644,6 +640,7 @@ fn main() -> anyhow::Result<()> {
                                 ("sync_word", current.sync_word as u64),
                                 ("tx_power_dbm", tx_power_dbm.max(0) as u64),
                                 ("hb_interval", heartbeat_interval.as_secs()),
+                                ("board", board::ID),
                             ]);
                             match radio.send(src_addr, report.as_bytes()) {
                                 Ok(()) => log::info!("CFG to {:#06x}: {}", src_addr, report),
@@ -655,7 +652,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     } else if let Some(target) = protocol::parse_status_query(text) {
                         if target == current.addr {
-                            let battery_reading = battery.read().inspect_err(|e| log::warn!("battery read failed ({:?})", e)).ok();
+                            let (battery_reading, _) = battery.read();
                             let queue = punch_queue.len() + pending_punch.is_some() as usize;
                             let report = protocol::encode_status_report(
                                 current.addr,
@@ -919,7 +916,7 @@ fn main() -> anyhow::Result<()> {
         // reads over SPI, ~100µs once a minute; no measurable power cost.
         if last_radio_check.elapsed() >= RADIO_CHECK_INTERVAL {
             last_radio_check = Instant::now();
-            match radio.verify_config() {
+            match board::radio_check(&mut radio) {
                 Ok(None) => {}
                 Ok(Some(mismatch)) => {
                     log::warn!("radio had lost its settings ({})", mismatch);
@@ -932,18 +929,11 @@ fn main() -> anyhow::Result<()> {
 
         if last_heartbeat.elapsed() >= heartbeat_interval {
             last_heartbeat = Instant::now();
-            let battery_reading = match battery.read() {
-                Ok((pct, mv)) => Some((pct, mv)),
-                Err(e) => {
-                    log::warn!("battery read failed ({:?}), reporting no battery data", e);
-                    None
-                }
-            };
+            let (battery_reading, battery_temp_c) = battery.read();
+            last_battery_pct = battery_reading.map(|(pct, _)| pct);
             let si = si_present.load(Ordering::SeqCst);
             let chip_temp_c = chip_temp.as_ref().and_then(|t| t.read_c());
-            // Battery temperature comes from the power module's TMP1075 over
-            // I2C once that hardware exists; until then it's not sent.
-            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, None);
+            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, battery_temp_c);
             hb_attempt += 1;
             match radio.send(current.dest, &hb_payload) {
                 Ok(()) => {
