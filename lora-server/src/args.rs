@@ -24,7 +24,7 @@ pub struct Args {
     /// separate setting needed. Commissioning-time only, like sync word and
     /// frequency — not remotely changeable, since a bad value here can leave
     /// a node unable to hear its own "undo" command.
-    #[arg(long, env = "LORA_SF", default_value_t = 11)]
+    #[arg(long, env = "LORA_SF", default_value_t = 12)]
     pub sf: u8,
 
     /// LoRa bandwidth in Hz for the SPI radio (e.g. 125000)

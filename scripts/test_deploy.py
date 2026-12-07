@@ -143,7 +143,7 @@ def test_plan_adds_missing_required_keys_and_applies_sets():
     plan = deploy.plan_env(deploy.LORA_ENV, existing, {"LORA_FREQ": "433.92", "LORA_POWER": "10"})
     assert plan.changed and not plan.created
     assert plan.values["LORA_FREQ"] == "433.92" and plan.values["LORA_POWER"] == "10"
-    assert "LORA_SF" in plan.added_keys and plan.values["LORA_SF"] == "11"
+    assert "LORA_SF" in plan.added_keys and plan.values["LORA_SF"] == "12"
     assert plan.errors == []
 
 

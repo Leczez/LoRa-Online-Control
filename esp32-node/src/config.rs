@@ -32,7 +32,7 @@ const KEY_CR: &str = "cr";
 /// place these can drift out of sync with each other: nowhere.
 pub const STANDARD_FREQ_HZ: u32 = 433_920_000;
 pub const STANDARD_SYNC_WORD: u8 = 0x12;
-pub const STANDARD_SF: u8 = 11;
+pub const STANDARD_SF: u8 = 12;
 pub const STANDARD_BW_HZ: u32 = 125_000;
 pub const STANDARD_CR: u8 = 5;
 

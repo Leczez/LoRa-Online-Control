@@ -497,14 +497,14 @@ image, and erases the spare slot before it starts the download.
 ## Base Station Beacon
 
 lora-server broadcasts `BEACON <origin>` every `LORA_BEACON_INTERVAL` seconds
-(default 60, 0 = off; ≈0.6 s on air at SF11, under 1 % of the base's
+(default 60, 0 = off; ≈1 s on air at SF12, under 2 % of the base's
 airtime). Nodes treat the base as reachable when they heard a `BEACON` — or
 any frame from their `dest` — within the last 3 minutes, and record its
 RSSI; the pcb-v1 board shows both on its OLED ("Base OK 12s" / "Base lost
 5m" / "Base not heard", "Sig -85 dBm"). It is one-way: it tells a node it
 *hears* the base, which almost always also means the base hears it.
 Answering every node's heartbeat instead would exceed the 10 % duty cycle
-with about ten nodes at SF11. Older nodes ignore `BEACON`; a base ignores
+with about five nodes at SF12. Older nodes ignore `BEACON`; a base ignores
 another base's beacon. Not relayed.
 
 ## Version Reporting
@@ -607,10 +607,17 @@ fastest. LoRa's spreading factor (SF) and bandwidth (BW) both trade bitrate
 for receiver sensitivity — every SF step roughly doubles symbol length and
 meaningfully improves sensitivity; halving the bandwidth does the same.
 
-Applied as the default: **SF11 at 125kHz** (433.92MHz, 10dBm, CR 4:5) —
-`LORA_SF`/`SPREADING_FACTOR` on `lora-server` and `esp32-node`
-respectively, both defaulting to 11. Not the absolute extreme (SF12 at
-7.8kHz, or even SF12 at 125kHz), because:
+Applied as the default: **SF12 at 125kHz** (433.92MHz, 10dBm, CR 4:5) —
+`LORA_SF` on `lora-server` and `STANDARD_SF` (`esp32-node/src/config.rs`,
+also the post-boot fallback) on the nodes, both 12 since 0.4.0 (SF11
+before). The operator chose SF12 for range (about 2.5 dB more than SF11)
+over capacity: every frame takes about twice as long as at SF11 (punch
+≈1.5 s, ack ≈1 s, heartbeat ≈1.2 s, beacon ≈1 s), so the base's 10 % duty
+cycle allows roughly 300 punch acks per hour instead of ~650. **Changing
+the network SF needs the base and every node changed together** (base
+`LORA_SF`, nodes' fallback in firmware): a node whose fallback differs from
+the base is lost after any missed post-boot check. Not narrower than
+125 kHz (e.g. SF12 at 7.8kHz), because:
 
 - **Airtime cost.** Symbol time scales as `2^SF / BW`, so the narrowest
   settings push airtime into multiple seconds per message. That eats into

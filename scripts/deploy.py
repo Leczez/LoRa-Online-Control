@@ -113,11 +113,11 @@ LORA_ENV_TEMPLATE = """\
 # (validates them first), or edit here and run, from /opt/lora-online-control/compose:
 #   sudo podman-compose -f lora-server.yml up -d --force-recreate
 LORA_RESET_PIN=25
-# SF11 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
+# SF12 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
 # "RF Parameters") — must match every field node's own setting exactly, since
 # this is commissioning-time only, not remotely changeable: a mismatch means
 # the node and base station simply never hear each other.
-LORA_SF=11
+LORA_SF=12
 LORA_BW_HZ=125000
 LORA_CR=5
 # The only guard against cross-talk with another event running this same
