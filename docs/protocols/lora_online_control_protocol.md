@@ -283,6 +283,16 @@ it carried), `store` (`latest_id`, `unfetched` — null until MeOS has polled
 since start — and the oldest unfetched age) and `recent_punches` (last 30,
 each `fetched` once MeOS has polled past its id).
 
+It also lists `competitions`: every competition ID with stored punches
+(`competition_id`, `punches`, `first_received`, `last_received` as ISO-8601
+UTC; newest activity first; punches from before competition IDs existed are
+left out). `POST /clearcompetition` (form `competition_id`, `confirm`)
+deletes one competition's punches when `confirm` repeats the ID exactly —
+400 otherwise — and answers `{"deleted": n}`. Punch IDs are AUTOINCREMENT,
+never reused, so MeOS's "after id N" polling stays correct. The competition
+monitor forwards the same form as `POST /api/competitions/clear`; both pages
+list the competitions with a "Clear…" button that asks for the ID.
+
 ## Heartbeats
 
 **Heartbeat format (binary, tag `0x03`).** Five base bytes `[0x03][flags]
