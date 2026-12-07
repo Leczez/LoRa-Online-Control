@@ -81,6 +81,11 @@ libc = "0.2"
 sx127x = { path = "../sx127x" }
 # SX1268 driver for the pcb-v1 board (same LoraRadio trait and on-air format).
 sx126x = { path = "../sx126x" }
+# pcb-v1: one I2C bus shared by the MAX17048 fuel gauge, TMP1075 and the
+# Qwiic OLED (SSD1306, text via embedded-graphics).
+embedded-hal-bus = { version = "0.3", features = ["std"] }
+ssd1306 = "0.10"
+embedded-graphics = "0.8"
 
 [build-dependencies]
 embuild = "0.33"

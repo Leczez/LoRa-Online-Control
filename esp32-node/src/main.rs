@@ -58,6 +58,8 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 
 use sx127x::{Bandwidth, CodingRate, Config as RadioConfig, LoraRadio};
 
+// The prototype's ADC battery sense; pcb-v1 uses the power module's fuel gauge.
+#[cfg(feature = "board-proto")]
 mod battery;
 mod board;
 mod node_status;
