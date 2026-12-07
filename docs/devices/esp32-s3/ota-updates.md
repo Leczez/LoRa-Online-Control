@@ -31,7 +31,7 @@ knows it, and need USB.
 The OTA firmware uses a new flash layout (two app slots), so the first
 install has to be over USB with the bootloader and partition table that come
 with the build. Use the same command for **every** USB flash afterwards:
-`--erase-data-parts otadata` clears the "which slot to boot" record, so the
+`--erase-parts otadata` clears the "which slot to boot" record, so the
 node really boots what you just flashed instead of an image an earlier OTA
 update put in the other slot.
 
@@ -46,7 +46,7 @@ cargo build --release --features board-proto     # or board-pcb-v1
 espflash flash --monitor \
   --bootloader target/xtensa-esp32s3-espidf/release/bootloader.bin \
   --partition-table partitions.csv \
-  --erase-data-parts otadata \
+  --erase-parts otadata \
   target/xtensa-esp32s3-espidf/release/esp32-node
 ```
 
