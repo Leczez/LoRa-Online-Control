@@ -239,9 +239,42 @@ function setIfIdle(name, value) {
   if (input && document.activeElement !== input && (first || input.value === "")) input.value = value ?? "";
 }
 
+// Where the competition monitor is, for this browser. The configured address
+// (LORA_DASHBOARD_URL / ROC_SERVER_DASHBOARD_URL) comes first unless it's
+// loopback (the server's own view, rewritten to this page's host); the same
+// machine on the monitor's default port is always the fallback, so a fixed
+// IP from another network (e.g. 192.168.0.x at home) doesn't leave a dead link.
+function dashboardCandidates(configured, here) {
+  const out = [];
+  const add = (u) => { if (!out.includes(u)) out.push(u); };
+  try {
+    const url = new URL(configured);
+    if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname)) url.hostname = here.hostname;
+    add(url.href);
+  } catch (e) {}
+  add(here.protocol + "//" + here.hostname + ":8090/");
+  return out;
+}
+let dashChecked = false;
+// Shows "Open the competition monitor" for the first candidate that answers.
+async function showDashLink(configured) {
+  if (dashChecked) return;
+  dashChecked = true;
+  for (const href of dashboardCandidates(configured, location)) {
+    try {
+      const ctl = new AbortController();
+      setTimeout(() => ctl.abort(), 3000);
+      await fetch(href + "api/status", { mode: "no-cors", signal: ctl.signal });
+      $("dash-link").href = href;
+      $("dash-link-row").hidden = false;
+      return;
+    } catch (e) {}
+  }
+}
+
 function render(v) {
   $("ident").textContent = "Node " + v.own_addr + ", version " + v.version;
-  if (v.dashboard_url) { $("dash-link").href = v.dashboard_url; $("dash-link-row").hidden = false; }
+  showDashLink(v.dashboard_url);
   const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
   $("status").replaceChildren(
     ...fact("Radio", v.radio_ready ? "Ready" : "Not found", v.radio_ready ? "good" : "bad"),
