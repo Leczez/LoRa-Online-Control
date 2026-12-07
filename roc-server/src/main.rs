@@ -161,6 +161,7 @@ fn run_server(
         let response = match (&method, path.as_str()) {
             (Method::Post, "/setcompetitionid") => handle_set_competition_id(&mut request, &store, &activity, &competition_id),
             (Method::Post, "/punches") => handle_punches(&mut request, &store, &activity, competition_id_now),
+            (Method::Post, "/clearcompetition") => handle_clear_competition(&mut request, &store, &activity),
             (Method::Get, "/mip") => handle_mip(&request, &url, &store, &activity, competition_id_now),
             (Method::Get, "/roc") => handle_roc(&url, &store, &activity, competition_id_now),
             (Method::Get, "/health") => text_response(200, "ok"),
@@ -280,6 +281,41 @@ fn initial_competition_id(store: &Store, from_args: &str) -> String {
 }
 
 /// POST /setcompetitionid (form `competition_id`): saves, then applies.
+/// POST /clearcompetition (form `competition_id`, `confirm`): deletes that
+/// competition's stored punches when `confirm` repeats the ID exactly (the
+/// pages ask the operator to type it). 200 `{"deleted": n}`, 400 otherwise.
+fn handle_clear_competition(
+    request: &mut tiny_http::Request, store: &Store, activity: &SharedActivity,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    let field = |name: &str| {
+        body.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| url_decode(v).trim().to_string())
+    };
+    let (id, confirm) = (field("competition_id").unwrap_or_default(), field("confirm"));
+    if id.is_empty() {
+        return text_response(400, "missing/empty competition_id");
+    }
+    if confirm.as_deref() != Some(id.as_str()) {
+        return text_response(400, "type the competition ID to confirm");
+    }
+    match store.clear_competition(&id) {
+        Ok(n) => {
+            log::warn!("cleared {n} punch(es) of competition {id:?}");
+            activity.lock().unwrap().push_log(format!("cleared {n} punch(es) of competition {id:?}"));
+            Response::from_string(format!("{{\"deleted\": {n}}}"))
+                .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+        }
+        Err(e) => {
+            log::error!("clearing competition {id:?} failed: {e}");
+            text_response(500, &format!("failed to clear: {e}"))
+        }
+    }
+}
+
 fn handle_set_competition_id(
     request: &mut tiny_http::Request, store: &Store, activity: &SharedActivity, competition_id: &Mutex<String>,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -439,6 +475,8 @@ struct DashboardView {
     recent_punches: Vec<RecentPunchView>,
     /// The competition monitor's address, if configured.
     dashboard_url: Option<String>,
+    /// Every competition ID with stored punches, newest activity first.
+    competitions: Vec<store::CompetitionSummary>,
 }
 
 #[derive(Serialize, Default)]
@@ -548,6 +586,10 @@ fn build_dashboard(
         store: store_view,
         recent_punches,
         dashboard_url: None,
+        competitions: store.competitions().unwrap_or_else(|e| {
+            log::error!("listing competitions failed: {e}");
+            Vec::new()
+        }),
     }
 }
 
@@ -637,6 +679,53 @@ mod tests {
             agent.post(&format!("{base_url}/setcompetitionid")).send_form(&[("competition_id", " ")]),
             Err(ureq::Error::Status(400, _))
         ));
+    }
+
+    fn serve_with(store: Arc<Store>) -> String {
+        let activity = activity::new_shared();
+        let listen = free_listen_addr();
+        let l = listen.clone();
+        std::thread::spawn(move || {
+            let _ = run_server(&l, store, activity, None, "a b".to_string(), None);
+        });
+        let base_url = format!("http://{listen}");
+        wait_for_server(&base_url);
+        base_url
+    }
+
+    #[test]
+    fn clearcompetition_requires_typed_confirmation() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        store.record(1, 31, 100, "lora", "evt").unwrap();
+        let base = serve_with(Arc::clone(&store));
+        for body in ["competition_id=evt&confirm=ev", "competition_id=evt", "competition_id=&confirm="] {
+            match ureq::post(&format!("{base}/clearcompetition")).send_string(body) {
+                Err(ureq::Error::Status(400, _)) => {}
+                other => panic!("{body}: expected 400, got {other:?}"),
+            }
+        }
+        assert_eq!(store.since(0, "evt").unwrap().len(), 1, "nothing deleted");
+    }
+
+    #[test]
+    fn clearcompetition_deletes_and_status_lists() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        store.record(1, 31, 100, "lora", "a b").unwrap();
+        store.record(2, 31, 101, "lora", "a b").unwrap();
+        store.record(3, 31, 102, "lora", "other").unwrap();
+        let base = serve_with(Arc::clone(&store));
+        let status = || -> serde_json::Value {
+            serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap()
+        };
+        let ids = |v: &serde_json::Value| -> Vec<String> {
+            v["competitions"].as_array().unwrap().iter().map(|c| c["competition_id"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(ids(&status()), ["other", "a b"]);
+        assert_eq!(status()["competitions"][1]["punches"], 2);
+        let resp = ureq::post(&format!("{base}/clearcompetition")).send_string("competition_id=a+b&confirm=a%20b").unwrap();
+        let body: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        assert_eq!(body["deleted"], 2);
+        assert_eq!(ids(&status()), ["other"]);
     }
 
     #[test]

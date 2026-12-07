@@ -17,6 +17,16 @@ pub struct StoredPunch {
     pub time_s: u32,
 }
 
+/// One competition ID with punches, as listed on the dashboards.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CompetitionSummary {
+    pub competition_id: String,
+    pub punches: u64,
+    /// ISO-8601 UTC, e.g. "2026-12-08T18:40:12Z".
+    pub first_received: String,
+    pub last_received: String,
+}
+
 /// One stored punch as shown on the dashboards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentPunch {
@@ -171,6 +181,35 @@ impl Store {
     /// punch's own `time_s` (the real SI punch time), not from anything
     /// stored per-row here. One query per response, not per punch, since
     /// the date is the same for the whole batch.
+    /// Every competition ID that has punches (not the legacy empty one),
+    /// newest activity first.
+    pub fn competitions(&self) -> Result<Vec<CompetitionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT competition_id, COUNT(*),
+                    strftime('%Y-%m-%dT%H:%M:%SZ', MIN(received_at)),
+                    strftime('%Y-%m-%dT%H:%M:%SZ', MAX(received_at))
+             FROM punches WHERE competition_id != ''
+             GROUP BY competition_id ORDER BY MAX(id) DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CompetitionSummary {
+                competition_id: r.get(0)?,
+                punches: r.get::<_, i64>(1)? as u64,
+                first_received: r.get(2)?,
+                last_received: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Deletes one competition's punches; returns how many. Punch IDs are
+    /// AUTOINCREMENT, so later punches still get higher IDs than any deleted
+    /// one (MeOS polls "after id N").
+    pub fn clear_competition(&self, competition_id: &str) -> Result<usize> {
+        Ok(self.conn.lock().unwrap().execute("DELETE FROM punches WHERE competition_id = ?1", [competition_id])?)
+    }
+
     pub fn today(&self) -> Result<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT date('now')", [], |row| row.get(0)).map_err(Into::into)
@@ -180,6 +219,40 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competitions_lists_ids_with_counts_newest_first() {
+        let store = Store::open(":memory:").unwrap();
+        store.record(1, 31, 100, "lora", "old-event").unwrap();
+        store.record(2, 31, 101, "lora", "old-event").unwrap();
+        store.record(3, 32, 102, "test", "today").unwrap();
+        store.conn.lock().unwrap().execute("INSERT INTO punches (card_id, station, time_s, source) VALUES (9, 9, 9, 'legacy')", []).unwrap();
+        let list = store.competitions().unwrap();
+        let ids: Vec<(&str, u64)> = list.iter().map(|c| (c.competition_id.as_str(), c.punches)).collect();
+        assert_eq!(ids, vec![("today", 1), ("old-event", 2)]);
+        assert!(list[0].first_received.ends_with('Z') && list[0].first_received.contains('T'), "{}", list[0].first_received);
+    }
+
+    #[test]
+    fn clear_competition_deletes_only_that_id() {
+        let store = Store::open(":memory:").unwrap();
+        store.record(1, 31, 100, "lora", "a").unwrap();
+        store.record(2, 31, 101, "lora", "a").unwrap();
+        store.record(3, 31, 102, "lora", "b").unwrap();
+        assert_eq!(store.clear_competition("a").unwrap(), 2);
+        assert_eq!(store.clear_competition("a").unwrap(), 0);
+        assert_eq!(store.since(0, "b").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ids_keep_growing_after_clear() {
+        let store = Store::open(":memory:").unwrap();
+        store.record(1, 31, 100, "lora", "a").unwrap();
+        let last = store.record(2, 31, 101, "lora", "a").unwrap();
+        store.clear_competition("a").unwrap();
+        let next = store.record(3, 31, 102, "lora", "a").unwrap();
+        assert!(next > last, "MeOS polls 'after id {last}', so {next} must be higher");
+    }
 
     #[test]
     fn test_settings_roundtrip() {

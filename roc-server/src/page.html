@@ -82,6 +82,12 @@ button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 14px;
   <h2>Recent punches</h2>
   <div id="punches"></div>
 
+  <h2>Stored competitions</h2>
+  <div id="competitions"></div>
+  <p class="hint">Every competition ID with punches stored here. MeOS only gets the punches of the ID it asks for;
+    clearing deletes one competition's punches for good (e.g. test punches under a reused ID).</p>
+  <p class="msg" id="clear-msg" role="status"></p>
+
   <h2>Activity log</h2>
   <pre class="log" id="log"></pre>
 </main>
@@ -185,7 +191,49 @@ function render(v) {
         el("td", { class: "wide-only" }, /^\d+$/.test(p.source) ? "Node " + p.source : p.source),
         el("td", { class: p.fetched ? "yes" : "no" }, p.fetched ? "✓" : "waiting"))))));
 
+  renderCompetitions(v.competitions || [], v.competition_id);
   $("log").textContent = (v.log || []).join("\n") || "Nothing yet.";
+}
+
+const when = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+// Deletes one competition's punches after the operator types its ID.
+async function clearCompetition(c, current) {
+  const live = c.competition_id === current
+    ? "\n\nMeOS uses this competition right now: it loses every punch it hasn't fetched yet." : "";
+  const typed = prompt("Delete all " + c.punches + " punches of competition \"" + c.competition_id +
+    "\"? This can't be undone." + live + "\n\nType the competition ID to confirm:");
+  if (typed === null) return;
+  const msg = $("clear-msg");
+  try {
+    const r = await fetch("/clearcompetition", { method: "POST",
+      body: new URLSearchParams({ competition_id: c.competition_id, confirm: typed.trim() }) });
+    const text = await r.text();
+    msg.className = "msg " + (r.ok ? "ok" : "err");
+    msg.textContent = r.ok ? "Deleted " + JSON.parse(text).deleted + " punches of \"" + c.competition_id + "\"." : text;
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = "roc-server not answering";
+  }
+  refresh();
+}
+
+function renderCompetitions(list, current) {
+  if (!list.length) return $("competitions").replaceChildren(el("p", { class: "empty" }, "No punches stored."));
+  const rows = list.map((c) => {
+    const button = el("button", { type: "button" }, "Clear…");
+    button.addEventListener("click", () => clearCompetition(c, current));
+    return el("tr", {},
+      el("td", {}, c.competition_id, c.competition_id === current ? el("span", { class: "sub" }, " (current)") : null),
+      el("td", {}, String(c.punches)),
+      el("td", { class: "wide-only" }, when(c.first_received)),
+      el("td", {}, when(c.last_received)),
+      el("td", {}, button));
+  });
+  $("competitions").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "Competition"), el("th", {}, "Punches"),
+      el("th", { class: "wide-only" }, "First"), el("th", {}, "Last"), el("th", {}, ""))),
+    el("tbody", {}, rows)));
 }
 
 async function refresh() {
