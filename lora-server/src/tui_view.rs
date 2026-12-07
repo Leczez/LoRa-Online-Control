@@ -278,7 +278,7 @@ pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
         let f = &c["fields"];
         let num = |k: &str| f[k].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::NAN);
         out.push(format!(
-            "config {}: {:.2} MHz SF{} BW{} CR4/{} sync 0x{:x} {} dBm, heartbeat {} s, sends to {}",
+            "config {}: {:.2} MHz SF{} BW{} CR4/{} sync 0x{:x} {} dBm, heartbeat {} s, sends to {}{}",
             ago(c["secs_ago"].as_u64().unwrap_or(0)),
             num("freq_hz") / 1e6,
             num("sf"),
@@ -288,6 +288,10 @@ pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
             num("tx_power_dbm"),
             num("hb_interval"),
             num("dest"),
+            f["board"]
+                .as_str()
+                .map(|id| format!(", board {}", crate::firmware::board_name(id).unwrap_or(id)))
+                .unwrap_or_default(),
         ));
     }
     if let Some(st) = n["status"].as_object() {
@@ -531,6 +535,15 @@ mod tests {
     fn node_with_update(update: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"nodes": [{"addr": 10, "chip_temp_c": null, "battery_temp_c": null, "config": null,
             "status": null, "pings": [], "reboot": null, "update": update}]})
+    }
+
+    #[test]
+    fn config_line_names_the_board() {
+        let v = serde_json::json!({"nodes": [{"addr": 10, "config": {"secs_ago": 5, "fields": {"addr": "10", "dest": "1",
+            "freq_hz": "433920000", "sf": "11", "bw_hz": "125000", "cr": "5", "sync_word": "18", "tx_power_dbm": "10",
+            "hb_interval": "60", "board": "2"}}, "status": null, "pings": [], "reboot": null, "update": null}]});
+        let d = node_details(&v, 10);
+        assert!(d.iter().any(|l| l.starts_with("config ") && l.ends_with(", board pcb-v1")), "{d:?}");
     }
 
     #[test]

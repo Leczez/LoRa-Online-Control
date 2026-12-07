@@ -187,6 +187,9 @@ pub enum Frame {
     /// Uplink: how a firmware update (`Setting::Update`) is going on node
     /// `origin`. Wire: `OTA <origin> <state> [detail]`.
     Ota { origin: u16, progress: OtaProgress },
+    /// Broadcast by a base station every `LORA_BEACON_INTERVAL` s so nodes
+    /// know they can hear it (and how strongly). Wire: `BEACON <origin>`.
+    Beacon { origin: u16 },
 }
 
 /// Progress of a node's firmware update, as carried by `Frame::Ota`.
@@ -321,6 +324,7 @@ impl Frame {
             ),
             Frame::Ping { seq, path, rssis } => format!("PING {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
             Frame::Pong { seq, path, rssis } => format!("PONG {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
+            Frame::Beacon { origin } => format!("BEACON {}", origin),
             Frame::Ota { origin, progress } => match progress {
                 OtaProgress::Checking => format!("OTA {} checking", origin),
                 OtaProgress::UpToDate(v) => format!("OTA {} uptodate {}", origin, v),
@@ -407,6 +411,9 @@ impl Frame {
         if let Some(rest) = s.strip_prefix("PONG ") {
             let (seq, path, rssis) = parse_ping_parts(rest)?;
             return Some(Frame::Pong { seq, path, rssis });
+        }
+        if let Some(rest) = s.strip_prefix("BEACON ") {
+            return rest.parse().ok().map(|origin| Frame::Beacon { origin });
         }
         if let Some(rest) = s.strip_prefix("OTA ") {
             let words: Vec<&str> = rest.split(' ').collect();
@@ -529,6 +536,15 @@ mod tests {
         assert!(Frame::parse("PING 1 1,2,3,4,5 -").is_some());
         assert_eq!(Frame::parse("PING 1 1,1,2 -"), None);
         assert_eq!(Frame::parse("PING 1 1,x -"), None);
+    }
+
+    #[test]
+    fn beacon_roundtrip() {
+        assert_eq!(Frame::parse("BEACON 1"), Some(Frame::Beacon { origin: 1 }));
+        assert_eq!(Frame::Beacon { origin: 1 }.encode(), "BEACON 1");
+        for bad in ["BEACON", "BEACON x", "BEACON 1 2"] {
+            assert_eq!(Frame::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

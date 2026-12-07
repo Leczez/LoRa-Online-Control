@@ -152,6 +152,11 @@ pub struct Args {
     #[arg(long, env = "LORA_DASHBOARD_URL")]
     pub dashboard_url: Option<String>,
 
+    /// Seconds between BEACON broadcasts that let nodes see they reach this
+    /// base station (shown on a node's display); 0 = no beacon.
+    #[arg(long, env = "LORA_BEACON_INTERVAL", default_value_t = 60)]
+    pub beacon_interval: u64,
+
     /// Where the esp32-node firmware build for OTA updates is published
     /// (esp32-node.bin + esp32-node.version, put there by deploy.py).
     #[arg(long, env = "LORA_FIRMWARE_DIR", default_value = "/var/lib/lora-server/firmware")]

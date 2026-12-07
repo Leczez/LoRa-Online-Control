@@ -361,7 +361,13 @@ fn run_spi(args: Args) -> Result<()> {
     };
 
     run_daemon_loop(
-        DaemonIdentity { own_addr: args.addr, dest: args.dest, heartbeat_interval: args.heartbeat_interval, relay: args.relay },
+        DaemonIdentity {
+            own_addr: args.addr,
+            dest: args.dest,
+            heartbeat_interval: args.heartbeat_interval,
+            beacon_interval: args.beacon_interval,
+            relay: args.relay,
+        },
         cmd_rx, radio, si_rx, punch_buffer, state,
     )
 }
@@ -723,6 +729,8 @@ struct DaemonIdentity {
     own_addr: u16,
     dest: u16,
     heartbeat_interval: u64,
+    /// Seconds between BEACON broadcasts; 0 = off.
+    beacon_interval: u64,
     relay: bool,
 }
 
@@ -739,8 +747,12 @@ fn run_daemon_loop(
     punch_buffer: Arc<crate::punch_buffer::PunchBuffer>,
     state: crate::daemon_state::SharedState,
 ) -> Result<()> {
-    let DaemonIdentity { own_addr, dest, heartbeat_interval, relay } = identity;
+    let DaemonIdentity { own_addr, dest, heartbeat_interval, beacon_interval, relay } = identity;
     let mut heartbeat_period = (heartbeat_interval > 0).then(|| Duration::from_secs(heartbeat_interval));
+    // BEACON broadcasts: nodes use them to show whether they reach this base
+    // station and how strongly (≈0.6 s per minute at SF11, <1 % airtime).
+    let beacon_period = (beacon_interval > 0).then(|| Duration::from_secs(beacon_interval));
+    let mut last_beacon = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_radio_check = Instant::now();
     let mut dest = dest;
@@ -1003,6 +1015,13 @@ fn run_daemon_loop(
             }
         }
 
+        if let Some(period) = beacon_period {
+            if last_beacon.elapsed() >= period {
+                last_beacon = Instant::now();
+                send_text_frame(radio.as_mut(), &state, 0xFFFF, &Frame::Beacon { origin: own_addr }.encode());
+            }
+        }
+
         if let Some(period) = heartbeat_period {
             if last_heartbeat.elapsed() >= period {
                 last_heartbeat = Instant::now();
@@ -1222,6 +1241,8 @@ fn run_daemon_loop(
                     match frame {
                         // Only nodes answer config/status queries.
                         Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
+                        // Another base station's beacon: nothing to do.
+                        Frame::Beacon { .. } => {}
                         // Firmware update progress. Recorded from whoever
                         // overheard it and not relayed — same accepted
                         // limitation as VERSION/HB.
@@ -2142,7 +2163,7 @@ mod tests {
         let state_for_loop = Arc::clone(&state);
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, pb, state_for_loop,
             );
         });
@@ -2181,7 +2202,7 @@ mod tests {
         let pb = Arc::clone(&punch_buffer);
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, pb, state,
             );
         });
@@ -2211,7 +2232,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 1, relay: false },
+                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 1, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2243,7 +2264,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, pb, state,
             );
         });
@@ -2298,7 +2319,7 @@ mod tests {
         let pb = Arc::clone(&punch_buffer);
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, pb, state,
             );
         });
@@ -2342,7 +2363,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2385,7 +2406,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2425,7 +2446,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2458,7 +2479,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2492,7 +2513,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });
@@ -2546,7 +2567,7 @@ mod tests {
         std::thread::spawn(move || {
             let _keep_si_open = si_tx;
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, s,
             );
         });
@@ -2601,6 +2622,50 @@ mod tests {
             assert!(Instant::now() < deadline, "CFG/STAT never recorded");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Like run_loop_with, with a beacon every `beacon_interval` s.
+    fn run_loop_with_beacon(own_addr: u16, beacon_interval: u64, incoming: Vec<ReceivedPacket>) -> crate::daemon_state::SharedState {
+        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let inbox: Inbox = Arc::new(Mutex::new(incoming.into()));
+        let radio: Box<dyn Radio> = Box::new(InboxRadio(Arc::clone(&inbox)));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+        let (si_tx, si_rx) = std::sync::mpsc::channel();
+        let state = crate::daemon_state::new_shared();
+        let s = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let (_keep_si_open, _keep_cmd_open) = (si_tx, cmd_tx);
+            let _ = run_daemon_loop(
+                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, beacon_interval, relay: false },
+                cmd_rx, radio, si_rx, punch_buffer, s,
+            );
+        });
+        state
+    }
+
+    fn beacons_sent(state: &crate::daemon_state::SharedState) -> usize {
+        state.lock().unwrap().log.iter().filter(|e| e.line == "TX 65535 BEACON 2").count()
+    }
+
+    #[test]
+    fn beacon_sent_every_interval() {
+        let state = run_loop_with_beacon(2, 1, vec![]);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(beacons_sent(&state) >= 2, "expected ≥2 beacons in 2.5 s");
+    }
+
+    #[test]
+    fn beacon_off_when_zero() {
+        let state = run_loop_with_beacon(2, 0, vec![]);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(beacons_sent(&state), 0);
+    }
+
+    #[test]
+    fn beacon_from_other_base_is_ignored() {
+        let state = run_loop_with_beacon(2, 0, vec![packet(5, "BEACON 5")]);
+        wait_for_log(&state, |l| l.contains("BEACON 5"), "beacon received");
+        assert!(state.lock().unwrap().nodes.is_empty(), "another base is not a node");
     }
 
     fn wait_update(state: &crate::daemon_state::SharedState, node: u16, want: crate::daemon_state::UpdateState, what: &str) {
@@ -2726,7 +2791,7 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, relay: false },
+                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
                 cmd_rx, radio, si_rx, punch_buffer, state,
             );
         });

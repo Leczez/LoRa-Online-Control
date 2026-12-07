@@ -200,7 +200,8 @@ function nodeResults(ownAddr, n) {
     const f = n.config.fields;
     out.push(el("p", { class: "hint" }, "Config " + ago(n.config.secs_ago) + ": " + (Number(f.freq_hz) / 1e6).toFixed(2) + " MHz SF" + f.sf +
       " BW" + Number(f.bw_hz) / 1000 + " CR4/" + f.cr + " sync 0x" + Number(f.sync_word).toString(16) + " " + f.tx_power_dbm +
-      " dBm, heartbeat " + f.hb_interval + " s, sends to " + f.dest));
+      " dBm, heartbeat " + f.hb_interval + " s, sends to " + f.dest +
+      (f.board ? ", board " + ({ "1": "proto", "2": "pcb-v1" }[f.board] || f.board) : "")));
   }
   if (n.status) {
     out.push(el("p", { class: "hint" }, "Status " + ago(n.status.secs_ago) + ": " + n.status.queue + " punch(es) held, up " + hms(n.status.uptime_s)));
@@ -247,7 +248,8 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
-    ...fact("Node firmware to install", v.firmware ? v.firmware.version : "none published"),
+    ...Object.entries(v.firmware || {}).flatMap(([board, fw]) =>
+      fact("Node firmware (" + board + ")", fw ? fw.version : "none published")),
     ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
       v.base_temp_c > 82 ? "bad" : ""),
     ...fact("Waiting for roc-server", v.push ? v.push.unsent + (v.push.unsent ? ", oldest " + ago(v.push.oldest_unsent_secs_ago) : "") : "–",
