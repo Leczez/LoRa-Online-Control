@@ -47,6 +47,24 @@ pub fn usb_role(vbus_present: bool) -> UsbRole {
     }
 }
 
+/// How long VBUS_DET is watched at boot before deciding "a PC is on USB":
+/// after a warm restart (OTA, reboot, watchdog) USB VBUS still carries the
+/// node's own leftover charge (C6 through R7+R8, τ ≈ 2.5 s), which reads
+/// high for ~3 s; a PC's VBUS stays high.
+pub const VBUS_DEBOUNCE_MS: u64 = 4_000;
+
+/// The boot decision from VBUS_DET samples taken over VBUS_DEBOUNCE_MS:
+/// a PC only if VBUS was high in every sample.
+pub fn usb_role_from_samples(vbus_high: &[bool]) -> UsbRole {
+    usb_role(!vbus_high.is_empty() && vbus_high.iter().all(|h| *h))
+}
+
+/// After an overcurrent switched our VBUS off, VBUS still present means
+/// someone else (a PC) supplies it: never switch ours back on then.
+pub fn may_retry_vbus(vbus_det_high: bool) -> bool {
+    usb_role(vbus_det_high) == UsbRole::Host
+}
+
 /// MAX17048 SOC register → whole percent (high byte; low byte is 1/256 %).
 pub fn max17048_soc_pct(raw: u16) -> u8 {
     ((raw >> 8) as u8).min(100)
@@ -119,6 +137,24 @@ mod tests {
     fn usb_role_never_powers_a_pc() {
         assert_eq!(usb_role(true), UsbRole::Device);
         assert_eq!(usb_role(false), UsbRole::Host);
+    }
+
+    #[test]
+    fn pc_only_when_vbus_stays_up() {
+        // Leftover charge on USB VBUS after a warm restart fades within ~3 s;
+        // a PC's VBUS stays. Only VBUS high for the whole window means a PC.
+        assert_eq!(usb_role_from_samples(&[true; 40]), UsbRole::Device);
+        let mut fading = [true; 40];
+        fading[31] = false;
+        assert_eq!(usb_role_from_samples(&fading), UsbRole::Host);
+        assert_eq!(usb_role_from_samples(&[false]), UsbRole::Host);
+        assert_eq!(usb_role_from_samples(&[]), UsbRole::Host);
+    }
+
+    #[test]
+    fn overcurrent_retry_never_powers_a_pc() {
+        assert!(may_retry_vbus(false));
+        assert!(!may_retry_vbus(true), "VBUS present while ours is off = a PC: stay off");
     }
 
     #[test]

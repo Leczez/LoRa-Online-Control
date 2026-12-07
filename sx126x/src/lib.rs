@@ -98,6 +98,17 @@ pub fn sync_word_regs(sx127x_sync: u8) -> [u8; 2] {
     [(sx127x_sync & 0xF0) | 0x04, ((sx127x_sync & 0x0F) << 4) | 0x04]
 }
 
+/// Symbols one CAD listens for (`SetCadParams` cadSymbolNum 0x02).
+const CAD_SYMBOLS: u64 = 4;
+
+/// How long to wait for CadDone: the SX126x's CAD lasts about CAD_SYMBOLS +
+/// ½ symbol (much longer than the SX127x's, so `Config::cad_timeout_us`
+/// doesn't fit); allow twice that plus one symbol.
+pub fn cad_timeout_us(config: &Config) -> u32 {
+    let symbol = config.symbol_period_us();
+    ((CAD_SYMBOLS * symbol + symbol / 2) * 2 + symbol) as u32
+}
+
 fn bandwidth_code(bw: Bandwidth) -> u8 {
     match bw {
         Bandwidth::Khz7_8 => 0x00,
@@ -245,7 +256,7 @@ where
         self.cmd(&[SET_CAD_PARAMS, 0x02, peak, 10, 0x00, 0x00, 0x00, 0x00])?;
         self.clear_irq()?;
         self.cmd(&[SET_CAD])?;
-        match self.wait_irq(IRQ_CAD_DONE, self.config.cad_timeout_us())? {
+        match self.wait_irq(IRQ_CAD_DONE, cad_timeout_us(&self.config))? {
             Some(irq) => Ok(irq & IRQ_CAD_DETECTED != 0),
             None => Err(Sx126xError::CadTimeout),
         }
@@ -326,10 +337,18 @@ where
     fn receive(&mut self) -> Result<Option<ReceivedPacket>, Self::Error> {
         let irq = self.irq_status()?;
         if irq & IRQ_RX_DONE == 0 {
+            // A header error (noise) comes without RxDone while the chip
+            // keeps listening; clear it, or it stays latched next to the
+            // next good packet's RxDone.
+            if irq & IRQ_HEADER_ERR != 0 {
+                self.clear_irq()?;
+            }
             return Ok(None);
         }
         self.clear_irq()?;
-        if irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR) != 0 {
+        // With RxDone, only the payload CRC decides; a HeaderErr here is a
+        // leftover from earlier noise.
+        if irq & IRQ_CRC_ERR != 0 {
             return Ok(None);
         }
         let mut status = [0u8; 3];
@@ -542,6 +561,51 @@ mod tests {
     fn nothing_received_is_none() {
         let mut r = radio(FakeSpi::default(), false);
         assert!(r.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn cad_wait_covers_a_real_sx126x_cad() {
+        // A 4-symbol CAD takes about 4.5 symbols on the SX126x.
+        for sf in 7..=12u8 {
+            let cfg = Config { spreading_factor: sf, ..Config::default() };
+            let cad_us = cfg.symbol_period_us() * 9 / 2;
+            assert!(cad_timeout_us(&cfg) as u64 >= 2 * cad_us, "SF{sf}: {} < 2 × {cad_us}", cad_timeout_us(&cfg));
+        }
+    }
+
+    #[test]
+    fn send_waits_for_a_slow_cad_at_sf11() {
+        let mut spi = FakeSpi::default();
+        // CadDone only after ~75 ms of 100 µs polls (4.5 symbols at SF11).
+        for _ in 0..760 {
+            spi.reply(0x12, &[0x00, 0x00, 0x00]);
+        }
+        spi.reply(0x12, &[0x00, 0x00, 0x80]);
+        spi.reply(0x12, &[0x00, 0x00, 0x01]);
+        let mut r = radio(spi, false);
+        r.configure(&deployed()).unwrap();
+        r.send(1, b"hi").unwrap();
+    }
+
+    #[test]
+    fn header_error_alone_is_cleared() {
+        let mut spi = FakeSpi::default();
+        spi.reply(0x12, &[0x00, 0x00, 0x20]); // HeaderErr without RxDone (noise)
+        let mut r = radio(spi, false);
+        assert!(r.receive().unwrap().is_none());
+        assert!(r.spi.written.iter().any(|c| c[0] == 0x02), "HeaderErr must be cleared, or it spoils the next packet");
+    }
+
+    #[test]
+    fn stale_header_error_does_not_drop_a_good_packet() {
+        let mut spi = FakeSpi::default();
+        spi.reply(0x12, &[0x00, 0x00, 0x22]); // RxDone | a latched HeaderErr, CRC fine
+        spi.reply(0x13, &[0x00, 3, 0]);
+        spi.reply(0x1E, &[0x00, 0x00, 0x0C, 7]);
+        spi.reply(0x14, &[0x00, 160, 0, 0]);
+        let mut r = radio(spi, false);
+        let p = r.receive().unwrap().expect("the packet is good");
+        assert_eq!((p.src_addr, &p.payload[..]), (12, &[7u8][..]));
     }
 
     #[test]

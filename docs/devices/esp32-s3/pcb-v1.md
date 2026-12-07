@@ -34,13 +34,17 @@ without the DC-DC inductor).
 ## SI master power
 
 - VBUS_EN is driven low first thing at boot.
-- **PC on USB-C** (VBUS_DET high at boot): the node stays a USB device —
+- **PC on USB-C** (VBUS_DET high for 4 s at boot — leftover charge after a
+  warm restart fades within ~3 s, so OTA restarts don't look like a PC): the
+  node stays a USB device —
   serial console and flashing work — VBUS stays off and no SI master is read.
   Unplug the PC and restart the node for normal operation.
 - **No PC**: VBUS_EN goes high (SI master powered), then USB host mode as on
   the prototype.
-- **Overcurrent** (VBUS_FLT low): power off at once, one retry a minute
-  later; the node reports `si=0` meanwhile.
+- **Overcurrent** (VBUS_FLT low): power off at once and retry a minute
+  later, again after every further trip — but never while VBUS is present
+  from elsewhere (a PC plugged in meanwhile); the node reports `si=0` while
+  the power is off.
 
 ## Battery
 

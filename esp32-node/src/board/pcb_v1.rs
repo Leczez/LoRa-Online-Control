@@ -90,7 +90,19 @@ impl UsbPower {
     /// (`false`); otherwise switch the SI master's power on (`true`).
     #[cfg_attr(feature = "debug-console", allow(dead_code))]
     pub fn host_power_on(&mut self) -> bool {
-        match node_status::usb_role(self.vbus_det.is_high()) {
+        // Sample VBUS_DET for VBUS_DEBOUNCE_MS (stopping early once it's
+        // low) so leftover charge after a warm restart isn't taken for a PC.
+        const STEP_MS: u64 = 100;
+        let mut samples = Vec::new();
+        for _ in 0..node_status::VBUS_DEBOUNCE_MS / STEP_MS {
+            let high = self.vbus_det.is_high();
+            samples.push(high);
+            if !high {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(STEP_MS));
+        }
+        match node_status::usb_role_from_samples(&samples) {
             UsbRole::Device => false,
             UsbRole::Host => {
                 let _ = self.vbus_en.set_high();
@@ -111,10 +123,16 @@ impl UsbPower {
         }
         if let Some(at) = self.tripped_at {
             if at.elapsed() >= OVERCURRENT_RETRY {
-                self.tripped_at = None;
-                let _ = self.vbus_en.set_high();
-                self.powering = true;
-                log::warn!("SI master USB power: retrying after overcurrent");
+                if node_status::may_retry_vbus(self.vbus_det.is_high()) {
+                    self.tripped_at = None;
+                    let _ = self.vbus_en.set_high();
+                    self.powering = true;
+                    log::warn!("SI master USB power: retrying after overcurrent");
+                } else {
+                    // A PC is on USB now: keep ours off, check again later.
+                    self.tripped_at = Some(Instant::now());
+                    log::warn!("SI master USB power stays off: VBUS present (a PC?)");
+                }
             }
         }
         false
