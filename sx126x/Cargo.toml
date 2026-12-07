@@ -1,0 +1,12 @@
+[package]
+name = "sx126x"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+embedded-hal = "1.0"
+heapless = "0.8"
+# Shares the Config / LoraRadio / ReceivedPacket types (and the on-air
+# format) with the SX127x driver, so esp32-node's main loop is the same for
+# both radios.
+sx127x = { path = "../sx127x" }
