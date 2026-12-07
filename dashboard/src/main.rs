@@ -194,6 +194,24 @@ struct CompetitionResult {
     roc: Option<String>,
 }
 
+/// POST /api/competitions/clear (form `competition_id`, `confirm`) →
+/// roc-server's POST /clearcompetition, form forwarded unchanged; its status
+/// and body (`{"deleted": n}` or the reason it refused) come back as-is.
+fn forward_clear_competition(cfg: &Config, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let result = ureq::post(&format!("{}/clearcompetition", cfg.roc_url))
+        .timeout(UPSTREAM_TIMEOUT)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(body);
+    match result {
+        Ok(r) => {
+            let status = r.status();
+            Response::from_string(r.into_string().unwrap_or_default()).with_status_code(status)
+        }
+        Err(ureq::Error::Status(code, r)) => Response::from_string(r.into_string().unwrap_or_default()).with_status_code(code),
+        Err(e) => Response::from_string(format!("roc-server not answering: {e}")).with_status_code(502),
+    }
+}
+
 /// POST one form value to a service; Ok for any 2xx/3xx (both answer 303).
 fn post_form(url: &str, key: &str, value: &str) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(UPSTREAM_TIMEOUT).build();
@@ -279,6 +297,11 @@ fn run_server(listen: &str, cfg: Config) -> Result<()> {
                 let _ = request.as_reader().read_to_string(&mut body);
                 set_competition(&cfg, &body)
             }
+            (Method::Post, ["api", "competitions", "clear"]) => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                forward_clear_competition(&cfg, &body)
+            }
             (Method::Post, ["api", "nodes", addr, "testpunch"]) => {
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
@@ -323,6 +346,8 @@ mod tests {
                     let _ = req.as_reader().read_to_string(&mut body);
                     let resp = if url == "/nodetestpunch" {
                         tiny_http::Response::from_string("set a test card number first").with_status_code(400)
+                    } else if url == "/clearcompetition" {
+                        tiny_http::Response::from_string("{\"deleted\": 3}")
                     } else {
                         tiny_http::Response::from_string("")
                             .with_status_code(303)
@@ -444,6 +469,17 @@ mod tests {
             ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "  ")]),
             Err(ureq::Error::Status(400, _))
         ));
+    }
+
+    #[test]
+    fn clear_competition_is_forwarded() {
+        let (lora_url, _) = fake_upstream(LORA);
+        let (roc_url, posts) = fake_upstream(ROC);
+        let base = start(lora_url, roc_url);
+        let resp = ureq::post(&format!("{base}/api/competitions/clear")).send_string("competition_id=a+b&confirm=a+b").unwrap();
+        assert_eq!(resp.into_string().unwrap(), "{\"deleted\": 3}");
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.as_slice(), [("/clearcompetition".to_string(), "competition_id=a+b&confirm=a+b".to_string())]);
     }
 
     #[test]

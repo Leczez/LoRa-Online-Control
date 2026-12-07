@@ -174,6 +174,12 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
     <p class="note" id="comp-msg" role="status"></p>
   </div>
 
+  <h2>Stored competitions</h2>
+  <div id="stored"></div>
+  <p class="note">Every competition ID with punches on roc-server. MeOS only gets the punches of its own ID;
+    clearing deletes one competition's punches for good (e.g. test punches under a reused ID).</p>
+  <p class="note" id="stored-msg" role="status"></p>
+
   <footer>
     <span>Settings:</span>
     <a id="lora-link" href="#">lora-server</a>
@@ -260,6 +266,7 @@ function render() {
   renderCourse();
   renderPunches();
   renderCompetition();
+  renderStored();
 }
 
 function renderBanner() {
@@ -475,6 +482,44 @@ $("comp-form").addEventListener("submit", async (e) => {
   }
   poll();
 });
+
+const when = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+// Deletes one competition's punches on roc-server after the operator types its ID.
+async function clearStored(c, current) {
+  const live = c.competition_id === current
+    ? "\n\nMeOS uses this competition right now: it loses every punch it hasn't fetched yet." : "";
+  const typed = prompt("Delete all " + c.punches + " punches of competition \"" + c.competition_id +
+    "\" on roc-server? This can't be undone." + live + "\n\nType the competition ID to confirm:");
+  if (typed === null) return;
+  const msg = $("stored-msg");
+  try {
+    const r = await fetch("/api/competitions/clear", { method: "POST",
+      body: new URLSearchParams({ competition_id: c.competition_id, confirm: typed.trim() }) });
+    const text = await r.text();
+    msg.className = "note " + (r.ok ? "ok" : "err");
+    msg.textContent = r.ok ? "Deleted " + JSON.parse(text).deleted + " punches of \"" + c.competition_id + "\"." : text;
+  } catch (x) {
+    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+  }
+  poll();
+}
+
+function renderStored() {
+  if (!last.roc) return $("stored").replaceChildren(el("div", { class: "empty" }, "roc-server isn't answering."));
+  const list = last.roc.competitions || [];
+  if (!list.length) return $("stored").replaceChildren(el("div", { class: "empty" }, "No punches stored."));
+  const current = last.roc.competition_id;
+  $("stored").replaceChildren(el("table", { class: "punches" },
+    el("thead", {}, el("tr", {}, el("th", {}, "Competition"), el("th", {}, "Punches"), el("th", {}, "Last"),
+      el("th", {}, "First"), el("th", {}, ""))),
+    el("tbody", {}, list.map((c) => el("tr", {},
+      el("td", {}, c.competition_id, c.competition_id === current ? " (current)" : ""),
+      el("td", {}, String(c.punches)),
+      el("td", {}, when(c.last_received)),
+      el("td", {}, when(c.first_received)),
+      el("td", {}, el("button", { type: "button", onclick: () => clearStored(c, current) }, "Clear…")))))));
+}
 
 function renderPunches() {
   const list = (last.roc && last.roc.recent_punches) || [];
