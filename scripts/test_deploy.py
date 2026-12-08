@@ -201,6 +201,13 @@ def test_compose_files_exist():
     assert (deploy.WORKSPACE_ROOT / deploy.LORA_IMAGE_CONTEXT / "Containerfile").is_file()
 
 
+def test_lora_server_container_uses_the_hosts_time_zone():
+    # The beacon sends the base's UTC offset to the nodes, which set SI
+    # masters from it: in a UTC container every master would be set wrong.
+    compose = (deploy.WORKSPACE_ROOT / "compose" / "lora-server.yml").read_text()
+    assert "- /etc/localtime:/etc/localtime:ro" in compose
+
+
 # ── Dashboard ──
 
 

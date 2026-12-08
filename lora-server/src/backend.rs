@@ -448,6 +448,13 @@ fn setup_punch_pipeline(
 /// is airtime — unlike a punch, there's nothing to lose by retrying often.
 const CMD_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const CMD_MAX_ATTEMPTS: u32 = 5;
+/// How long after acking `siclock=1` a node's SICLOCK result may take (SET +
+/// GET TIME, each up to 1 s, then ~1.3 s on air at SF12). Until then the
+/// next node waits, so the base never transmits over the report.
+#[cfg(not(test))]
+const SICLOCK_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SICLOCK_REPORT_TIMEOUT: Duration = Duration::from_millis(400);
 
 struct PendingCommand {
     target: u16,
@@ -800,6 +807,8 @@ fn run_daemon_loop(
     let mut update_queue: std::collections::VecDeque<(u16, bool)> = std::collections::VecDeque::new();
     // Nodes waiting for `siclock=1`, sent one at a time like updates.
     let mut settime_queue: std::collections::VecDeque<u16> = std::collections::VecDeque::new();
+    // The node that acked `siclock=1` and whose SICLOCK report is awaited.
+    let mut settime_awaiting: Option<(u16, Instant)> = None;
     // Sequence number for pings this daemon originates.
     let mut ping_seq: u16 = 0;
     let mut pending_punch: Option<PendingPunch> = None;
@@ -1083,7 +1092,13 @@ fn run_daemon_loop(
             send_command_frame(radio.as_mut(), &state, dest, cmd.target, own_addr, cmd.setting);
             true
         });
-        if !pending_commands.iter().any(|p| p.setting == Setting::SetSiClock) {
+        if let Some((node, acked_at)) = settime_awaiting {
+            if acked_at.elapsed() >= SICLOCK_REPORT_TIMEOUT {
+                state.lock().unwrap().si_clock_report_missing(node);
+                settime_awaiting = None;
+            }
+        }
+        if settime_awaiting.is_none() && !pending_commands.iter().any(|p| p.setting == Setting::SetSiClock) {
             if let Some(target) = settime_queue.pop_front() {
                 send_command_frame(radio.as_mut(), &state, dest, target, own_addr, Setting::SetSiClock);
                 pending_commands.push(PendingCommand { target, setting: Setting::SetSiClock, sent_at: Instant::now(), attempts: 1 });
@@ -1346,6 +1361,9 @@ fn run_daemon_loop(
                         // arrived, so its retries stop.
                         Frame::SiClockReport { origin, result } => {
                             pending_commands.retain(|p| !(p.target == origin && p.setting == Setting::SetSiClock));
+                            if settime_awaiting.is_some_and(|(n, _)| n == origin) {
+                                settime_awaiting = None;
+                            }
                             state.lock().unwrap().record_si_clock_report(origin, &result);
                             log_event(&state, format!("SICLOCKRX {}", payload.strip_prefix("SICLOCK ").unwrap_or(&payload)));
                         }
@@ -1440,6 +1458,10 @@ fn run_daemon_loop(
                                 }
                                 if setting == Setting::SetSiClock {
                                     state.lock().unwrap().si_clock_acked(origin);
+                                    // A retry's repeated ack doesn't restart the wait.
+                                    if settime_awaiting.is_none_or(|(n, _)| n != origin) {
+                                        settime_awaiting = Some((origin, Instant::now()));
+                                    }
                                 }
                             }
                         }
@@ -2877,7 +2899,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert!(!state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 siclock=1"), "11 waits for 10");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
-        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "sent to 11 after 10 acked");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 siclock=1"),
+            "11 waits for 10's SICLOCK report, which follows the ack at once"
+        );
+        inbox.lock().unwrap().push_back(packet(10, "SICLOCK 10 ok 0"));
+        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "sent to 11 after 10 reported");
+    }
+
+    #[test]
+    fn settime_acked_without_report_becomes_no_answer() {
+        use crate::daemon_state::SiClockState;
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        state.lock().unwrap().record_heartbeat(11, None, None, None);
+        cmd_tx.send("SETTIME all".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "sent to 10");
+        inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
+        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "11 goes once 10's report is overdue");
+        let s = state.lock().unwrap().nodes[&10].si_clock_set.as_ref().unwrap().state;
+        assert_eq!(s, SiClockState::NoAnswer);
     }
 
     #[test]

@@ -202,6 +202,18 @@ function updateNodes(addr) {
 }
 $("update-all").addEventListener("click", () => updateNodes("all"));
 
+// The base's own clock in its own time zone — what the nodes get in the
+// beacon and write into SI masters. Flagged when the zone differs from this
+// browser's (e.g. a container running in UTC).
+function baseClock(t) {
+  if (!t) return "–";
+  const off = t.utc_offset_s, a = Math.abs(off);
+  const zone = (off < 0 ? "-" : "+") + String(Math.floor(a / 3600)).padStart(2, "0") + ":" + String(Math.floor(a / 60) % 60).padStart(2, "0");
+  const text = new Date((t.unix_s + off) * 1000).toISOString().slice(0, 19).replace("T", " ") + " " + zone;
+  const browserOff = -new Date(t.unix_s * 1000).getTimezoneOffset() * 60;
+  return off === browserOff ? text : el("span", { class: "warn" }, text + " — not this browser's time zone");
+}
+
 // The node sets its SI master's clock from its own beacon-synced time.
 function setSiClock(addr) {
   const who = addr === "all" ? "all nodes" : "node " + addr;
@@ -312,7 +324,7 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
-    ...fact("Clock", v.base_time ? new Date(v.base_time.unix_s * 1000).toLocaleString() : "–"),
+    ...fact("Clock", baseClock(v.base_time)),
     ...fact("Transmit power", v.base_tx_power_dbm == null ? "–" : v.base_tx_power_dbm + " dBm" +
       (v.base_tx_power_dbm > 10 ? " (over the 10 mW limit)" : ""), v.base_tx_power_dbm > 10 ? "warn" : ""),
     ...Object.entries(v.firmware || {}).flatMap(([board, fw]) =>

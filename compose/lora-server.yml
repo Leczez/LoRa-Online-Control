@@ -48,6 +48,9 @@ services:
       - /run/udev:/run/udev:ro
       # Punch buffer (LORA_PUNCH_DB defaults to /var/lib/lora-server/punches.db).
       - /var/lib/lora-server:/var/lib/lora-server
+      # The host's time zone: the beacon sends the base's UTC offset to the
+      # nodes, which set SI masters from it (the image itself is UTC).
+      - /etc/localtime:/etc/localtime:ro
     # Every lora-server flag also reads a LORA_* env var, so the env file is
     # the whole configuration. Override the path for a local test run.
     env_file: ${LORA_SERVER_ENV_FILE:-/etc/lora-server/env}

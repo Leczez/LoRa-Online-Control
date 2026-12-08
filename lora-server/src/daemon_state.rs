@@ -428,6 +428,13 @@ impl DaemonState {
         }
     }
 
+    /// Acked, but the node's SICLOCK result never arrived.
+    pub fn si_clock_report_missing(&mut self, node: u16) {
+        if self.si_clock_state_is(node, &[SiClockState::Acked]) {
+            self.set_si_clock(node, SiClockState::NoAnswer);
+        }
+    }
+
     pub fn si_clock_no_answer(&mut self, node: u16) {
         if self.si_clock_state_is(node, &[SiClockState::Requested]) {
             self.set_si_clock(node, SiClockState::NoAnswer);
@@ -443,7 +450,13 @@ impl DaemonState {
             SiClockResult::NoMaster => (SiClockState::NoMaster, None),
             SiClockResult::Failed => (SiClockState::Failed, None),
         };
-        self.nodes.entry(node).or_default().si_clock_set = Some(SiClockSet { state, offset_s, at: SystemTime::now() });
+        let n = self.nodes.entry(node).or_default();
+        n.si_clock_set = Some(SiClockSet { state, offset_s, at: SystemTime::now() });
+        // The master was just read back: the warning goes now, not at the
+        // next heartbeat.
+        if let Some(o) = offset_s {
+            n.si_clock_offset_s = Some(o.clamp(-(i16::MAX as i32), i16::MAX as i32) as i16);
+        }
     }
 
     /// The SI master offset from a node's heartbeat (None = not reported).
@@ -515,14 +528,22 @@ mod tests {
         s.set_si_clock(10, SiClockState::Requested);
         s.si_clock_acked(10);
         assert_eq!(state_of(&s, 10), Some((SiClockState::Acked, None)));
+        s.record_si_clock_offset(10, Some(11520));
         s.record_si_clock_report(10, &SiClockResult::Ok(-1));
         assert_eq!(state_of(&s, 10), Some((SiClockState::Ok, Some(-1))));
+        assert_eq!(s.nodes[&10].si_clock_offset_s, Some(-1), "a set clock clears the warning at once");
+        s.si_clock_report_missing(10);
+        assert_eq!(state_of(&s, 10).unwrap().0, SiClockState::Ok, "only an acked request can go missing");
         s.si_clock_acked(10);
         s.si_clock_no_answer(10);
         assert_eq!(state_of(&s, 10).unwrap().0, SiClockState::Ok, "late ack / give-up don't regress");
         s.set_si_clock(11, SiClockState::Requested);
         s.si_clock_no_answer(11);
         assert_eq!(state_of(&s, 11).unwrap().0, SiClockState::NoAnswer);
+        s.set_si_clock(13, SiClockState::Requested);
+        s.si_clock_acked(13);
+        s.si_clock_report_missing(13);
+        assert_eq!(state_of(&s, 13).unwrap().0, SiClockState::NoAnswer, "acked but no SICLOCK");
         s.record_si_clock_report(12, &SiClockResult::NotSynced);
         assert_eq!(SiClockState::NotSynced.as_str(), "notsynced");
         assert_eq!(state_of(&s, 12).unwrap().0, SiClockState::NotSynced);
