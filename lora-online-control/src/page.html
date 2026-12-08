@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lora-server</title>
+<title>LoRa Online Control — Radio</title>
 <style>
 /* Same palette as the competition monitor (dashboard/assets/index.html). */
 :root {
@@ -62,15 +62,17 @@ summary { cursor: pointer; }
 .log { margin: 0; padding: 10px 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
   font: .82rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .empty { color: var(--muted); }
+nav.pages { margin: 0 0 1rem; font-size: .95rem; }
+nav.pages a { margin-right: .25rem; }
 </style>
 </head>
 <body>
 <main>
   <header class="top">
-    <h1>lora-server</h1>
+    <h1>Radio</h1>
     <span class="sub" id="ident">Connecting…</span>
   </header>
-  <p class="hint" id="dash-link-row" hidden><a id="dash-link" href="#">Open the competition monitor</a></p>
+  <nav class="pages" aria-label="Pages"><a href="/">Radio</a> · <a href="/meos">MeOS</a> · <a href="/monitor">Monitor</a></nav>
 
   <h2>Status</h2>
   <div class="panel"><dl class="facts" id="status"></dl></div>
@@ -92,11 +94,11 @@ summary { cursor: pointer; }
         <label>Competition ID <input class="wide" name="competition_id" required></label>
         <button type="submit">Save</button>
       </form>
-      <p class="hint">Must match roc-server and MeOS's Online Input. Change it at the start of each event.</p>
-      <details><summary>More</summary>Sent with every punch to roc-server, which rejects a mismatch. The previous
-        event's punches never reach a different competition ID. Takes effect immediately and is saved,
-        so a restart keeps it (LORA_COMPETITION_ID only applies until one is saved). The competition
-        monitor can set it here and on roc-server in one go.</details>
+      <p class="hint">Must match MeOS's Online Input. Change it at the start of each event.</p>
+      <details><summary>More</summary>Every punch is stored under it, and MeOS only gets the punches of
+        the ID it asks with, so the previous event's punches never reach a different competition. Takes
+        effect immediately and is saved, so a restart keeps it (LORA_COMPETITION_ID only applies until one
+        is saved).</details>
       <p class="msg" role="status"></p>
     </div>
     <div class="setting-block">
@@ -134,7 +136,7 @@ summary { cursor: pointer; }
       <label>Time <input class="narrow" name="time" required placeholder="14:32:05"></label>
       <button type="submit">Send test punch</button>
     </form>
-    <p class="hint">Goes from here to roc-server and MeOS without using the radio. To test a node's radio
+    <p class="hint">Goes straight to MeOS without using the radio. To test a node's radio
       link too, use the button on its card above.</p>
     <p class="msg" role="status"></p>
   </div>
@@ -175,7 +177,7 @@ document.querySelectorAll("form[data-action]").forEach((form) => {
     const msg = form.parentElement.querySelector(".msg");
     msg.className = "msg"; msg.textContent = "Sending…";
     let err;
-    try { err = await post(form.dataset.action, new FormData(form)); } catch (x) { err = "lora-server not answering"; }
+    try { err = await post(form.dataset.action, new FormData(form)); } catch (x) { err = "Server not answering"; }
     msg.className = "msg " + (err ? "err" : "ok");
     msg.textContent = err ? err : "Saved " + now();
     if (!err && form.dataset.action === "/testpunch") msg.textContent = "Sent " + now();
@@ -186,7 +188,7 @@ document.querySelectorAll("form[data-action]").forEach((form) => {
 async function nodeAction(action, body, text) {
   const msg = $("node-msg");
   let err;
-  try { err = await post(action, body); } catch (x) { err = "lora-server not answering"; }
+  try { err = await post(action, body); } catch (x) { err = "Server not answering"; }
   msg.className = "msg " + (err ? "err" : "ok");
   msg.textContent = err ? err : text;
 }
@@ -282,47 +284,12 @@ function setIfIdle(name, value) {
   if (input && document.activeElement !== input && (first || input.value === "")) input.value = value ?? "";
 }
 
-// Where the competition monitor is, for this browser. The configured address
-// (LORA_DASHBOARD_URL / ROC_SERVER_DASHBOARD_URL) comes first unless it's
-// loopback (the server's own view, rewritten to this page's host); the same
-// machine on the monitor's default port is always the fallback, so a fixed
-// IP from another network (e.g. 192.168.0.x at home) doesn't leave a dead link.
-function dashboardCandidates(configured, here) {
-  const out = [];
-  const add = (u) => { if (!out.includes(u)) out.push(u); };
-  try {
-    const url = new URL(configured);
-    if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname)) url.hostname = here.hostname;
-    add(url.href);
-  } catch (e) {}
-  add(here.protocol + "//" + here.hostname + ":8090/");
-  return out;
-}
-let dashChecked = false;
-// Shows "Open the competition monitor" for the first candidate that answers.
-async function showDashLink(configured) {
-  if (dashChecked) return;
-  dashChecked = true;
-  for (const href of dashboardCandidates(configured, location)) {
-    try {
-      const ctl = new AbortController();
-      setTimeout(() => ctl.abort(), 3000);
-      await fetch(href + "api/status", { mode: "no-cors", signal: ctl.signal });
-      $("dash-link").href = href;
-      $("dash-link-row").hidden = false;
-      return;
-    } catch (e) {}
-  }
-}
 
 function render(v) {
   $("ident").textContent = "Node " + v.own_addr + ", version " + v.version;
-  showDashLink(v.dashboard_url);
   const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
   $("status").replaceChildren(
     ...fact("Radio", v.radio_ready ? "Ready" : "Not found", v.radio_ready ? "good" : "bad"),
-    ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
-      v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
     ...fact("Clock", baseClock(v.base_time)),
     ...fact("Transmit power", v.base_tx_power_dbm == null ? "–" : v.base_tx_power_dbm + " dBm" +
@@ -331,8 +298,6 @@ function render(v) {
       fact("Node firmware (" + board + ")", fw ? fw.version : "none published")),
     ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
       v.base_temp_c > 82 ? "bad" : ""),
-    ...fact("Waiting for roc-server", v.push ? v.push.unsent + (v.push.unsent ? ", oldest " + ago(v.push.oldest_unsent_secs_ago) : "") : "–",
-      v.push && v.push.unsent && v.push.oldest_unsent_secs_ago > 60 ? "bad" : ""),
   );
 
   const nodes = v.nodes || [];
@@ -370,7 +335,7 @@ function render(v) {
         const via = (viaValues[n.addr] || "").split(/[ ,]+/).filter(Boolean);
         nodeAction("/ping", { path: [...via, n.addr].join(",") }, "Pinging node " + n.addr + (via.length ? " via " + via.join(", ") : "") + ".");
       } }, "Ping")),
-  )) : [el("p", { class: "empty" }, "No nodes heard since lora-server started.")]));
+  )) : [el("p", { class: "empty" }, "No nodes heard since the server started.")]));
 
   renderRest(v);
 }
@@ -396,7 +361,7 @@ async function refresh() {
     last = await r.json();
     render(last);
   } catch (e) {
-    $("ident").textContent = "lora-server not answering";
+    $("ident").textContent = "Server not answering";
   }
 }
 refresh();

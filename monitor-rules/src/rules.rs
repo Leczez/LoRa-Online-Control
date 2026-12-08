@@ -134,7 +134,7 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
     match lora {
         // Without lora-server there's nothing to judge the nodes by — they
         // show as unknown on the page, never as silent.
-        Err(_) => add(Level::Alarm, "lora".into(), "lora-server not answering".into()),
+        Err(_) => add(Level::Alarm, "lora".into(), "Server not answering".into()),
         Ok(lora) => {
             if lora.radio_ready == Some(false) {
                 add(Level::Alarm, "radio".into(), "Radio not ready".into());
@@ -219,7 +219,7 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
     // An older roc-server without MeOS data: nothing to judge, stay quiet.
     if let Some(Ok(roc @ RocStatus { meos: Some(meos), .. })) = roc {
         match meos.last_poll_secs_ago {
-            None => add(Level::Alarm, "meos:poll".into(), "MeOS hasn't polled since roc-server started".into()),
+            None => add(Level::Alarm, "meos:poll".into(), "MeOS hasn't polled since the server started".into()),
             Some(age) => {
                 if let Some(level) = level_for(age, t.meos_poll_warn, t.meos_poll_alarm) {
                     add(level, "meos:poll".into(), format!("MeOS hasn't polled for {}", duration(age)));
@@ -392,7 +392,7 @@ mod tests {
     fn rules_lora_down_marks_nodes_unknown_not_silent() {
         let p = problems(Err("connection refused"), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "lora".into())]);
-        assert_eq!(p[0].message, "lora-server not answering");
+        assert_eq!(p[0].message, "Server not answering");
     }
 
     #[test]
@@ -435,7 +435,7 @@ mod tests {
         roc.store = Some(RocStore::default());
         let p = problems(Ok(&lora_ok()), Some(Ok(&roc)), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "meos:poll".into())]);
-        assert_eq!(p[0].message, "MeOS hasn't polled since roc-server started");
+        assert_eq!(p[0].message, "MeOS hasn't polled since the server started");
     }
 
     #[test]

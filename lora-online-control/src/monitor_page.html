@@ -139,6 +139,8 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
 @media (prefers-reduced-motion: no-preference) {
   .banner { transition: background-color .3s, border-color .3s; }
 }
+nav.pages { margin: 0 0 1rem; font-size: .95rem; }
+nav.pages a { margin-right: .25rem; }
 </style>
 </head>
 <body>
@@ -147,6 +149,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
     <h1>Competition monitor</h1>
     <span class="updated" id="updated">Connecting…</span>
   </header>
+  <nav class="pages" aria-label="Pages"><a href="/">Radio</a> · <a href="/meos">MeOS</a> · <a href="/monitor">Monitor</a></nav>
 
   <section class="banner s-unknown" id="banner" aria-live="polite">
     <h2 id="banner-title">Checking…</h2>
@@ -171,7 +174,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
     <p id="comp-now"></p>
     <form class="tp-form" id="comp-form">
       <label>New competition ID <input name="competition_id" required autocomplete="off"></label>
-      <button type="submit">Change on both servers</button>
+      <button type="submit">Change</button>
     </form>
     <p class="note">MeOS's Online Input must use the same ID. Punches sent with an older ID stay out of
       this competition.</p>
@@ -180,15 +183,10 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
 
   <h2>Stored competitions</h2>
   <div id="stored"></div>
-  <p class="note">Every competition ID with punches on roc-server. MeOS only gets the punches of its own ID;
+  <p class="note">Every competition ID with stored punches. MeOS only gets the punches of its own ID;
     clearing deletes one competition's punches for good (e.g. test punches under a reused ID).</p>
   <p class="note" id="stored-msg" role="status"></p>
 
-  <footer>
-    <span>Settings:</span>
-    <a id="lora-link" href="#">lora-server</a>
-    <a id="roc-link" href="#">roc-server</a>
-  </footer>
 </main>
 
 <script>
@@ -218,18 +216,6 @@ function ago(s) {
   if (s < 7200) return Math.floor(s / 60) + " min ago";
   return Math.floor(s / 3600) + " h ago";
 }
-// The service URLs are what the dashboard server uses to reach them —
-// usually 127.0.0.1 on the base station. A browser on a phone needs the
-// base station's own address instead, i.e. the host this page came from.
-function browserUrl(u) {
-  try {
-    const url = new URL(u);
-    if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname)) url.hostname = location.hostname;
-    return url.href;
-  } catch (e) {
-    return u;
-  }
-}
 // "chip 41 °C, battery 29 °C" — whichever the node reports.
 function tempText(n) {
   const parts = [];
@@ -257,14 +243,12 @@ async function poll() {
 function render() {
   if (!last) {
     $("banner").className = "banner s-unknown";
-    $("banner-title").textContent = dashboardDown ? "Dashboard not answering" : "Checking…";
+    $("banner-title").textContent = dashboardDown ? "Server not answering" : "Checking…";
     return;
   }
   $("updated").textContent = dashboardDown
-    ? "Dashboard not answering — showing the last data"
+    ? "Server not answering — showing the last data"
     : "Updated " + new Date(last.fetched_at * 1000).toLocaleTimeString();
-  $("lora-link").href = browserUrl(last.lora_url);
-  $("roc-link").href = browserUrl(last.roc_url);
   renderBanner();
   renderNodes();
   renderCourse();
@@ -279,7 +263,7 @@ function renderBanner() {
   const state = dashboardDown ? "unknown" : alarms ? "alarm" : p.length ? "warn" : "ok";
   $("banner").className = "banner s-" + state;
   $("banner-title").textContent = dashboardDown
-    ? "Dashboard not answering"
+    ? "Server not answering"
     : p.length === 0 ? "All OK" : p.length === 1 ? "1 problem" : p.length + " problems";
   $("banner-list").replaceChildren(...p.map((x) => el("li", { class: x.level }, x.message)));
 }
@@ -302,13 +286,13 @@ function renderNodes() {
   addrs.sort((a, b) => rank[nodeLevel(a)] - rank[nodeLevel(b)] || a - b);
 
   if (!lora) {
-    $("nodes").replaceChildren(el("div", { class: "empty" }, "lora-server isn't answering, so node status is unknown."));
+    $("nodes").replaceChildren(el("div", { class: "empty" }, "The server isn't answering, so node status is unknown."));
     return;
   }
   if (addrs.length === 0) {
     $("nodes").replaceChildren(el("div", { class: "empty" },
       "No nodes heard yet. Add the nodes you expect on the ",
-      el("a", { href: browserUrl(last.lora_url) }, "lora-server page"), " so a missing one shows up here."));
+      el("a", { href: "/" }, "Radio page"), " so a missing one shows up here."));
     return;
   }
   // Don't rebuild a card whose test-punch form is being typed in.
@@ -329,7 +313,7 @@ function nodeCard(addr, n, isExpected) {
   const hot = mine.some((m) => m.includes(" hot"));
   const stateText = level === "unknown" ? "Unknown" : !n ? "Not heard" : silent ? (level === "alarm" ? "Silent" : "Quiet")
     : hot ? "Hot" : level === "ok" ? "Working" : "Check";
-  const facts = !n ? el("p", { class: "note" }, "Not heard since lora-server started.") : el("dl", { class: "facts" },
+  const facts = !n ? el("p", { class: "note" }, "Not heard since the server started.") : el("dl", { class: "facts" },
     el("dt", {}, "Last heartbeat"), el("dd", {}, ago(lastHb)),
     el("dt", {}, "Signal"), el("dd", {}, n && n.last_rssi != null ? n.last_rssi + " dBm" : "–"),
     el("dt", {}, "Battery"), el("dd", {}, n && n.battery_pct != null ? n.battery_pct + " %" : "–"),
@@ -370,7 +354,7 @@ async function setSiClock(addr) {
     msg.className = "note " + (r.ok ? "ok" : "err");
     msg.textContent = r.ok ? "Set SI clock requested for " + who + "." : await r.text();
   } catch (e) {
-    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+    msg.className = "note err"; msg.textContent = "Server not answering";
   }
   poll();
 }
@@ -381,7 +365,7 @@ function testPunchBlock(addr) {
   const box = el("div", { class: "tp" });
   if (card == null) {
     box.append(el("button", { disabled: true }, "Send test punch"),
-      el("p", { class: "note" }, "Set a test card number on the lora-server page first."));
+      el("p", { class: "note" }, "Set a test card number on the Radio page first."));
     return box;
   }
   if (openForms.has(addr)) {
@@ -405,10 +389,11 @@ async function sendTestPunch(addr, station) {
   if (station !== "") body.set("station", station);
   let error = null;
   try {
-    const r = await fetch("/api/nodes/" + addr + "/testpunch", { method: "POST", body });
+    body.set("addr", addr);
+    const r = await fetch("/nodetestpunch", { method: "POST", body });
     if (!r.ok) error = (await r.text()) || ("HTTP " + r.status);
   } catch (e) {
-    error = "Dashboard not answering";
+    error = "Server not answering";
   }
   testPunches.set(addr, { sentAt: Date.now(), error });
   render();
@@ -430,7 +415,7 @@ function testPunchSteps(addr) {
     !!inRoc,
     !!(inRoc && inRoc.fetched),
   ];
-  const labels = ["Node got the command", "Punch arrived at the base station", "Punch in roc-server", "Fetched by MeOS"];
+  const labels = ["Node got the command", "Punch arrived at the base station", "Punch stored", "Fetched by MeOS"];
   const items = labels.map((l, i) => el("li", { class: done[i] ? "done" : "" }, l));
   const waited = (Date.now() - mine.sentAt) / 1000;
   if (state === "failed" || (!done[1] && waited > TEST_PUNCH_GIVE_UP_S)) {
@@ -456,7 +441,7 @@ function renderCourse() {
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 360 110");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "lora-server to roc-server to MeOS");
+  svg.setAttribute("aria-label", "Radio to the server to MeOS");
   const add = (tag, attrs, text) => {
     const e = document.createElementNS(ns, tag);
     for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
@@ -471,18 +456,16 @@ function renderCourse() {
   add("circle", { cx: 180, cy: 40, r: 20, class: "mark " + rocCls });
   add("circle", { cx: 314, cy: 40, r: 20, class: "mark " + meosCls });
   add("circle", { cx: 314, cy: 40, r: 13, class: "mark " + meosCls });
-  add("text", { x: 44, y: 82 }, "lora-server");
+  add("text", { x: 44, y: 82 }, "Radio");
   const baseTemp = last.lora && last.lora.base_temp_c != null ? ", " + Math.round(last.lora.base_temp_c) + " °C" : "";
   add("text", { x: 44, y: 99, class: "sub" }, last.lora ? (keys.has("radio") ? "radio not ready" : "running") + baseTemp : "not answering");
-  add("text", { x: 180, y: 82 }, "roc-server");
+  add("text", { x: 180, y: 82 }, "Stored");
   add("text", { x: 180, y: 99, class: "sub" }, keys.has("roc") ? "unreachable" : "running");
   add("text", { x: 314, y: 82 }, "MeOS");
   add("text", { x: 314, y: 99, class: "sub" }, meosSub);
 
-  const push = last.lora && last.lora.push;
   const store = last.roc && last.roc.store;
   const parts = [];
-  if (push) parts.push(push.unsent + " waiting at lora-server");
   if (store && store.unfetched != null) parts.push(store.unfetched + " not yet fetched by MeOS");
   $("course").replaceChildren(svg, parts.length ? el("p", { class: "waiting" }, parts.join(", ")) : "");
 }
@@ -490,41 +473,38 @@ function renderCourse() {
 function renderCompetition() {
   const l = last.lora && last.lora.competition_id, r = last.roc && last.roc.competition_id;
   const now = $("comp-now");
-  if (l && r && l === r) now.replaceChildren("Both servers use ", el("strong", {}, l), ".");
-  else now.replaceChildren(
-    "lora-server: ", el("strong", {}, l || "unknown"), ", roc-server: ", el("strong", {}, r || "unknown"),
-    l && r ? ". They differ, so no punches reach MeOS." : ".");
+  now.replaceChildren("Current competition: ", el("strong", {}, l || r || "unknown"), ".");
 }
 
 $("comp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const value = new FormData(e.target).get("competition_id").trim();
-  if (!value || !confirm('Change the competition ID to "' + value + '" on lora-server and roc-server?')) return;
+  if (!value || !confirm('Change the competition ID to "' + value + '"?')) return;
   const msg = $("comp-msg");
   msg.className = "note"; msg.textContent = "Changing…";
   try {
     const r = await fetch("/api/competition", { method: "POST", body: new URLSearchParams({ competition_id: value }) });
     const res = r.headers.get("content-type") === "application/json" ? await r.json() : { lora: await r.text(), roc: null };
-    const failed = [["lora-server", res.lora], ["roc-server", res.roc]].filter(([, err]) => err);
+    const failed = [["The server", res.lora]].filter(([, err]) => err);
     msg.className = "note " + (failed.length ? "err" : "ok");
     msg.textContent = failed.length
       ? failed.map(([name, err]) => name + " didn't take it: " + err).join(". ")
-      : 'Changed to "' + value + '" on both servers.';
+      : 'Changed to "' + value + '".';
     if (!failed.length) e.target.reset();
   } catch (x) {
-    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+    msg.className = "note err"; msg.textContent = "Server not answering";
   }
   poll();
 });
 
 const when = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
-// Deletes one competition's punches on roc-server after the operator types its ID.
+// Deletes one competition's stored punches after the operator types its ID.
 async function clearStored(c, current) {
   const live = c.competition_id === current
     ? "\n\nMeOS uses this competition right now: it loses every punch it hasn't fetched yet." : "";
   const typed = prompt("Delete all " + c.punches + " punches of competition \"" + c.competition_id +
-    "\" on roc-server? This can't be undone." + live + "\n\nType the competition ID to confirm:");
+    "\"? This can't be undone." + live + "\n\nType the competition ID to confirm:");
   if (typed === null) return;
   const msg = $("stored-msg");
   try {
@@ -534,13 +514,13 @@ async function clearStored(c, current) {
     msg.className = "note " + (r.ok ? "ok" : "err");
     msg.textContent = r.ok ? "Deleted " + JSON.parse(text).deleted + " punches of \"" + c.competition_id + "\"." : text;
   } catch (x) {
-    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+    msg.className = "note err"; msg.textContent = "Server not answering";
   }
   poll();
 }
 
 function renderStored() {
-  if (!last.roc) return $("stored").replaceChildren(el("div", { class: "empty" }, "roc-server isn't answering."));
+  if (!last.roc) return $("stored").replaceChildren(el("div", { class: "empty" }, "No database."));
   const list = last.roc.competitions || [];
   if (!list.length) return $("stored").replaceChildren(el("div", { class: "empty" }, "No punches stored."));
   const current = last.roc.competition_id;
@@ -558,7 +538,7 @@ function renderStored() {
 function renderPunches() {
   const list = (last.roc && last.roc.recent_punches) || [];
   if (!last.roc) {
-    $("punches").replaceChildren(el("div", { class: "empty" }, "roc-server isn't answering."));
+    $("punches").replaceChildren(el("div", { class: "empty" }, "No database."));
     return;
   }
   if (list.length === 0) {

@@ -188,6 +188,10 @@ struct StatusView {
     /// The esp32-node build published for OTA updates, per board (null =
     /// none published for that board).
     firmware: std::collections::BTreeMap<&'static str, Option<FirmwareView>>,
+    /// What MeOS reads (null without a database).
+    meos: Option<crate::meos_web::MeosStatusView>,
+    /// The Monitor's warnings and alarms, alarms first.
+    problems: Vec<monitor_rules::rules::Problem>,
 }
 
 #[derive(Serialize)]
@@ -224,6 +228,10 @@ pub struct WebContext {
     pub competition_id: SharedCompetitionId,
     /// None when the daemon runs without a punch buffer (tests).
     pub store: Option<Arc<Store>>,
+    /// MeOS polls and the MeOS log (meos::activity).
+    pub activity: crate::meos::activity::SharedActivity,
+    /// Limits for the Monitor's problems.
+    pub thresholds: monitor_rules::rules::Thresholds,
     pub heartbeat_interval_secs: u64,
     pub settings: SharedSettings,
     /// Where this machine's CPU temperature is read (millidegrees °C), e.g.
@@ -251,6 +259,34 @@ fn secs_ago(t: SystemTime) -> u64 {
 /// notions of "reachable" needing to agree, at the cost of a sub-second
 /// HTTP round trip per dashboard load.
 fn build_status(ctx: &WebContext) -> StatusView {
+    let mut v = build_status_without_problems(ctx);
+    let lora = serde_json::to_value(&v).ok().and_then(|j| serde_json::from_value::<monitor_rules::status::LoraStatus>(j).ok());
+    let roc = v.meos.as_ref().and_then(|m| serde_json::to_value(m).ok())
+        .and_then(|j| serde_json::from_value::<monitor_rules::status::RocStatus>(j).ok());
+    if let Some(lora) = lora {
+        v.problems = monitor_rules::rules::problems(Ok(&lora), roc.as_ref().map(Ok), &ctx.thresholds);
+    }
+    v
+}
+
+/// Where punches came from, per node, for the MeOS page.
+fn punch_sources(state: &SharedState) -> Vec<crate::meos_web::SourceView> {
+    let guard = state.lock().unwrap();
+    let mut out: Vec<_> = guard
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.punch_count > 0)
+        .map(|(addr, n)| crate::meos_web::SourceView {
+            source: addr.to_string(),
+            last_seen_secs_ago: n.last_punch.map(secs_ago),
+            punch_count: n.punch_count,
+        })
+        .collect();
+    out.sort_by(|a, b| a.source.cmp(&b.source));
+    out
+}
+
+fn build_status_without_problems(ctx: &WebContext) -> StatusView {
     let WebContext { own_addr, state, radio_ready, competition_id, .. } = ctx;
     let own_addr = *own_addr;
     let guard = state.lock().unwrap();
@@ -316,6 +352,10 @@ fn build_status(ctx: &WebContext) -> StatusView {
     // One lock, taken before the struct literal: a guard created inside it
     // would live to the end of the statement and deadlock a second lock.
     let settings = ctx.settings.lock().unwrap().clone();
+    let meos = ctx.store.as_ref().map(|store| {
+        let cid = competition_id.lock().unwrap().clone();
+        crate::meos_web::build_meos_status(&ctx.activity, store, &cid, punch_sources(state))
+    });
     StatusView {
         own_addr,
         version: crate::version::VERSION,
@@ -341,7 +381,55 @@ fn build_status(ctx: &WebContext) -> StatusView {
                 (*board, meta.map(|m| FirmwareView { version: m.version }))
             })
             .collect(),
+        meos,
+        problems: Vec::new(),
     }
+}
+
+/// GET /api/status: what the competition monitor page reads — the same
+/// shape the separate dashboard service served.
+#[derive(Serialize)]
+struct ApiStatus {
+    version: &'static str,
+    lora: serde_json::Value,
+    roc: Option<serde_json::Value>,
+    problems: Vec<monitor_rules::rules::Problem>,
+    /// Unix seconds when this was built.
+    fetched_at: u64,
+}
+
+fn api_status(ctx: &WebContext) -> ApiStatus {
+    let mut v = build_status(ctx);
+    let problems = std::mem::take(&mut v.problems);
+    let roc = v.meos.as_ref().and_then(|m| serde_json::to_value(m).ok());
+    ApiStatus {
+        version: crate::version::VERSION,
+        lora: serde_json::to_value(&v).unwrap_or_default(),
+        roc,
+        problems,
+        fetched_at: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
+    }
+}
+
+fn json_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(body)
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap())
+}
+
+fn html_response(body: &'static str) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(body).with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap())
+}
+
+/// Saves and applies a new competition ID (both pages and the monitor).
+fn set_competition_id(ctx: &WebContext, id: &str) -> Result<(), String> {
+    if let Some(store) = &ctx.store {
+        store.set_setting(crate::settings::KEY_COMPETITION_ID, id).map_err(|e| format!("failed to save: {e}"))?;
+    }
+    *ctx.competition_id.lock().unwrap() = id.to_string();
+    ctx.activity.lock().unwrap().push_log(format!("competition ID changed to {id:?}"));
+    log::info!("competition id changed to {:?}", id);
+    Ok(())
 }
 
 /// Saves one operator setting, then applies it via `apply`, then sends the
@@ -369,6 +457,10 @@ fn redirect_home() -> Response<std::io::Cursor<Vec<u8>>> {
 /// The status page: static, renders itself from /status.json (no full-page
 /// refresh, so a half-typed form survives).
 const PAGE_HTML: &str = include_str!("page.html");
+/// What MeOS reads: punches, MeOS polls, stored competitions.
+const MEOS_PAGE_HTML: &str = include_str!("meos_page.html");
+/// The competition monitor: problems, nodes and MeOS at a glance.
+const MONITOR_PAGE_HTML: &str = include_str!("monitor_page.html");
 
 /// "HH:MM:SS" or "H:MM" -> seconds since midnight.
 pub(crate) fn parse_hms(s: &str) -> Option<u32> {
@@ -465,21 +557,39 @@ fn command_channel_down() -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string("daemon command loop is not running").with_status_code(503)
 }
 
-/// Spawns the browser-facing status page and API.
+/// Spawns the web server on one address.
 pub fn spawn_server(listen: String, ctx: WebContext) {
+    spawn_servers(listen, None, ctx);
+}
+
+/// Spawns the web server (pages, API, `/roc`, `/mip`, firmware) on `listen`
+/// and, when given, the same on `legacy` — the 0.4.x port that un-updated
+/// lora-tui and nodes in the field (their firmware update address) still
+/// use. A legacy port that can't be bound is logged, not fatal.
+pub fn spawn_servers(listen: String, legacy: Option<String>, ctx: WebContext) {
+    let ctx = Arc::new(ctx);
+    for addr in std::iter::once(listen).chain(legacy) {
+        let ctx = Arc::clone(&ctx);
+        std::thread::Builder::new()
+            .name(format!("web {addr}"))
+            .spawn(move || run_listener(addr, ctx))
+            .expect("failed to spawn web server thread");
+    }
+}
+
+fn run_listener(listen: String, ctx: Arc<WebContext>) {
     let cmd_tx = ctx.cmd_tx.clone();
     let competition_id = Arc::clone(&ctx.competition_id);
-    std::thread::Builder::new()
-        .name("web-server".into())
-        .spawn(move || {
+    {
+        {
             let server = match Server::http(&listen) {
                 Ok(s) => s,
                 Err(e) => {
-                    log::error!("web dashboard failed to bind {}: {}", listen, e);
+                    log::warn!("web server failed to bind {}: {}", listen, e);
                     return;
                 }
             };
-            log::info!("web dashboard listening on {}", listen);
+            log::info!("web server listening on {}", listen);
 
             for mut request in server.incoming_requests() {
                 let method = request.method().clone();
@@ -487,6 +597,48 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                 let path = url.split('?').next().unwrap_or("").to_string();
 
                 let response = match (&method, path.as_str()) {
+                    (Method::Get, "/health") => Response::from_string("ok"),
+                    (Method::Get, "/meos") => html_response(MEOS_PAGE_HTML),
+                    (Method::Get, "/monitor") => html_response(MONITOR_PAGE_HTML),
+                    (Method::Get, "/roc") => match &ctx.store {
+                        Some(store) => {
+                            let cid = competition_id.lock().unwrap().clone();
+                            crate::meos_web::handle_roc(&url, store, &ctx.activity, &cid)
+                        }
+                        None => Response::from_string("no database").with_status_code(503),
+                    },
+                    (Method::Get, "/mip") => match &ctx.store {
+                        Some(store) => {
+                            let cid = competition_id.lock().unwrap().clone();
+                            crate::meos_web::handle_mip(&request, &url, store, &ctx.activity, &cid)
+                        }
+                        None => Response::from_string("no database").with_status_code(503),
+                    },
+                    (Method::Post, "/clearcompetition" | "/api/competitions/clear") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        match &ctx.store {
+                            Some(store) => crate::meos_web::handle_clear_competition(&body, store, &ctx.activity),
+                            None => Response::from_string("no database").with_status_code(503),
+                        }
+                    }
+                    (Method::Get, "/api/status") => json_response(serde_json::to_string(&api_status(&ctx)).unwrap_or_else(|_| "{}".into())),
+                    // The monitor's "set competition": one program now, so
+                    // both of its old per-service results are null on success.
+                    (Method::Post, "/api/competition") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        let id = url_decode(form.get("competition_id").copied().unwrap_or("")).trim().to_string();
+                        if id.is_empty() {
+                            Response::from_string("missing/empty competition_id").with_status_code(400)
+                        } else {
+                            match set_competition_id(&ctx, &id) {
+                                Ok(()) => json_response(r#"{"lora":null,"roc":null}"#.to_string()),
+                                Err(e) => json_response(serde_json::json!({"lora": e, "roc": null}).to_string()).with_status_code(500),
+                            }
+                        }
+                    }
                     (Method::Get, "/status.json") => {
                         let v = build_status(&ctx);
                         let body = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string());
@@ -536,7 +688,7 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         }
                     }
                     // The node sets its SI master's clock (`SETTIME`).
-                    (Method::Post, "/settime") => {
+                    (Method::Post, "/settime" | "/api/settime") => {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
                         let form = parse_form(&body);
@@ -580,19 +732,13 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                         let form = parse_form(&body);
                         let id = url_decode(form.get("competition_id").copied().unwrap_or("")).trim().to_string();
                         match Some(id).filter(|s| !s.is_empty()) {
-                            Some(id) => {
-                                // Saved so a restart keeps it (see
-                                // settings::initial_competition_id).
-                                if let Some(buffer) = &ctx.store {
-                                    if let Err(e) = buffer.set_setting(crate::settings::KEY_COMPETITION_ID, &id) {
-                                        log::error!("competition id applied but not saved: {e}");
-                                    }
+                            Some(id) => match set_competition_id(&ctx, &id) {
+                                Ok(()) => {
+                                    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+                                    Response::from_string("<html><body>Saved. <a href=\"/\">Back</a></body></html>").with_header(header)
                                 }
-                                *competition_id.lock().unwrap() = id.clone();
-                                log::info!("competition id changed to {:?}", id);
-                                let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
-                                Response::from_string("<html><body>Saved. <a href=\"/\">Back</a></body></html>").with_header(header)
-                            }
+                                Err(e) => Response::from_string(e).with_status_code(500),
+                            },
                             None => Response::from_string("missing/empty competition_id").with_status_code(400),
                         }
                     }
@@ -798,11 +944,11 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                 };
 
                 if let Err(e) = request.respond(response) {
-                    log::warn!("failed to respond to web dashboard request: {}", e);
+                    log::warn!("failed to respond to web request: {}", e);
                 }
             }
-        })
-        .expect("failed to spawn web dashboard thread");
+        }
+    }
 }
 
 /// A WebContext with no punch buffer and competition ID "evt-1", for tests
@@ -816,6 +962,8 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         cmd_tx,
         competition_id: Arc::new(std::sync::Mutex::new("evt-1".to_string())),
         store: None,
+        activity: crate::meos::activity::new_shared(),
+        thresholds: Default::default(),
         heartbeat_interval_secs: 60,
         settings: Default::default(),
         thermal_path: None,
@@ -998,7 +1146,7 @@ mod tests {
 
     #[test]
     fn page_is_static_and_does_not_meta_refresh() {
-        assert!(PAGE_HTML.contains("<title>lora-server</title>"));
+        assert!(PAGE_HTML.contains("<title>LoRa Online Control — Radio</title>"));
         assert!(!PAGE_HTML.contains("http-equiv=\"refresh\""));
         assert!(PAGE_HTML.contains("/status.json"));
     }
@@ -1058,6 +1206,118 @@ mod tests {
             std::fs::write(dir.join(crate::firmware::version_file("proto")), format!("0.4.0+a1b2c3d4 5 {FW_SHA} proto\n")).unwrap();
         }
         dir
+    }
+
+    /// A test server with a store holding one punch of competition "evt-1".
+    fn serve_with_punch() -> (String, Arc<Store>) {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        store.record(1234, 31, 36000, "10", "evt-1").unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        std::mem::forget(_cmd_rx);
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.store = Some(Arc::clone(&store));
+        (serve(ctx), store)
+    }
+
+    #[test]
+    fn roc_and_mip_match_roc_server() {
+        let (base, store) = serve_with_punch();
+        let punches = store.since(0, "evt-1").unwrap();
+        let roc = ureq::get(&format!("{base}/roc?unitId=evt-1&lastId=0")).call().unwrap().into_string().unwrap();
+        assert_eq!(roc, crate::meos::roc::render_roc_text(&punches, &store.today().unwrap()));
+        let mip = ureq::get(&format!("{base}/mip?lastid=0")).set("competition", "evt-1").call().unwrap().into_string().unwrap();
+        assert_eq!(mip, crate::meos::mip::render_mip_xml(punches[0].id, &punches));
+    }
+
+    #[test]
+    fn roc_rejects_other_competition_id() {
+        let (base, _store) = serve_with_punch();
+        assert!(matches!(ureq::get(&format!("{base}/roc?unitId=other&lastId=0")).call(), Err(ureq::Error::Status(403, _))));
+        assert!(matches!(ureq::get(&format!("{base}/mip?lastid=0")).call(), Err(ureq::Error::Status(403, _))));
+        let v: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["meos"]["meos"]["last_rejected_competition_id"], "");
+    }
+
+    #[test]
+    fn pages_and_nav() {
+        let (base, _store) = serve_with_punch();
+        for page in ["/", "/meos", "/monitor"] {
+            let html = ureq::get(&format!("{base}{page}")).call().unwrap().into_string().unwrap();
+            for link in ["href=\"/\"", "href=\"/meos\"", "href=\"/monitor\""] {
+                assert!(html.contains(link), "{page} lacks {link}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_has_meos_and_problems() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().started = SystemTime::now() - Duration::from_secs(400);
+        let mut ctx = test_ctx(Arc::clone(&state), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.store = Some(Arc::new(Store::open(":memory:").unwrap()));
+        ctx.settings.lock().unwrap().expected_nodes = vec![11];
+        let base = serve(ctx);
+        let v: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["problems"][0]["level"], "alarm");
+        assert_eq!(v["problems"][0]["key"], "node:11");
+        assert!(v["meos"]["store"].is_object(), "{v}");
+        assert!(v.get("roc_reachable").is_none() && v.get("push").is_none());
+        let api: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/status")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(api["problems"], v["problems"]);
+        assert_eq!(api["roc"]["competition_id"], "evt-1");
+        assert_eq!(api["lora"]["own_addr"], 10);
+    }
+
+    #[test]
+    fn set_competition_id_once() {
+        let (base, store) = serve_with_punch();
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let r = agent.post(&format!("{base}/setcompetitionid")).send_form(&[("competition_id", "spring cup")]);
+        assert!(matches!(r, Ok(_) | Err(ureq::Error::Status(303, _))));
+        assert_eq!(store.get_setting("competition_id").unwrap().as_deref(), Some("spring cup"));
+        let v: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["competition_id"], "spring cup");
+        assert_eq!(v["meos"]["competition_id"], "spring cup");
+        assert!(ureq::get(&format!("{base}/roc?unitId=spring%20cup&lastId=0")).call().is_ok());
+        let api = ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "autumn")]).unwrap();
+        assert_eq!(api.into_string().unwrap(), r#"{"lora":null,"roc":null}"#);
+        assert_eq!(store.get_setting("competition_id").unwrap().as_deref(), Some("autumn"));
+    }
+
+    #[test]
+    fn clearcompetition_requires_typed_confirmation() {
+        let (base, store) = serve_with_punch();
+        assert!(matches!(
+            ureq::post(&format!("{base}/clearcompetition")).send_form(&[("competition_id", "evt-1"), ("confirm", "evt")]),
+            Err(ureq::Error::Status(400, _))
+        ));
+        let r = ureq::post(&format!("{base}/api/competitions/clear")).send_form(&[("competition_id", "evt-1"), ("confirm", "evt-1")]).unwrap();
+        assert_eq!(r.into_string().unwrap(), r#"{"deleted": 1}"#);
+        assert!(store.since(0, "evt-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_listener_serves_the_same() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let (main, legacy) = (free_listen_addr(), free_listen_addr());
+        spawn_servers(main.clone(), Some(legacy.clone()), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        wait_up(&main);
+        wait_up(&legacy);
+        let get = |l: &str| ureq::get(&format!("http://{l}/health")).call().unwrap().into_string().unwrap();
+        assert_eq!(get(&main), "ok");
+        assert_eq!(get(&legacy), "ok");
+    }
+
+    #[test]
+    fn legacy_listener_busy_is_not_fatal() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = busy.local_addr().unwrap().to_string();
+        let main = free_listen_addr();
+        spawn_servers(main.clone(), Some(busy_addr), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        wait_up(&main);
+        drop(busy);
     }
 
     fn serve(ctx: WebContext) -> String {

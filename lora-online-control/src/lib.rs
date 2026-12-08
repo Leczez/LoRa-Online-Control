@@ -4,6 +4,7 @@ pub mod backend;
 pub mod daemon_state;
 pub mod firmware;
 pub mod meos;
+pub mod meos_web;
 pub mod protocol;
 pub mod settings;
 pub mod sportident;

@@ -71,11 +71,17 @@ pub struct Args {
     #[arg(long, env = "LORA_HEARTBEAT_INTERVAL", default_value_t = 60)]
     pub heartbeat_interval: u64,
 
-    /// Address:port for the browser-facing status dashboard (node health,
-    /// packet log, send-a-test-punch form) — separate from --health-listen,
-    /// which is deliberately minimal/machine-readable only.
-    #[arg(long, env = "LORA_WEB_LISTEN", default_value = "0.0.0.0:8082")]
-    pub web_listen: String,
+    /// Address:port of the web server: the Radio, MeOS and Monitor pages,
+    /// their API, /roc and /mip for MeOS, and node firmware updates. 8080
+    /// is the port MeOS used for roc-server.
+    #[arg(long, env = "LORA_LISTEN", default_value = "0.0.0.0:8080")]
+    pub listen: String,
+
+    /// The same web server on the 0.4.x lora-server port too, for lora-tui
+    /// and nodes not updated yet (their firmware update address is built
+    /// in with :8082). Empty = off.
+    #[arg(long, env = "LORA_LEGACY_LISTEN", default_value = "0.0.0.0:8082")]
+    pub legacy_listen: String,
 
     /// The database (SQLite): every punch, where MeOS reads it, and the
     /// settings saved from the pages.
@@ -109,6 +115,64 @@ pub struct Args {
 
     /// Where the esp32-node firmware build for OTA updates is published
     /// (esp32-node.bin + esp32-node.version, put there by deploy.py).
-    #[arg(long, env = "LORA_FIRMWARE_DIR", default_value = "/var/lib/lora-server/firmware")]
+    #[arg(long, env = "LORA_FIRMWARE_DIR", default_value = "/var/lib/lora-online-control/firmware")]
     pub firmware_dir: String,
+
+    #[command(flatten)]
+    pub monitor: MonitorArgs,
+}
+
+/// Limits for the Monitor's warnings and alarms (monitor_rules::rules).
+#[derive(clap::Args, Debug, Clone)]
+pub struct MonitorArgs {
+    #[arg(long, env = "LORA_MONITOR_NODE_WARN_SECS", default_value_t = 150)]
+    pub node_warn_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_NODE_ALARM_SECS", default_value_t = 300)]
+    pub node_alarm_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_NEVER_HEARD_GRACE_SECS", default_value_t = 300)]
+    pub never_heard_grace_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_MEOS_POLL_WARN_SECS", default_value_t = 45)]
+    pub meos_poll_warn_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_MEOS_POLL_ALARM_SECS", default_value_t = 120)]
+    pub meos_poll_alarm_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_REJECT_WINDOW_SECS", default_value_t = 120)]
+    pub reject_window_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_UNFETCHED_WARN_SECS", default_value_t = 30)]
+    pub unfetched_warn_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_UNFETCHED_ALARM_SECS", default_value_t = 90)]
+    pub unfetched_alarm_secs: u64,
+    #[arg(long, env = "LORA_MONITOR_BASE_TEMP_WARN_C", default_value_t = 75.0)]
+    pub base_temp_warn_c: f64,
+    #[arg(long, env = "LORA_MONITOR_BASE_TEMP_ALARM_C", default_value_t = 82.0)]
+    pub base_temp_alarm_c: f64,
+    #[arg(long, env = "LORA_MONITOR_CHIP_TEMP_WARN_C", default_value_t = 70)]
+    pub chip_temp_warn_c: i64,
+    #[arg(long, env = "LORA_MONITOR_CHIP_TEMP_ALARM_C", default_value_t = 80)]
+    pub chip_temp_alarm_c: i64,
+    #[arg(long, env = "LORA_MONITOR_BATTERY_TEMP_WARN_C", default_value_t = 45)]
+    pub battery_temp_warn_c: i64,
+    #[arg(long, env = "LORA_MONITOR_BATTERY_TEMP_ALARM_C", default_value_t = 55)]
+    pub battery_temp_alarm_c: i64,
+}
+
+impl MonitorArgs {
+    pub fn thresholds(&self) -> monitor_rules::rules::Thresholds {
+        monitor_rules::rules::Thresholds {
+            node_warn: self.node_warn_secs,
+            node_alarm: self.node_alarm_secs,
+            never_heard_grace: self.never_heard_grace_secs,
+            meos_poll_warn: self.meos_poll_warn_secs,
+            meos_poll_alarm: self.meos_poll_alarm_secs,
+            reject_window: self.reject_window_secs,
+            unfetched_warn: self.unfetched_warn_secs,
+            unfetched_alarm: self.unfetched_alarm_secs,
+            base_temp_warn: self.base_temp_warn_c,
+            base_temp_alarm: self.base_temp_alarm_c,
+            chip_temp_warn: self.chip_temp_warn_c,
+            chip_temp_alarm: self.chip_temp_alarm_c,
+            battery_temp_warn: self.battery_temp_warn_c,
+            battery_temp_alarm: self.battery_temp_alarm_c,
+            ..Default::default()
+        }
+    }
 }

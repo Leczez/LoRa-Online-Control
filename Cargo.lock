@@ -337,21 +337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dashboard"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "log",
- "monitor-rules",
- "serde",
- "serde_json",
- "tiny_http",
- "ureq",
-]
-
-[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1237,21 +1222,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "roc-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "log",
- "rusqlite",
- "serde",
- "serde_json",
- "tiny_http",
- "ureq",
 ]
 
 [[package]]

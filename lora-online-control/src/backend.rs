@@ -314,8 +314,9 @@ fn run_spi(args: Args) -> Result<()> {
     let settings: crate::settings::SharedSettings = Arc::new(Mutex::new(crate::settings::load(
         &store, &args.expected_nodes, args.test_card_id, args.power,
     )));
-    crate::web::spawn_server(
-        args.web_listen.clone(),
+    crate::web::spawn_servers(
+        args.listen.clone(),
+        Some(args.legacy_listen.clone()).filter(|l| !l.trim().is_empty()),
         crate::web::WebContext {
             own_addr: args.addr,
             state: Arc::clone(&state),
@@ -323,6 +324,8 @@ fn run_spi(args: Args) -> Result<()> {
             cmd_tx,
             competition_id: Arc::clone(&competition_id),
             store: Some(Arc::clone(&store)),
+            activity: crate::meos::activity::new_shared(),
+            thresholds: args.monitor.thresholds(),
             heartbeat_interval_secs: args.heartbeat_interval,
             settings: Arc::clone(&settings),
             thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
