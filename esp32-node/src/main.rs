@@ -151,7 +151,10 @@ struct PendingPunch {
 #[cfg_attr(feature = "debug-console", allow(dead_code))]
 fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<AtomicBool>, si_clock_link: SiClockLink) {
     let SiClockLink { settime_rx, result_tx, offset_s } = si_clock_link;
-    let store_offset = move |o: Option<i32>| offset_s.store(o.unwrap_or(SI_OFFSET_UNKNOWN), Ordering::SeqCst);
+    let store_offset = {
+        let offset_s = Arc::clone(&offset_s);
+        move |o: Option<i32>| offset_s.store(o.unwrap_or(SI_OFFSET_UNKNOWN), Ordering::SeqCst)
+    };
     std::thread::Builder::new()
         .name("si-reader".into())
         .spawn(move || loop {
@@ -166,9 +169,17 @@ fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<A
             si_present.store(true, Ordering::SeqCst);
             log::info!("SI master connected");
             let mut si_reader = sportident::SiReader::new(transport);
-            store_offset(measure_si_offset(&mut si_reader));
+            // Read the master's clock as soon as the node's clock is synced
+            // (usually a beacon after the master connected), then retried
+            // while unknown — see si_clock::should_measure.
+            let mut last_measure: Option<Instant> = None;
 
             loop {
+                let known = offset_s.load(Ordering::SeqCst) != SI_OFFSET_UNKNOWN;
+                if si_clock::should_measure(known, clock::synced(), last_measure.map(|t| t.elapsed().as_secs())) {
+                    last_measure = Some(Instant::now());
+                    store_offset(measure_si_offset(&mut si_reader));
+                }
                 if si_reader.transport().is_disconnected() {
                     log::warn!("SI master disconnected — will reconnect");
                     si_present.store(false, Ordering::SeqCst);

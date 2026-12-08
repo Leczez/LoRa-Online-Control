@@ -15,12 +15,16 @@ carries its clock and time zone. A node sets its own clock from the first
 beacon it hears after boot and keeps it in step with every later one. Until
 then it is **not synced**: it reports no master offset and refuses to set a
 master. So the base's clock must be right — the lora-server page shows it
-("Clock" under Status); the Pi gets it from NTP over Wi-Fi.
+with its time zone ("Clock" under Status, flagged if the zone differs from
+your browser's); the Pi gets its time from NTP over Wi-Fi and its zone from
+the host (`/etc/localtime`, mounted into the container).
 
 ## The warning
 
-The node reads the master's clock when the master connects (GET TIME) and
-checks it against every punch the master sends. When it's more than
+The node reads the master's clock (GET TIME) as soon as both a master is
+connected and its own clock is synced — usually within a beacon interval of
+power-on — retries every minute while it gets no answer, and checks it
+against every punch the master sends. When it's more than
 **2 minutes** off you see:
 
 - competition monitor and lora-tui: "Node 10: SI master clock off by +3 h
@@ -58,3 +62,6 @@ the start.
    again.
 4. Punch the master with a card: the punch time on the base matches the wall
    clock.
+5. The field case: set the master wrong again, power the node off, plug the
+   master in, power the node on. The warning must appear within about a
+   minute (one beacon interval), without any punch.

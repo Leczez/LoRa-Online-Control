@@ -235,6 +235,9 @@ pub struct SiReader<T: Read + Write> {
     deferred: std::collections::VecDeque<ParsedPacket>,
     /// The 12-hour time (s) of the last autosend punch, for the SI clock check.
     last_autosend_12h: Option<u32>,
+    /// Deferred punches stamped before a SET TIME: they don't count for the
+    /// clock check (they'd bring the old offset back).
+    stale_deferred_punches: usize,
 }
 
 impl<T: Read + Write> SiReader<T> {
@@ -251,6 +254,7 @@ impl<T: Read + Write> SiReader<T> {
             next_backup_offset: None, recovery_pending: false,
             deferred: std::collections::VecDeque::new(),
             last_autosend_12h: None,
+            stale_deferred_punches: 0,
         };
         reader.log_protocol_config();
         reader
@@ -296,7 +300,9 @@ impl<T: Read + Write> SiReader<T> {
 
     /// Sets the master's clock (SET TIME) to `t` (si_clock::si_time_bytes).
     pub fn set_time(&mut self, t: &[u8; TIME_LEN]) -> anyhow::Result<()> {
-        self.time_exchange(C_SET_TIME, t).map(|_| ())
+        self.time_exchange(C_SET_TIME, t)?;
+        self.stale_deferred_punches = self.deferred.iter().filter(|p| matches!(p, ParsedPacket::Punch { .. })).count();
+        Ok(())
     }
 
     /// Sends a time command and waits for the time reply; anything else that
@@ -441,7 +447,9 @@ impl<T: Read + Write> SiReader<T> {
             Err(e) => return Err(e.into()),
         }
 
-        while let Some(pkt) = self.deferred.pop_front().or_else(|| self.try_parse_packet()) {
+        loop {
+            let from_deferred = !self.deferred.is_empty();
+            let Some(pkt) = self.deferred.pop_front().or_else(|| self.try_parse_packet()) else { break };
             match pkt {
                 ParsedPacket::CardInserted { card_type, series, card_id } => {
                     self.pending = Some((card_type, series, card_id));
@@ -465,7 +473,11 @@ impl<T: Read + Write> SiReader<T> {
                 }
                 ParsedPacket::Punch { control, data } => {
                     self.track_backup_offset(&data);
-                    if let Some(t) = data.get(PUNCH_TIME_OFFSET..PUNCH_TIME_OFFSET + 2) {
+                    let stale = from_deferred && self.stale_deferred_punches > 0;
+                    if stale {
+                        self.stale_deferred_punches -= 1;
+                    }
+                    if let Some(t) = data.get(PUNCH_TIME_OFFSET..PUNCH_TIME_OFFSET + 2).filter(|_| !stale) {
                         self.last_autosend_12h = Some(u16::from_be_bytes([t[0], t[1]]) as u32 % 43_200);
                     }
                     if let Some(readout) = parse_punch(control, &data, now_seconds_of_day()) {
@@ -749,6 +761,17 @@ mod tests {
         assert!(matches!(r.read_event().unwrap(), Some(SiEvent::CardReadout(_))));
         assert_eq!(r.take_autosend_time_12h(), Some(0x7F85));
         assert_eq!(r.take_autosend_time_12h(), None, "taken once");
+    }
+
+    #[test]
+    fn punch_held_back_during_set_time_does_not_count_for_the_clock() {
+        // Stamped by the master's old clock while SET TIME was under way.
+        let mut reply = frame(C_TRANS_REC, 31, &[0, 1, 2, 3, 0x01, 0x7F, 0x85, 0, 0, 0, 0]);
+        reply.extend(frame(C_SET_TIME, 10, &MIDNIGHT));
+        let mut r = SiReader::new(FakeMaster::new(&[(C_SET_TIME, reply)]));
+        r.set_time(&MIDNIGHT).unwrap();
+        assert!(matches!(r.read_event().unwrap(), Some(SiEvent::CardReadout(_))), "the punch itself is kept");
+        assert_eq!(r.take_autosend_time_12h(), None);
     }
 
     #[test]

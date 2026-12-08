@@ -11,6 +11,17 @@ pub fn out_of_sync(offset_s: i32) -> bool {
     offset_s.abs() > WARN_OFFSET_S
 }
 
+/// While the master's offset is unknown, GET TIME is retried this often (s).
+pub const MEASURE_RETRY_S: u64 = 60;
+
+/// Whether the SI thread should read the master's clock now: once the
+/// node's clock is synced and the offset isn't known yet — the master
+/// usually connects before the first beacon — then every MEASURE_RETRY_S
+/// while it stays unknown (e.g. a master that doesn't answer GET TIME).
+pub fn should_measure(offset_known: bool, synced: bool, secs_since_last_try: Option<u64>) -> bool {
+    synced && !offset_known && secs_since_last_try.is_none_or(|s| s >= MEASURE_RETRY_S)
+}
+
 /// For the heartbeat's i16 field.
 pub fn clamp_i16(v: i32) -> i16 {
     v.clamp(-(i16::MAX as i32), i16::MAX as i32) as i16
@@ -117,6 +128,15 @@ mod tests {
         assert_eq!(offset_12h_s(43_198, 43_203), -5, "master 11:59:58 (12-h), node 12:00:03");
         assert_eq!(offset_12h_s(3, 43_198 + 43_200), 5, "node 23:59:58, master 00:00:03 (12-h)");
         assert_eq!(offset_12h_s(100, 100 + 43_200), 0, "PM punch vs PM node");
+    }
+
+    #[test]
+    fn measure_once_synced_and_retry_while_unknown() {
+        assert!(!should_measure(false, false, None), "never before the clock is synced");
+        assert!(should_measure(false, true, None), "as soon as it syncs (master was connected earlier)");
+        assert!(!should_measure(false, true, Some(30)));
+        assert!(should_measure(false, true, Some(MEASURE_RETRY_S)));
+        assert!(!should_measure(true, true, Some(10_000)), "known: punches keep it current");
     }
 
     #[test]
