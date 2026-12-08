@@ -69,6 +69,9 @@ pub enum Setting {
     /// `VERSION` confirms success. Wire: `update=1` / `update=force`. See
     /// docs/superpowers/specs/2026-12-05-ota-updates-design.md.
     Update { force: bool },
+    /// Set the node's SI master clock from the node's (beacon-synced) clock;
+    /// the node acks, then reports `SICLOCK`. Wire: `siclock=1`.
+    SetSiClock,
 }
 
 impl Setting {
@@ -87,6 +90,7 @@ impl Setting {
             Setting::TestPunch { card_id, station, time_s } => format!("testpunch={}/{}/{}", card_id, station, time_s),
             Setting::Reboot => "reboot=1".to_string(),
             Setting::Update { force } => format!("update={}", if *force { "force" } else { "1" }),
+            Setting::SetSiClock => "siclock=1".to_string(),
         }
     }
 
@@ -108,6 +112,7 @@ impl Setting {
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
             "reboot" => (val == "1").then_some(Setting::Reboot),
+            "siclock" => (val == "1").then_some(Setting::SetSiClock),
             "update" => match val {
                 "1" => Some(Setting::Update { force: false }),
                 "force" => Some(Setting::Update { force: true }),
@@ -187,9 +192,22 @@ pub enum Frame {
     /// Uplink: how a firmware update (`Setting::Update`) is going on node
     /// `origin`. Wire: `OTA <origin> <state> [detail]`.
     Ota { origin: u16, progress: OtaProgress },
-    /// Broadcast by a base station every `LORA_BEACON_INTERVAL` s so nodes
-    /// know they can hear it (and how strongly). Wire: `BEACON <origin>`.
-    Beacon { origin: u16 },
+    /// Uplink: the result of `siclock=1`: `SICLOCK <origin> ok <offset_s>`
+    /// (the master's offset after setting) or `notsynced|nomaster|failed`.
+    SiClockReport { origin: u16, result: SiClockResult },
+}
+
+/// What a node reports after being told to set its SI master's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiClockResult {
+    /// Set and verified; the master's remaining offset in seconds.
+    Ok(i32),
+    /// The node hasn't synced its own clock from a beacon yet.
+    NotSynced,
+    /// No SI master connected.
+    NoMaster,
+    /// The master didn't take the time (or didn't answer).
+    Failed,
 }
 
 /// Progress of a node's firmware update, as carried by `Frame::Ota`.
@@ -324,7 +342,12 @@ impl Frame {
             ),
             Frame::Ping { seq, path, rssis } => format!("PING {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
             Frame::Pong { seq, path, rssis } => format!("PONG {} {} {}", seq, encode_path(path), encode_rssis(rssis)),
-            Frame::Beacon { origin } => format!("BEACON {}", origin),
+            Frame::SiClockReport { origin, result } => match result {
+                SiClockResult::Ok(offset) => format!("SICLOCK {} ok {}", origin, offset),
+                SiClockResult::NotSynced => format!("SICLOCK {} notsynced", origin),
+                SiClockResult::NoMaster => format!("SICLOCK {} nomaster", origin),
+                SiClockResult::Failed => format!("SICLOCK {} failed", origin),
+            },
             Frame::Ota { origin, progress } => match progress {
                 OtaProgress::Checking => format!("OTA {} checking", origin),
                 OtaProgress::UpToDate(v) => format!("OTA {} uptodate {}", origin, v),
@@ -412,8 +435,17 @@ impl Frame {
             let (seq, path, rssis) = parse_ping_parts(rest)?;
             return Some(Frame::Pong { seq, path, rssis });
         }
-        if let Some(rest) = s.strip_prefix("BEACON ") {
-            return rest.parse().ok().map(|origin| Frame::Beacon { origin });
+        if let Some(rest) = s.strip_prefix("SICLOCK ") {
+            let words: Vec<&str> = rest.split(' ').collect();
+            let origin: u16 = words.first()?.parse().ok()?;
+            let result = match words[1..] {
+                ["ok", offset] => SiClockResult::Ok(offset.parse().ok()?),
+                ["notsynced"] => SiClockResult::NotSynced,
+                ["nomaster"] => SiClockResult::NoMaster,
+                ["failed"] => SiClockResult::Failed,
+                _ => return None,
+            };
+            return Some(Frame::SiClockReport { origin, result });
         }
         if let Some(rest) = s.strip_prefix("OTA ") {
             let words: Vec<&str> = rest.split(' ').collect();
@@ -432,6 +464,27 @@ impl Frame {
             return Some(Frame::ConfigAck { target });
         }
         None
+    }
+}
+
+// Wire tag byte for the binary beacon — next to PUNCH 0x01, PACK 0x02, HB 0x03.
+pub const TAG_BEACON: u8 = 0x04;
+
+/// The base station's beacon: `[0x04][unix_s: u32 BE][utc_offset: i8 in
+/// 15-minute units]`. Nodes count it as hearing the base and set their clock
+/// from it (docs/superpowers/specs/2026-12-08-si-master-clock-sync-design.md).
+/// Binary so it takes no longer on air than the old text `BEACON <origin>`.
+pub fn encode_beacon(unix_s: u32, utc_offset_quarters: i8) -> Vec<u8> {
+    let mut b = vec![TAG_BEACON];
+    b.extend_from_slice(&unix_s.to_be_bytes());
+    b.push(utc_offset_quarters as u8);
+    b
+}
+
+pub fn parse_beacon(bytes: &[u8]) -> Option<(u32, i8)> {
+    match bytes {
+        [TAG_BEACON, a, b, c, d, offset] => Some((u32::from_be_bytes([*a, *b, *c, *d]), *offset as i8)),
+        _ => None,
     }
 }
 
@@ -539,10 +592,42 @@ mod tests {
     }
 
     #[test]
-    fn beacon_roundtrip() {
-        assert_eq!(Frame::parse("BEACON 1"), Some(Frame::Beacon { origin: 1 }));
-        assert_eq!(Frame::Beacon { origin: 1 }.encode(), "BEACON 1");
-        for bad in ["BEACON", "BEACON x", "BEACON 1 2"] {
+    fn beacon_binary_roundtrip() {
+        let b = encode_beacon(1_765_219_445, 4);
+        assert_eq!(b, [0x04, 0x69, 0x37, 0x1C, 0x75, 0x04]);
+        assert_eq!(parse_beacon(&b), Some((1_765_219_445, 4)));
+        assert_eq!(parse_beacon(&encode_beacon(0, -20)), Some((0, -20)));
+        assert_eq!(parse_beacon(&b[..5]), None);
+        assert_eq!(parse_beacon(&[0x03, 0x69, 0x37, 0x1C, 0x75, 0x04]), None);
+    }
+
+    #[test]
+    fn binary_beacon_is_not_a_text_frame() {
+        let b = encode_beacon(1_765_219_445, 4);
+        assert_eq!(Frame::parse(&String::from_utf8_lossy(&b)), None);
+        assert_eq!(Frame::parse("BEACON 1"), None, "the text beacon is gone");
+    }
+
+    #[test]
+    fn siclock_setting_roundtrip() {
+        assert_eq!(Setting::parse("siclock=1"), Some(Setting::SetSiClock));
+        assert_eq!(Setting::SetSiClock.encode(), "siclock=1");
+        assert_eq!(Setting::parse("siclock=0"), None);
+    }
+
+    #[test]
+    fn siclock_reports_roundtrip() {
+        for (wire, result) in [
+            ("SICLOCK 10 ok -3", SiClockResult::Ok(-3)),
+            ("SICLOCK 10 notsynced", SiClockResult::NotSynced),
+            ("SICLOCK 10 nomaster", SiClockResult::NoMaster),
+            ("SICLOCK 10 failed", SiClockResult::Failed),
+        ] {
+            let f = Frame::SiClockReport { origin: 10, result };
+            assert_eq!(Frame::parse(wire), Some(f.clone()), "{wire}");
+            assert_eq!(f.encode(), wire);
+        }
+        for bad in ["SICLOCK 10 ok x", "SICLOCK 10 ok", "SICLOCK 10 dancing", "SICLOCK x failed", "SICLOCK 10 failed now"] {
             assert_eq!(Frame::parse(bad), None, "{bad}");
         }
     }

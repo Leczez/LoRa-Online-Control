@@ -485,6 +485,7 @@ const HB_FLAG_SI_CONNECTED: u8 = 0b100;
 /// means the real type is in the next byte (room beyond 14 types).
 const HB_FIELD_CHIP_TEMP: u8 = 1; // i8, °C
 const HB_FIELD_BATTERY_TEMP: u8 = 2; // i8, °C
+const HB_FIELD_SI_CLOCK_OFFSET: u8 = 3; // i16 BE, seconds
 const HB_FIELD_EXTENDED: u8 = 15;
 
 /// A parsed heartbeat payload — see `parse_heartbeat`'s doc comment for the
@@ -503,6 +504,9 @@ struct Heartbeat {
     chip_temp_c: Option<i8>,
     /// The battery's temperature in °C (sensor on the power module).
     battery_temp_c: Option<i8>,
+    /// How far the node's SI master clock is off its (synced) clock, in
+    /// seconds; only sent while known.
+    si_clock_offset_s: Option<i16>,
 }
 
 /// A node's heartbeat: the 5 base bytes plus a field per known temperature.
@@ -564,7 +568,7 @@ fn parse_heartbeat(bytes: &[u8]) -> Option<Heartbeat> {
     let battery = (flags & HB_FLAG_BATTERY_VALID != 0)
         .then(|| (bytes[2], u16::from_be_bytes([bytes[3], bytes[4]])));
     let si_present = (flags & HB_FLAG_SI_KNOWN != 0).then_some(flags & HB_FLAG_SI_CONNECTED != 0);
-    let mut hb = Heartbeat { battery, si_present, chip_temp_c: None, battery_temp_c: None };
+    let mut hb = Heartbeat { battery, si_present, chip_temp_c: None, battery_temp_c: None, si_clock_offset_s: None };
     let mut rest = &bytes[HB_LEN..];
     while let Some((&header, after)) = rest.split_first() {
         let (mut field, len) = (header >> 4, (header & 0x0F) as usize);
@@ -578,6 +582,7 @@ fn parse_heartbeat(bytes: &[u8]) -> Option<Heartbeat> {
         match (field, value) {
             (HB_FIELD_CHIP_TEMP, [t]) => hb.chip_temp_c = Some(*t as i8),
             (HB_FIELD_BATTERY_TEMP, [t]) => hb.battery_temp_c = Some(*t as i8),
+            (HB_FIELD_SI_CLOCK_OFFSET, [hi, lo]) => hb.si_clock_offset_s = Some(i16::from_be_bytes([*hi, *lo])),
             _ => {} // unknown type, or an unexpected length: skip it
         }
         rest = &after[len..];
@@ -606,6 +611,14 @@ pub(crate) fn describe_payload(bytes: &[u8]) -> String {
     if let Some((node, card_id)) = crate::protocol::parse_punch_ack(bytes) {
         return format!("PACK node={} card={}", node, card_id);
     }
+    if let Some((unix_s, quarters)) = crate::protocol::parse_beacon(bytes) {
+        let offset = chrono::FixedOffset::east_opt(quarters as i32 * 900).unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+        let local = chrono::DateTime::from_timestamp(unix_s as i64, 0).map(|t| t.with_timezone(&offset));
+        return match local {
+            Some(t) => format!("BEACON {}", t.format("%Y-%m-%d %H:%M:%S %:z")),
+            None => "BEACON (bad time)".to_string(),
+        };
+    }
     if let Some(hb) = parse_heartbeat(bytes) {
         let battery = hb.battery
             .map(|(pct, mv)| format!("{}% {}mV", pct, mv))
@@ -619,7 +632,8 @@ pub(crate) fn describe_payload(bytes: &[u8]) -> String {
             .iter()
             .filter_map(|(what, t)| t.map(|t| format!(", {what} {t} °C")))
             .collect();
-        return format!("HB {}{}{}", battery, si, temps);
+        let si_clock = hb.si_clock_offset_s.map(|o| format!(", SI clock {o} s")).unwrap_or_default();
+        return format!("HB {}{}{}{}", battery, si, temps, si_clock);
     }
     // Not one of the three binary shapes — most likely one of the plain-text
     // control frames (CMD/ACK/VQUERY/VERSION/CACK), which are valid UTF-8 by
@@ -1056,7 +1070,17 @@ fn run_daemon_loop(
         if let Some(period) = beacon_period {
             if last_beacon.elapsed() >= period {
                 last_beacon = Instant::now();
-                send_text_frame(radio.as_mut(), &state, 0xFFFF, &Frame::Beacon { origin: own_addr }.encode());
+                // Time and UTC offset of this base station, for the nodes'
+                // clocks (docs/superpowers/specs/2026-12-08-si-master-clock-sync-design.md).
+                let now = chrono::Local::now();
+                let beacon = crate::protocol::encode_beacon(
+                    now.timestamp().clamp(0, u32::MAX as i64) as u32,
+                    (now.offset().local_minus_utc() / 900) as i8,
+                );
+                match radio.send(0xFFFF, &beacon) {
+                    Ok(()) => log_event(&state, format!("TX 65535 {}", describe_payload(&beacon))),
+                    Err(e) => log_event(&state, format!("ERR beacon: {e}")),
+                }
             }
         }
 
@@ -1249,6 +1273,10 @@ fn run_daemon_loop(
                         // reach downstream of this relay).
                         forward(radio.as_mut(), &state, node, &pkt.payload);
                     }
+                } else if crate::protocol::parse_beacon(&pkt.payload).is_some() {
+                    // Another base station's beacon: logged, nothing to do.
+                    payload_display = describe_payload(&pkt.payload);
+                    log_event(&state, format!("RX {} {}", pkt.src_addr, payload_display));
                 } else if let Some(hb) = parse_heartbeat(&pkt.payload) {
                     state.lock().unwrap().record_temps(pkt.src_addr, hb.chip_temp_c, hb.battery_temp_c);
                     payload_display = describe_payload(&pkt.payload);
@@ -1283,8 +1311,8 @@ fn run_daemon_loop(
                     match frame {
                         // Only nodes answer config/status queries.
                         Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
-                        // Another base station's beacon: nothing to do.
-                        Frame::Beacon { .. } => {}
+                        // SI clock results — tracked from the next commit.
+                        Frame::SiClockReport { .. } => {}
                         // Firmware update progress. Recorded from whoever
                         // overheard it and not relayed — same accepted
                         // limitation as VERSION/HB.
@@ -2098,7 +2126,7 @@ mod tests {
         assert_eq!(encoded, vec![TAG_HB, 0x07, 82, 0x0F, 0x6E, 0x11, 41, 0x21, 0xFB]);
         assert_eq!(
             parse_heartbeat(&encoded),
-            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: Some(41), battery_temp_c: Some(-5) })
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: Some(41), battery_temp_c: Some(-5), si_clock_offset_s: None })
         );
         let chip_only = encode_node_heartbeat(None, None, Some(41), None);
         assert_eq!(chip_only.len(), 7);
@@ -2132,7 +2160,7 @@ mod tests {
     fn test_heartbeat_round_trips_bare() {
         let encoded = encode_heartbeat(None, None);
         assert_eq!(encoded, vec![TAG_HB, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: None, chip_temp_c: None, battery_temp_c: None }));
+        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: None, chip_temp_c: None, battery_temp_c: None, si_clock_offset_s: None }));
     }
 
     #[test]
@@ -2140,19 +2168,19 @@ mod tests {
         let encoded = encode_heartbeat(Some((82, 3950)), Some(true));
         assert_eq!(
             parse_heartbeat(&encoded),
-            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: None, battery_temp_c: None })
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(true), chip_temp_c: None, battery_temp_c: None, si_clock_offset_s: None })
         );
         let encoded = encode_heartbeat(Some((82, 3950)), Some(false));
         assert_eq!(
             parse_heartbeat(&encoded),
-            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(false), chip_temp_c: None, battery_temp_c: None })
+            Some(Heartbeat { battery: Some((82, 3950)), si_present: Some(false), chip_temp_c: None, battery_temp_c: None, si_clock_offset_s: None })
         );
     }
 
     #[test]
     fn test_heartbeat_round_trips_no_battery_but_si_present() {
         let encoded = encode_heartbeat(None, Some(true));
-        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: Some(true), chip_temp_c: None, battery_temp_c: None }));
+        assert_eq!(parse_heartbeat(&encoded), Some(Heartbeat { battery: None, si_present: Some(true), chip_temp_c: None, battery_temp_c: None, si_clock_offset_s: None }));
     }
 
     #[test]
@@ -2721,7 +2749,21 @@ mod tests {
     }
 
     fn beacons_sent(state: &crate::daemon_state::SharedState) -> usize {
-        state.lock().unwrap().log.iter().filter(|e| e.line == "TX 65535 BEACON 2").count()
+        state.lock().unwrap().log.iter().filter(|e| e.line.starts_with("TX 65535 BEACON ")).count()
+    }
+
+    #[test]
+    fn beacon_described_with_local_time() {
+        let d = describe_payload(&crate::protocol::encode_beacon(1_765_219_445, 4));
+        assert_eq!(d, "BEACON 2025-12-08 19:44:05 +01:00");
+    }
+
+    #[test]
+    fn heartbeat_field3_si_offset() {
+        let mut hb = encode_heartbeat(None, Some(true));
+        hb.extend_from_slice(&[0x32, 0xFF, 0x38]);
+        assert_eq!(parse_heartbeat(&hb).unwrap().si_clock_offset_s, Some(-200));
+        assert!(describe_payload(&hb).contains("SI clock -200 s"), "{}", describe_payload(&hb));
     }
 
     #[test]
@@ -2740,8 +2782,8 @@ mod tests {
 
     #[test]
     fn beacon_from_other_base_is_ignored() {
-        let state = run_loop_with_beacon(2, 0, vec![packet(5, "BEACON 5")]);
-        wait_for_log(&state, |l| l.contains("BEACON 5"), "beacon received");
+        let state = run_loop_with_beacon(2, 0, vec![packet(5, crate::protocol::encode_beacon(1_765_219_445, 4))]);
+        wait_for_log(&state, |l| l.starts_with("RX 5 BEACON "), "beacon received");
         assert!(state.lock().unwrap().nodes.is_empty(), "another base is not a node");
     }
 
