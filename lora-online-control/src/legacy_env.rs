@@ -6,7 +6,9 @@
 /// Settings that only existed for the split into three programs
 /// (LORA_PUSH_*, LORA_RELAY, LORA_DEST, LORA_HEALTH_*, LORA_ROC_HEALTH_URL,
 /// LORA_DASHBOARD_URL, ROC_SERVER_LORA_HEALTH_URL, ROC_SERVER_DASHBOARD_URL,
-/// DASHBOARD_LISTEN/LORA_URL/ROC_URL, DASHBOARD_PUSH_*) are not here.
+/// DASHBOARD_LISTEN/LORA_URL/ROC_URL, DASHBOARD_PUSH_*) are not here, nor
+/// the 0.4.x database paths (paths inside the old containers; the import
+/// reads the mounted volumes, LOC_ROC_IMPORT_DB/LOC_LORA_IMPORT_DB).
 pub const LEGACY_NAMES: &[(&str, &[&str])] = &[
     ("LOC_RESET_PIN", &["LORA_RESET_PIN"]),
     ("LOC_DIO0_PIN", &["LORA_DIO0_PIN"]),
@@ -28,9 +30,6 @@ pub const LEGACY_NAMES: &[(&str, &[&str])] = &[
     // the legacy one.
     ("LOC_LISTEN", &["ROC_SERVER_LISTEN"]),
     ("LOC_LEGACY_LISTEN", &["LORA_WEB_LISTEN"]),
-    // The 0.4.x databases, read once by the first-start import (import.rs).
-    ("LOC_ROC_IMPORT_DB", &["ROC_SERVER_DB"]),
-    ("LOC_LORA_IMPORT_DB", &["LORA_PUNCH_DB"]),
     ("LOC_MONITOR_NODE_WARN_SECS", &["DASHBOARD_NODE_WARN_SECS"]),
     ("LOC_MONITOR_NODE_ALARM_SECS", &["DASHBOARD_NODE_ALARM_SECS"]),
     ("LOC_MONITOR_NEVER_HEARD_GRACE_SECS", &["DASHBOARD_NEVER_HEARD_GRACE_SECS"]),
@@ -95,23 +94,24 @@ mod tests {
 
     #[test]
     fn roc_names_map() {
-        let (set, _) = run(&[("ROC_SERVER_COMPETITION_ID", "a"), ("LORA_COMPETITION_ID", "b"), ("ROC_SERVER_DB", "/data/punches.db")]);
+        let (set, _) = run(&[("ROC_SERVER_COMPETITION_ID", "a"), ("LORA_COMPETITION_ID", "b")]);
         assert!(set.contains(&("LOC_COMPETITION_ID".to_string(), "a".to_string())), "roc-server's ID wins: {set:?}");
-        assert!(set.contains(&("LOC_ROC_IMPORT_DB".to_string(), "/data/punches.db".to_string())));
         assert_eq!(set.iter().filter(|(k, _)| k == "LOC_COMPETITION_ID").count(), 1);
     }
 
     #[test]
     fn old_ports_map() {
-        let (set, _) = run(&[("ROC_SERVER_LISTEN", "0.0.0.0:9000"), ("LORA_WEB_LISTEN", "0.0.0.0:9002"), ("LORA_PUNCH_DB", "/x.db")]);
+        let (set, _) = run(&[("ROC_SERVER_LISTEN", "0.0.0.0:9000"), ("LORA_WEB_LISTEN", "0.0.0.0:9002")]);
         assert!(set.contains(&("LOC_LISTEN".to_string(), "0.0.0.0:9000".to_string())));
         assert!(set.contains(&("LOC_LEGACY_LISTEN".to_string(), "0.0.0.0:9002".to_string())));
-        assert!(set.contains(&("LOC_LORA_IMPORT_DB".to_string(), "/x.db".to_string())));
     }
 
     #[test]
     fn removed_settings_are_not_mapped() {
-        let (set, used) = run(&[("LORA_PUSH_TO", "http://x"), ("LORA_RELAY", "true"), ("DASHBOARD_LORA_URL", "http://y")]);
+        // The 0.4.x database paths were paths inside the old containers
+        // (roc-server's /data/punches.db): the import uses the mounts instead.
+        let (set, used) = run(&[("LORA_PUSH_TO", "http://x"), ("LORA_RELAY", "true"), ("DASHBOARD_LORA_URL", "http://y"),
+            ("ROC_SERVER_DB", "/data/punches.db"), ("LORA_PUNCH_DB", "/x.db")]);
         assert!(set.is_empty() && used.is_empty());
     }
 }

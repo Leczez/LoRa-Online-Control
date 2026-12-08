@@ -225,6 +225,23 @@ def test_firmware_dir():
     assert deploy.FIRMWARE_DIR == "/var/lib/lora-online-control/firmware"
 
 
+def test_old_firmware_moves_to_the_new_dir():
+    # Nodes in the field update right after the upgrade: the published image
+    # moves (not copies — it holds the Wi-Fi password) unless one is there.
+    script = deploy.MOVE_OLD_FIRMWARE
+    assert "/var/lib/lora-server/firmware" in script and deploy.FIRMWARE_DIR in script
+    assert f"[ ! -e {deploy.FIRMWARE_DIR} ]" in script and "mv " in script
+
+
+def test_failed_start_says_how_to_go_back():
+    remote = FakeRemote()
+    with pytest.raises(deploy.DeployError) as e:
+        deploy.verify(remote, "0", None, 8080, timeout_s=0)
+    msg = str(e.value)
+    assert "podman rm -f lora-online-control" in msg
+    assert "/var/lib/lora-online-control/loc.db" in msg, "punches since the upgrade live only there"
+
+
 def test_compose_build_uses_host_network():
     # A running Docker daemon on the host drops forwarded traffic from
     # podman's build bridge (no DNS inside the build), so builds use the

@@ -1,3 +1,9 @@
 [workspace]
 members = ["sx127x", "sx126x", "lora-online-control", "monitor-rules"]
 resolver = "2"
+
+# A panic in any thread (a web handler, the SI reader) stops the whole
+# program, so its container restarts it — rather than one thread dying
+# while the radio loop keeps acking punches MeOS can no longer fetch.
+[profile.release]
+panic = "abort"

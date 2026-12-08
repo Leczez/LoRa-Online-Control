@@ -559,36 +559,40 @@ fn command_channel_down() -> Response<std::io::Cursor<Vec<u8>>> {
 
 /// Spawns the web server on one address.
 pub fn spawn_server(listen: String, ctx: WebContext) {
-    spawn_servers(listen, None, ctx);
+    spawn_servers(listen, None, ctx).expect("web server failed to start");
 }
 
 /// Spawns the web server (pages, API, `/roc`, `/mip`, firmware) on `listen`
 /// and, when given, the same on `legacy` — the 0.4.x port that un-updated
 /// lora-tui and nodes in the field (their firmware update address) still
-/// use. A legacy port that can't be bound is logged, not fatal.
-pub fn spawn_servers(listen: String, legacy: Option<String>, ctx: WebContext) {
+/// use. The main port failing to bind is an error (the program stops and
+/// its container restarts it: MeOS reads through this port); the legacy
+/// one is logged, not fatal.
+pub fn spawn_servers(listen: String, legacy: Option<String>, ctx: WebContext) -> anyhow::Result<()> {
+    let main = Server::http(&listen).map_err(|e| anyhow::anyhow!("web server can't listen on {listen}: {e}"))?;
+    let mut servers = vec![(listen, main)];
+    if let Some(addr) = legacy {
+        match Server::http(&addr) {
+            Ok(s) => servers.push((addr, s)),
+            Err(e) => log::warn!("legacy web server can't listen on {addr}: {e}"),
+        }
+    }
     let ctx = Arc::new(ctx);
-    for addr in std::iter::once(listen).chain(legacy) {
+    for (addr, server) in servers {
         let ctx = Arc::clone(&ctx);
         std::thread::Builder::new()
             .name(format!("web {addr}"))
-            .spawn(move || run_listener(addr, ctx))
+            .spawn(move || run_listener(addr, server, ctx))
             .expect("failed to spawn web server thread");
     }
+    Ok(())
 }
 
-fn run_listener(listen: String, ctx: Arc<WebContext>) {
+fn run_listener(listen: String, server: Server, ctx: Arc<WebContext>) {
     let cmd_tx = ctx.cmd_tx.clone();
     let competition_id = Arc::clone(&ctx.competition_id);
     {
         {
-            let server = match Server::http(&listen) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::warn!("web server failed to bind {}: {}", listen, e);
-                    return;
-                }
-            };
             log::info!("web server listening on {}", listen);
 
             for mut request in server.incoming_requests() {
@@ -1301,7 +1305,7 @@ mod tests {
     fn legacy_listener_serves_the_same() {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
         let (main, legacy) = (free_listen_addr(), free_listen_addr());
-        spawn_servers(main.clone(), Some(legacy.clone()), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        spawn_servers(main.clone(), Some(legacy.clone()), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx)).unwrap();
         wait_up(&main);
         wait_up(&legacy);
         let get = |l: &str| ureq::get(&format!("http://{l}/health")).call().unwrap().into_string().unwrap();
@@ -1310,12 +1314,23 @@ mod tests {
     }
 
     #[test]
+    fn main_listener_busy_is_an_error() {
+        // MeOS reads through this port: the program must stop (the container
+        // restarts it) rather than keep acking punches nobody can fetch.
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap().to_string();
+        let r = spawn_servers(addr, None, test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        assert!(r.is_err());
+    }
+
+    #[test]
     fn legacy_listener_busy_is_not_fatal() {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let busy_addr = busy.local_addr().unwrap().to_string();
         let main = free_listen_addr();
-        spawn_servers(main.clone(), Some(busy_addr), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        spawn_servers(main.clone(), Some(busy_addr), test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx)).unwrap();
         wait_up(&main);
         drop(busy);
     }

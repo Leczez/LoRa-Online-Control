@@ -278,7 +278,20 @@ lora-base-station`, nothing by hand:
   ids (MeOS keeps its place), lora-server's punches that never reached
   roc-server (under roc-server's competition ID) and the saved settings
   (`import.rs`; the old databases are mounted read-only and left as they
-  are). If that import fails the program doesn't start, and says why.
+  are). If that import fails the program doesn't start, and says why. A
+  0.4.x database it can't find is logged ("no 0.4.x database at …") and
+  shown by deploy.py: the import runs only on the very first start;
+- the node firmware 0.4.x published (`/var/lib/lora-server/firmware`) moves
+  to `/var/lib/lora-online-control/firmware`, so nodes can update at once.
+
+**Going back to 0.4.x** if the new program won't start: `ssh
+lora-base-station sudo podman rm -f lora-online-control` (frees the radio
+and the ports), check out the commit that was deployed before and run its
+`scripts/deploy.py all lora-base-station`. The 0.4.x env files, volumes and
+databases are left as they were. Punches received since the upgrade are only
+in `/var/lib/lora-online-control/loc.db`; delete that file before upgrading
+again, or the import is skipped (it only runs while the file doesn't exist).
+deploy.py prints these steps when the start fails.
 
 MeOS keeps polling `http://<base>:8080/roc` (or `/mip`) — unchanged on a Pi.
 Nodes already in the field fetch firmware updates from `:8082`, which stays

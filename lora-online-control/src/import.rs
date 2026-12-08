@@ -57,6 +57,11 @@ pub fn import_legacy(
         return Ok(None);
     }
     let exists = |p: Option<&Path>| p.is_some_and(|p| p.exists());
+    // A missing mount would otherwise start an empty database silently, and
+    // the import never runs again once it exists.
+    for p in [roc_db, lora_db].into_iter().flatten().filter(|p| !p.exists()) {
+        log::warn!("no 0.4.x database at {} to import", p.display());
+    }
     if !exists(roc_db) && !exists(lora_db) {
         return Ok(None);
     }
@@ -91,10 +96,19 @@ fn build(tmp: &Path, roc_db: Option<&Path>, lora_db: Option<&Path>, configured: 
 
     let roc_id = match &roc { Some(c) => setting(c, "competition_id").context("reading roc-server's settings")?, None => None };
     let lora_id = match &lora { Some(c) => setting(c, "competition_id").context("reading lora-server's settings")?, None => None };
-    let competition_id = roc_id.clone().or(lora_id.clone()).unwrap_or_else(|| configured.to_string());
+    // What MeOS used: roc-server's saved ID, else its env value — which the
+    // settings migration made `configured`. Without a roc-server database,
+    // lora-server's saved ID is the newest.
+    let saved = if roc.is_some() { roc_id.clone() } else { lora_id.clone() };
+    let competition_id = saved.clone().unwrap_or_else(|| configured.to_string());
 
     let mut roc_punches = 0;
     if let Some(c) = &roc {
+        // AUTOINCREMENT's high-water mark: ids of cleared punches are never
+        // handed out again (MeOS may have fetched past them).
+        let roc_seq: i64 = c
+            .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'punches'", [], |r| r.get(0))
+            .unwrap_or(0);
         let mut stmt = c
             .prepare("SELECT id, card_id, station, time_s, source, received_at, competition_id FROM punches ORDER BY id")
             .context("reading roc-server's punches")?;
@@ -109,6 +123,14 @@ fn build(tmp: &Path, roc_db: Option<&Path>, lora_db: Option<&Path>, configured: 
             )?;
             roc_punches += 1;
         }
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'punches'",
+            [roc_seq],
+        )?;
+        tx.execute(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT 'punches', ?1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'punches')",
+            [roc_seq],
+        )?;
     }
 
     let mut lora_unpushed = 0;
@@ -132,7 +154,7 @@ fn build(tmp: &Path, roc_db: Option<&Path>, lora_db: Option<&Path>, configured: 
             }
         }
     }
-    if roc_id.is_some() || lora_id.is_some() {
+    if saved.is_some() {
         tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('competition_id', ?1)", [&competition_id])?;
     }
     tx.commit()?;
@@ -140,7 +162,7 @@ fn build(tmp: &Path, roc_db: Option<&Path>, lora_db: Option<&Path>, configured: 
     Ok(ImportReport {
         roc_punches,
         lora_unpushed,
-        lora_competition_id: lora_id.filter(|l| roc_id.as_ref().is_some_and(|r| r != l)),
+        lora_competition_id: lora_id.filter(|l| roc.is_some() && *l != competition_id),
         competition_id,
     })
 }
@@ -207,6 +229,36 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 5]);
         assert_eq!(store.since(0, "a").unwrap()[2].card_id, 1005);
         assert_eq!(store.record(9, 31, 1, "10", "a").unwrap(), 6, "ids continue after the highest");
+    }
+
+    #[test]
+    fn ids_never_reused_after_cleared_top_punches() {
+        // MeOS fetched up to id 10, then ids 6-10 were cleared: the next punch
+        // must still get 11, or MeOS (polling lastId=10) never sees it.
+        let d = dir("seq");
+        roc_db(&d.join("roc.db"), "a", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        rusqlite::Connection::open(d.join("roc.db")).unwrap().execute("DELETE FROM punches WHERE id > 5", []).unwrap();
+        let new = d.join("loc.db");
+        import_legacy(&new, Some(&d.join("roc.db")), None, "env").unwrap().unwrap();
+        let store = Store::open(new.to_str().unwrap()).unwrap();
+        assert_eq!(store.record(9, 31, 1, "10", "a").unwrap(), 11);
+    }
+
+    #[test]
+    fn roc_effective_id_wins_over_lora_saved_one() {
+        // roc-server ran on its env value ("race", now LOC_COMPETITION_ID) and
+        // never saved one; lora-server's page had saved "old".
+        let d = dir("effective");
+        let store = Store::open(d.join("roc.db").to_str().unwrap()).unwrap();
+        drop(store);
+        lora_db(&d.join("lora.db"), Some("old"), &[7001], &[]);
+        let new = d.join("loc.db");
+        let report = import_legacy(&new, Some(&d.join("roc.db")), Some(&d.join("lora.db")), "race").unwrap().unwrap();
+        assert_eq!(report.competition_id, "race");
+        assert_eq!(report.lora_competition_id.as_deref(), Some("old"), "the mismatch is reported");
+        let store = Store::open(new.to_str().unwrap()).unwrap();
+        assert_eq!(store.since(0, "race").unwrap().len(), 1);
+        assert_eq!(store.get_setting("competition_id").unwrap(), None, "nothing saved: LOC_COMPETITION_ID stays in charge");
     }
 
     #[test]

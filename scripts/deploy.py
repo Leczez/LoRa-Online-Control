@@ -807,6 +807,24 @@ REMOVE_OLD_CONTAINERS = (
 )
 
 
+# Firmware published by 0.4.x (LORA_FIRMWARE_DIR's default): moved, not
+# copied — it holds the Wi-Fi password — so nodes in the field can update
+# right after the upgrade without `deploy.py esp32-node` first.
+OLD_FIRMWARE_DIR = "/var/lib/lora-server/firmware"
+MOVE_OLD_FIRMWARE = (
+    f"if [ -d {OLD_FIRMWARE_DIR} ] && [ ! -e {FIRMWARE_DIR} ]; then "
+    f"mkdir -p {os.path.dirname(FIRMWARE_DIR)} && mv {OLD_FIRMWARE_DIR} {FIRMWARE_DIR} && "
+    f"echo 'Moved the published node firmware to {FIRMWARE_DIR}'; fi"
+)
+
+# How to get 0.4.x back after a failed upgrade (also in the protocol doc).
+ROLLBACK_HINT = (
+    f"To go back to 0.4.x: `ssh <host> sudo podman rm -f {NAME}`, then run the 0.4.x scripts/deploy.py "
+    "(check out the commit deployed before) with `all <host>` — its env files, volumes and databases were "
+    "left as they were. Punches received since the upgrade are only in /var/lib/lora-online-control/loc.db."
+)
+
+
 def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout_s: int = 60) -> None:
     """Waits for the radio (journal) and the web server (/health). `sha` =
     the version just built, checked against the startup line; None after a
@@ -824,7 +842,7 @@ def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout
         if web_up and any("module ready" in l for l in lines):
             start = next((l for l in lines if "starting on" in l), "")
             for l in lines:
-                if "starting on" in l or "module ready" in l or "imported" in l:
+                if "starting on" in l or "module ready" in l or "imported" in l or "0.4.x" in l:
                     print(f"    {l}")
             if sha and sha not in start:
                 warn(f"the running version doesn't look like {sha} — check the line above")
@@ -833,7 +851,8 @@ def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout
     print("\n".join(f"    {l}" for l in lines[-15:]) or "    (no log output)", file=sys.stderr)
     state = remote.sudo(f"podman inspect -f '{{{{.State.Status}}}}' {NAME}", check=False).stdout.strip()
     raise DeployError(f"{NAME} didn't bring up the radio and its web server within {timeout_s}s (container: "
-                      f"{state or 'missing'}) — see the log above, or: ssh {remote.host} journalctl CONTAINER_NAME={NAME}")
+                      f"{state or 'missing'}) — see the log above, or: ssh {remote.host} journalctl CONTAINER_NAME={NAME}. "
+                      + ROLLBACK_HINT.replace("<host>", remote.host))
 
 
 def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
@@ -882,10 +901,16 @@ def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
     out = remote.sudo(REMOVE_OLD_CONTAINERS).stdout.strip()
     if out:
         print(out)
+    out = remote.sudo(MOVE_OLD_FIRMWARE).stdout.strip()
+    if out:
+        info(out)
 
     since = remote.run("date +%s").stdout.strip()
     info(f"starting {NAME}")
-    compose(remote, "up -d --no-build --force-recreate", sha)
+    try:
+        compose(remote, "up -d --no-build --force-recreate", sha)
+    except DeployError as e:
+        raise DeployError(f"{e}. {ROLLBACK_HINT.replace('<host>', remote.host)}") from e
     remote.sudo("podman image prune -f >/dev/null", check=False)
     verify(remote, since, sha if action == "build" else None, listen_port(plan.values))
 

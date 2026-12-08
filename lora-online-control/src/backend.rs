@@ -331,7 +331,7 @@ fn run_spi(args: Args) -> Result<()> {
             thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
             firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
-    );
+    )?;
 
     let mut radio: Box<dyn Radio> = loop {
         match build_driver() {
