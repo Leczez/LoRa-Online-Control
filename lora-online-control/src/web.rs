@@ -11,16 +11,18 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::backend::SharedCompetitionId;
 use crate::daemon_state::SharedState;
-use crate::health::RadioReady;
-use crate::punch_buffer::PunchBuffer;
-use crate::pusher::SharedPushStats;
+use crate::meos::store::Store;
+
+/// Whether the radio module answered (false while the daemon still waits
+/// for it at start-up).
+pub type RadioReady = Arc<std::sync::atomic::AtomicBool>;
 use crate::settings::SharedSettings;
 use std::sync::Arc;
 
@@ -163,7 +165,6 @@ struct StatusView {
     /// at boot.
     competition_id: String,
     radio_ready: bool,
-    roc_reachable: Option<bool>,
     nodes: Vec<NodeView>,
     log: Vec<LogLineView>,
     /// Seconds since this daemon started (the dashboard's grace period for
@@ -172,8 +173,6 @@ struct StatusView {
     /// The heartbeat interval nodes are expected to keep (this daemon's own
     /// configured value).
     heartbeat_interval_secs: u64,
-    /// Punches on their way to roc-server.
-    push: PushView,
     /// Nodes the dashboard expects to hear from (empty = not configured).
     expected_nodes: Vec<u16>,
     /// Card number test punches use; null = test punches refused.
@@ -184,8 +183,6 @@ struct StatusView {
     base_time: BaseTimeView,
     /// The latest test punch commanded per node and how far it got.
     node_test_punches: Vec<NodeTestPunchView>,
-    /// The competition monitor's address, if configured.
-    dashboard_url: Option<String>,
     /// This base station's CPU temperature in °C (one decimal), if readable.
     base_temp_c: Option<f64>,
     /// The esp32-node build published for OTA updates, per board (null =
@@ -217,30 +214,18 @@ fn node_test_punch_command(form: &HashMap<&str, &str>, test_card: Option<u32>) -
     Ok(format!("NODETESTPUNCH {addr} {station} {card}"))
 }
 
-#[derive(Serialize, Default)]
-struct PushView {
-    unsent: usize,
-    oldest_unsent_secs_ago: Option<u64>,
-    last_push_ok_secs_ago: Option<u64>,
-    last_push_error: Option<String>,
-    last_push_error_secs_ago: Option<u64>,
-}
 
 /// Everything the web server needs from the daemon.
 pub struct WebContext {
     pub own_addr: u16,
     pub state: SharedState,
     pub radio_ready: RadioReady,
-    pub roc_health_url: Option<String>,
     pub cmd_tx: Sender<String>,
     pub competition_id: SharedCompetitionId,
     /// None when the daemon runs without a punch buffer (tests).
-    pub punch_buffer: Option<Arc<PunchBuffer>>,
-    pub push_stats: SharedPushStats,
+    pub store: Option<Arc<Store>>,
     pub heartbeat_interval_secs: u64,
     pub settings: SharedSettings,
-    /// The competition monitor's address, linked from the page (optional).
-    pub dashboard_url: Option<String>,
     /// Where this machine's CPU temperature is read (millidegrees °C), e.g.
     /// /sys/class/thermal/thermal_zone0/temp on a Pi. None = don't report.
     pub thermal_path: Option<std::path::PathBuf>,
@@ -255,30 +240,7 @@ fn read_temp_c(path: &std::path::Path) -> Option<f64> {
     Some((milli / 100.0).round() / 10.0)
 }
 
-fn unix_secs_ago(unix: i64) -> u64 {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    (now - unix).max(0) as u64
-}
 
-fn build_push_view(ctx: &WebContext) -> PushView {
-    let mut v = PushView::default();
-    if let Some(buffer) = &ctx.punch_buffer {
-        match buffer.unsent_stats() {
-            Ok((n, oldest)) => {
-                v.unsent = n;
-                v.oldest_unsent_secs_ago = oldest.map(unix_secs_ago);
-            }
-            Err(e) => log::error!("failed to read punch buffer stats: {}", e),
-        }
-    }
-    let stats = ctx.push_stats.lock().unwrap().clone();
-    v.last_push_ok_secs_ago = stats.last_ok.map(secs_ago);
-    if let Some((at, err)) = stats.last_error {
-        v.last_push_error_secs_ago = Some(secs_ago(at));
-        v.last_push_error = Some(err);
-    }
-    v
-}
 
 fn secs_ago(t: SystemTime) -> u64 {
     SystemTime::now().duration_since(t).unwrap_or_default().as_secs()
@@ -289,7 +251,7 @@ fn secs_ago(t: SystemTime) -> u64 {
 /// notions of "reachable" needing to agree, at the cost of a sub-second
 /// HTTP round trip per dashboard load.
 fn build_status(ctx: &WebContext) -> StatusView {
-    let WebContext { own_addr, state, radio_ready, roc_health_url, competition_id, .. } = ctx;
+    let WebContext { own_addr, state, radio_ready, competition_id, .. } = ctx;
     let own_addr = *own_addr;
     let guard = state.lock().unwrap();
     let started_secs_ago = secs_ago(guard.started);
@@ -350,9 +312,6 @@ fn build_status(ctx: &WebContext) -> StatusView {
         .collect();
     drop(guard);
 
-    let roc_reachable = roc_health_url
-        .as_ref()
-        .map(|url| ureq::get(url).timeout(Duration::from_secs(2)).call().is_ok());
 
     // One lock, taken before the struct literal: a guard created inside it
     // would live to the end of the statement and deadlock a second lock.
@@ -362,12 +321,10 @@ fn build_status(ctx: &WebContext) -> StatusView {
         version: crate::version::VERSION,
         competition_id: competition_id.lock().unwrap().clone(),
         radio_ready: radio_ready.load(Ordering::SeqCst),
-        roc_reachable,
         nodes,
         log,
         started_secs_ago,
         heartbeat_interval_secs: ctx.heartbeat_interval_secs,
-        push: build_push_view(ctx),
         expected_nodes: settings.expected_nodes,
         test_card_id: settings.test_card_id,
         base_tx_power_dbm: settings.base_tx_power_dbm,
@@ -376,7 +333,6 @@ fn build_status(ctx: &WebContext) -> StatusView {
             BaseTimeView { unix_s: now.timestamp(), utc_offset_s: now.offset().local_minus_utc() }
         },
         node_test_punches,
-        dashboard_url: ctx.dashboard_url.clone(),
         base_temp_c: ctx.thermal_path.as_deref().and_then(read_temp_c),
         firmware: crate::firmware::BOARDS
             .iter()
@@ -392,7 +348,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
 /// browser back to the page (303). Without a punch database the value is
 /// applied for this run only.
 fn save_setting(ctx: &WebContext, key: &str, value: &str, apply: impl FnOnce()) -> Response<std::io::Cursor<Vec<u8>>> {
-    if let Some(buffer) = &ctx.punch_buffer {
+    if let Some(buffer) = &ctx.store {
         if let Err(e) = buffer.set_setting(key, value) {
             log::error!("failed to save setting {key}: {e}");
             return Response::from_string(format!("failed to save: {e}")).with_status_code(500);
@@ -509,10 +465,7 @@ fn command_channel_down() -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string("daemon command loop is not running").with_status_code(503)
 }
 
-/// Spawns the browser-facing status dashboard. `roc_health_url` mirrors
-/// whatever `--roc-health-url` was configured with (may be the same value
-/// health::spawn_checker already uses) — `None` means "don't check,
-/// roc-server reachability just won't be shown."
+/// Spawns the browser-facing status page and API.
 pub fn spawn_server(listen: String, ctx: WebContext) {
     let cmd_tx = ctx.cmd_tx.clone();
     let competition_id = Arc::clone(&ctx.competition_id);
@@ -630,7 +583,7 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             Some(id) => {
                                 // Saved so a restart keeps it (see
                                 // settings::initial_competition_id).
-                                if let Some(buffer) = &ctx.punch_buffer {
+                                if let Some(buffer) = &ctx.store {
                                     if let Err(e) = buffer.set_setting(crate::settings::KEY_COMPETITION_ID, &id) {
                                         log::error!("competition id applied but not saved: {e}");
                                     }
@@ -841,22 +794,6 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             None => Response::from_string("missing/invalid target").with_status_code(400),
                         }
                     }
-                    (Method::Post, "/clearpunch") => {
-                        let mut body = String::new();
-                        let _ = request.as_reader().read_to_string(&mut body);
-                        let form = parse_form(&body);
-                        match form.get("id").and_then(|s| s.parse::<i64>().ok()) {
-                            Some(id) => match cmd_tx.send(format!("CLEARPUNCH {}", id)) {
-                                Ok(()) => Response::from_string("ok"),
-                                Err(_) => command_channel_down(),
-                            },
-                            None => Response::from_string("missing/invalid id").with_status_code(400),
-                        }
-                    }
-                    (Method::Post, "/clearpunches") => match cmd_tx.send("CLEARPUNCHES".to_string()) {
-                        Ok(()) => Response::from_string("ok"),
-                        Err(_) => command_channel_down(),
-                    },
                     _ => Response::from_string("not found").with_status_code(404),
                 };
 
@@ -876,14 +813,11 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         own_addr,
         state,
         radio_ready,
-        roc_health_url: None,
         cmd_tx,
         competition_id: Arc::new(std::sync::Mutex::new("evt-1".to_string())),
-        punch_buffer: None,
-        push_stats: Default::default(),
+        store: None,
         heartbeat_interval_secs: 60,
         settings: Default::default(),
-        dashboard_url: None,
         thermal_path: None,
         firmware_dir: None,
     }
@@ -893,6 +827,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::time::Duration;
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
 
@@ -945,9 +880,9 @@ mod tests {
     #[test]
     fn base_power_saved_applied_and_shown() {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
-        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let buffer = Arc::new(Store::open(":memory:").unwrap());
         let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
-        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        ctx.store = Some(Arc::clone(&buffer));
         let listen = free_listen_addr();
         spawn_server(listen.clone(), ctx);
         wait_up(&listen);
@@ -970,9 +905,9 @@ mod tests {
         let state = crate::daemon_state::new_shared();
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let buffer = Arc::new(Store::open(":memory:").unwrap());
         let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
-        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        ctx.store = Some(Arc::clone(&buffer));
         spawn_server(listen.clone(), ctx);
         let base = format!("http://{listen}");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1073,9 +1008,9 @@ mod tests {
         let state = crate::daemon_state::new_shared();
         let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
         let listen = free_listen_addr();
-        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let buffer = Arc::new(Store::open(":memory:").unwrap());
         let mut ctx = test_ctx(state, Arc::new(AtomicBool::new(true)), cmd_tx);
-        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        ctx.store = Some(Arc::clone(&buffer));
         let competition_id = Arc::clone(&ctx.competition_id);
         spawn_server(listen.clone(), ctx);
         let base = format!("http://{listen}");
@@ -1368,7 +1303,6 @@ mod tests {
         assert!(json.contains("\"last_rssi\": -72"), "status.json was: {json}");
         assert!(json.contains("\"last_heard_secs_ago\": 0"), "status.json was: {json}");
         assert!(json.contains("\"heartbeat_interval_secs\": 60"), "status.json was: {json}");
-        assert!(json.contains("\"unsent\": 0"), "status.json was: {json}");
         assert!(json.contains("\"config\": null"), "status.json was: {json}");
         assert!(json.contains("\"pings\": []"), "status.json was: {json}");
         assert!(json.contains("\"reboot\": null"), "status.json was: {json}");
@@ -1515,29 +1449,6 @@ mod tests {
         assert_eq!(*competition_id.lock().unwrap(), "evt-2", "empty value should not have overwritten the real one");
     }
 
-    #[test]
-    fn test_clearpunch_and_clearpunches_endpoints_drive_command_channel() {
-        let state = crate::daemon_state::new_shared();
-        let radio_ready = Arc::new(AtomicBool::new(true));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
-        let listen = free_listen_addr();
-        spawn_server(listen.clone(), test_ctx(state, radio_ready, cmd_tx));
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match ureq::get(&format!("http://{listen}/status.json")).call() {
-                Ok(_) => break,
-                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => panic!("web dashboard never came up: {e}"),
-            }
-        }
-
-        ureq::post(&format!("http://{listen}/clearpunch")).send_string("id=42").unwrap();
-        assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "CLEARPUNCH 42");
-
-        ureq::post(&format!("http://{listen}/clearpunches")).send_string("").unwrap();
-        assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "CLEARPUNCHES");
-    }
 
     /// If the daemon loop's receiver is gone (it panicked or exited), a
     /// command send truly failed — every command endpoint must report that

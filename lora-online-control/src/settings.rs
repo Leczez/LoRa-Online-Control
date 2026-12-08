@@ -1,7 +1,7 @@
 // lora-server/src/settings.rs
 //
 // Operator settings changed from the web page and saved in the punch
-// database (punch_buffer.rs's settings table), so they survive a restart —
+// database (the store's settings table), so they survive a restart —
 // unlike the competition ID, which starts from its env value every boot.
 
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ pub const KEY_BASE_TX_POWER: &str = "base_tx_power_dbm";
 /// The competition ID saved from a page (lora-server's own, or the
 /// competition monitor) if there is one, else LORA_COMPETITION_ID — so a
 /// change made at an event survives a restart.
-pub fn initial_competition_id(buffer: &crate::punch_buffer::PunchBuffer, from_args: &str) -> String {
+pub fn initial_competition_id(buffer: &crate::meos::store::Store, from_args: &str) -> String {
     match buffer.get_setting(KEY_COMPETITION_ID) {
         Ok(Some(saved)) if !saved.trim().is_empty() => saved,
         Ok(_) => from_args.to_string(),
@@ -75,7 +75,7 @@ pub fn parse_test_card(s: &str) -> Result<Option<u32>, String> {
 /// Saved values win over the env/CLI starting values. A saved value that no
 /// longer parses (hand-edited DB) falls back to the starting value.
 pub fn load(
-    buffer: &crate::punch_buffer::PunchBuffer, args_expected: &str, args_test_card: Option<u32>, args_power: u8,
+    buffer: &crate::meos::store::Store, args_expected: &str, args_test_card: Option<u32>, args_power: u8,
 ) -> OperatorSettings {
     let saved = |key: &str| buffer.get_setting(key).unwrap_or_else(|e| {
         log::error!("failed to read saved setting {key}: {e}");
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn load_prefers_saved_over_args() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
+        let buffer = crate::meos::store::Store::open(":memory:").unwrap();
         let from_args = load(&buffer, "10,11", Some(5), 10);
         assert_eq!(from_args, OperatorSettings { expected_nodes: vec![10, 11], test_card_id: Some(5), base_tx_power_dbm: 10 });
         buffer.set_setting(KEY_EXPECTED_NODES, "12").unwrap();
@@ -134,14 +134,14 @@ mod tests {
         for bad in ["1", "21", "x", "", "-3"] {
             assert!(parse_base_power(bad).is_err(), "{bad}");
         }
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
+        let buffer = crate::meos::store::Store::open(":memory:").unwrap();
         buffer.set_setting(KEY_BASE_TX_POWER, "99").unwrap();
         assert_eq!(load(&buffer, "", None, 10).base_tx_power_dbm, 10, "an invalid saved value falls back to LORA_POWER");
     }
 
     #[test]
     fn saved_competition_id_wins_over_args() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
+        let buffer = crate::meos::store::Store::open(":memory:").unwrap();
         assert_eq!(initial_competition_id(&buffer, "evt"), "evt");
         buffer.set_setting(KEY_COMPETITION_ID, "10").unwrap();
         assert_eq!(initial_competition_id(&buffer, "evt"), "10");

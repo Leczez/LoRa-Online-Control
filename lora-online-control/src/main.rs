@@ -30,8 +30,8 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     log::info!(
-        "lora-server {} starting on SPI (reset pin {}) addr {} dest {} freq {}MHz sf {} bw {}Hz heartbeat {}s",
-        lora_online_control::version::VERSION, args.reset_pin, args.addr, args.dest, args.freq, args.sf, args.bw_hz, args.heartbeat_interval
+        "lora-online-control {} starting on SPI (reset pin {}) addr {} freq {}MHz sf {} bw {}Hz",
+        lora_online_control::version::VERSION, args.reset_pin, args.addr, args.freq, args.sf, args.bw_hz
     );
     lora_online_control::backend::run(args)
 }

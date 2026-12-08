@@ -49,12 +49,6 @@ pub enum StatusEvent {
     /// Confirms a TESTPUNCH this client (or another attached client) sent
     /// was actually recorded.
     TestPunchOk { card_id: u32, station: u8, time_s: u32 },
-    /// Confirms a CLEARPUNCH this client (or another attached client) sent
-    /// actually removed an unsent local punch.
-    ClearPunchOk { id: i64 },
-    /// Confirms a CLEARPUNCHES this client (or another attached client) sent
-    /// removed `count` unsent local punches.
-    ClearPunchesOk { count: usize },
     /// A punch this daemon originated (locally, or as an attached client's
     /// TESTPUNCH) was acked by `acked_by` — the node that actually received
     /// and buffered it, not necessarily its final consumer if there's
@@ -104,18 +98,6 @@ pub trait Radio: Send {
     /// own to inject into.
     fn send_test_punch(&mut self, _card_id: u32, _station: u8, _time_s: u32) -> Result<()> {
         anyhow::bail!("test punch requires attaching to a running daemon (see lora-tui) — not available in direct hardware mode")
-    }
-
-    /// Abandons one stuck unsent local punch (see PunchBuffer::clear_local_unsent).
-    /// Same "needs an attached daemon" restriction as send_test_punch — a
-    /// direct-hardware session has no punch buffer to clear from.
-    fn clear_punch(&mut self, _id: i64) -> Result<()> {
-        anyhow::bail!("clear punch requires attaching to a running daemon (see lora-tui) — not available in direct hardware mode")
-    }
-
-    /// Abandons every stuck unsent local punch (see PunchBuffer::clear_all_local_unsent).
-    fn clear_all_punches(&mut self) -> Result<()> {
-        anyhow::bail!("clear punches requires attaching to a running daemon (see lora-tui) — not available in direct hardware mode")
     }
 
     /// Changes the competition ID the daemon's pusher thread sends with
@@ -286,11 +268,7 @@ fn run_spi(args: Args) -> Result<()> {
     // stuck retrying "SPI module not responding" forever used to be
     // indistinguishable from outside from the process not running at all,
     // since /health wasn't even listening yet during that window.
-    let radio_ready: crate::health::RadioReady = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    crate::health::spawn_server(args.health_listen.clone(), Arc::clone(&radio_ready));
-    if let Some(roc_health_url) = args.roc_health_url.clone() {
-        crate::health::spawn_checker(roc_health_url, Duration::from_secs(args.health_check_interval_secs));
-    }
+    let radio_ready: crate::web::RadioReady = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let config = build_sx127x_config(&args)?;
     let si_rx = crate::sportident::spawn_si_worker();
@@ -326,19 +304,15 @@ fn run_spi(args: Args) -> Result<()> {
             config.freq_hz, config.spreading_factor, config.bandwidth.hz(),
             if args.dio0_pin.is_some() { "  dio0: wired" } else { "" }
         );
-        return crate::ui::run_app(port_info, args.addr, args.dest, driver, args.heartbeat_interval, si_rx);
+        return crate::ui::run_app(port_info, args.addr, 0xFFFF, driver, args.heartbeat_interval, si_rx);
     }
 
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     let state = crate::daemon_state::new_shared();
     let competition_id: SharedCompetitionId = Arc::new(Mutex::new(args.competition_id.clone()));
-    // Opened before the web server (and before the radio is up) so the
-    // status page can report the push backlog from the start; the pusher
-    // doesn't need the radio.
-    let push_stats: crate::pusher::SharedPushStats = Default::default();
-    let punch_buffer = setup_punch_pipeline(&args, Arc::clone(&competition_id), Arc::clone(&push_stats))?;
+    let store = open_store(&args, &competition_id)?;
     let settings: crate::settings::SharedSettings = Arc::new(Mutex::new(crate::settings::load(
-        &punch_buffer, &args.expected_nodes, args.test_card_id, args.power,
+        &store, &args.expected_nodes, args.test_card_id, args.power,
     )));
     crate::web::spawn_server(
         args.web_listen.clone(),
@@ -346,14 +320,11 @@ fn run_spi(args: Args) -> Result<()> {
             own_addr: args.addr,
             state: Arc::clone(&state),
             radio_ready: Arc::clone(&radio_ready),
-            roc_health_url: args.roc_health_url.clone(),
             cmd_tx,
             competition_id: Arc::clone(&competition_id),
-            punch_buffer: Some(Arc::clone(&punch_buffer)),
-            push_stats,
+            store: Some(Arc::clone(&store)),
             heartbeat_interval_secs: args.heartbeat_interval,
             settings: Arc::clone(&settings),
-            dashboard_url: args.dashboard_url.clone(),
             thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
             firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
@@ -384,14 +355,8 @@ fn run_spi(args: Args) -> Result<()> {
     }
 
     run_daemon_loop(
-        DaemonIdentity {
-            own_addr: args.addr,
-            dest: args.dest,
-            heartbeat_interval: args.heartbeat_interval,
-            beacon_interval: args.beacon_interval,
-            relay: args.relay,
-        },
-        cmd_rx, radio, si_rx, punch_buffer, state,
+        DaemonIdentity { own_addr: args.addr, beacon_interval: args.beacon_interval },
+        cmd_rx, radio, si_rx, store, competition_id, state,
     )
 }
 
@@ -410,37 +375,17 @@ fn log_event(state: &crate::daemon_state::SharedState, msg: String) {
     state.lock().unwrap().push_log(msg);
 }
 
-/// Opens the persistent punch buffer and, if `--push-to` is configured,
-/// starts the background pusher thread. Called once per daemon startup;
-/// the returned buffer is fed by run_daemon_loop for both local and remote
-/// punches regardless of whether pushing is enabled.
-fn setup_punch_pipeline(
-    args: &Args, competition_id: SharedCompetitionId, push_stats: crate::pusher::SharedPushStats,
-) -> Result<Arc<crate::punch_buffer::PunchBuffer>> {
-    if let Some(parent) = std::path::Path::new(&args.punch_db).parent() {
+/// Opens the database (punches and saved settings) and sets the starting
+/// competition ID: a saved one wins over LORA_COMPETITION_ID.
+fn open_store(args: &Args, competition_id: &SharedCompetitionId) -> Result<Arc<crate::meos::store::Store>> {
+    if let Some(parent) = std::path::Path::new(&args.db).parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(&args.punch_db)?);
-    // A competition ID saved from a page wins over LORA_COMPETITION_ID —
-    // set before the pusher starts, so no punch goes out with the old one.
-    let initial = crate::settings::initial_competition_id(&buffer, &args.competition_id);
+    let store = Arc::new(crate::meos::store::Store::open(&args.db)?);
+    let initial = crate::settings::initial_competition_id(&store, &args.competition_id);
     log::info!("competition id {:?}", initial);
     *competition_id.lock().unwrap() = initial;
-
-    if let Some(push_to) = &args.push_to {
-        crate::pusher::spawn(
-            Arc::clone(&buffer),
-            push_to.clone(),
-            Duration::from_secs(args.push_interval_secs),
-            competition_id,
-            push_stats,
-        );
-        log::info!("punch pusher started, pushing to {}", push_to);
-    } else {
-        log::info!("no --push-to configured; punches are buffered at {} but not pushed anywhere", args.punch_db);
-    }
-
-    Ok(buffer)
+    Ok(store)
 }
 
 /// How often an un-acked command is retried, and how many attempts before
@@ -459,22 +404,6 @@ const SICLOCK_REPORT_TIMEOUT: Duration = Duration::from_millis(400);
 struct PendingCommand {
     target: u16,
     setting: Setting,
-    sent_at: Instant,
-    attempts: u32,
-}
-
-/// How often an unacked punch is retried. Unlike commands, there's no give-up
-/// count — a punch is real event data, not a settings tweak, so it's held and
-/// retried indefinitely rather than dropped after N attempts. Stop-and-wait:
-/// only one punch is ever outstanding per node (see docs/protocols/
-/// lora_online_control_protocol.md), so the next buffered punch waits for
-/// this one to be acked before it's even attempted.
-const PUNCH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-struct PendingPunch {
-    card_id: u32,
-    row_ids: Vec<i64>,
-    payload: Vec<u8>,
     sent_at: Instant,
     attempts: u32,
 }
@@ -674,41 +603,7 @@ pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// (card_id, row ids covered, binary wire payload) — see next_local_batch.
-type PunchBatch = (u32, Vec<i64>, Vec<u8>);
 
-/// The next batch of local, unsent punches to (re)transmit: the oldest
-/// unsent local row, plus any immediately-following unsent local rows that
-/// share its card_id (reconstructing the original CardReadout's grouping,
-/// since punches from one card tap are buffered as consecutive rows sharing
-/// one card_id). Returns the row ids covered (to mark sent once acked) and
-/// the exact payload to send, rebuilt via `CardReadout::to_payload()` so it
-/// matches the wire format precisely. `dest` is embedded in the payload
-/// itself as the intended final recipient (see to_payload's doc comment) —
-/// this daemon's own currently-configured next hop, which for a leaf node
-/// with no relay hops in between is also the final consumer.
-fn next_local_batch(buffer: &crate::punch_buffer::PunchBuffer, own_addr: u16, dest: u16) -> Result<Option<PunchBatch>> {
-    let unsent = buffer.unsent_local()?;
-    let Some(first) = unsent.first() else { return Ok(None) };
-    let card_id = first.card_id;
-    let batch: Vec<_> = unsent.iter().take_while(|p| p.card_id == card_id).collect();
-    let row_ids = batch.iter().map(|p| p.id).collect();
-    let punches = batch.iter()
-        .map(|p| crate::sportident::ControlPunch { station: p.station, time_s: p.time_s })
-        .collect();
-    let payload = crate::sportident::CardReadout { card_id, punches }.to_payload(own_addr, dest);
-    Ok(Some((card_id, row_ids, payload)))
-}
-
-/// Sends a Command frame to the radio-layer address `dest` — this node's
-/// own configured next hop, not necessarily `target` directly. That's what
-/// makes relaying possible: if `target` isn't in direct range, `dest` is
-/// the relay that is, exactly mirroring how uplink punch traffic already
-/// routes via each node's own `--dest` rather than straight to the final
-/// destination. Commanding a node other than the current `--dest` now needs
-/// a `SET_DEST` first, same as `SEND` already requires — this makes `CMD`
-/// consistent with the rest of the protocol instead of being the one
-/// exception that assumed direct reach.
 /// Sends one text frame straight to `to` and logs it like other sends.
 fn send_text_frame(radio: &mut dyn Radio, state: &crate::daemon_state::SharedState, to: u16, payload: &str) {
     match radio.send(to, payload.as_bytes()) {
@@ -720,16 +615,17 @@ fn send_text_frame(radio: &mut dyn Radio, state: &crate::daemon_state::SharedSta
     }
 }
 
+/// Sends a Command frame straight to `target` (a base station: no relays).
 fn send_command_frame(
     radio: &mut dyn Radio, state: &crate::daemon_state::SharedState,
-    dest: u16, target: u16, commander: u16, setting: Setting,
+    target: u16, commander: u16, setting: Setting,
 ) {
     let frame = Frame::Command { target, commander, setting };
     let payload = frame.encode();
-    match radio.send(dest, payload.as_bytes()) {
+    match radio.send(target, payload.as_bytes()) {
         Ok(()) => {
-            log::info!("CMD to {} (via {}): {}", target, dest, payload);
-            log_event(state, format!("TX {} {}", dest, payload));
+            log::info!("CMD to {}: {}", target, payload);
+            log_event(state, format!("TX {} {}", target, payload));
         }
         Err(e) => {
             log::error!("CMD send failed: {}", e);
@@ -738,44 +634,13 @@ fn send_command_frame(
     }
 }
 
-/// Re-transmits `raw_payload` unchanged toward `next_hop` — a relay's only
-/// job for traffic that isn't its own: pass it on, not track or retry it at
-/// this hop. Overall reliability still comes from the end-to-end stop-and-
-/// wait between the original sender and the final consumer; a lost forward
-/// just means that sender's own retry resends the punch, which gets
-/// forwarded again.
-// Takes raw bytes, not `&str` — relays both the binary hot-path frames
-// (PUNCH/PACK) and the plain-text control frames (CMD/ACK/VQUERY)
-// identically, since a relay just re-transmits whatever bytes it received
-// unchanged and doesn't need to understand their content either way. Its
-// own log line uses describe_payload rather than assuming the bytes are
-// printable text.
-fn forward(
-    radio: &mut dyn Radio, state: &crate::daemon_state::SharedState,
-    next_hop: u16, raw_payload: &[u8],
-) {
-    match radio.send(next_hop, raw_payload) {
-        Ok(()) => {
-            let description = describe_payload(raw_payload);
-            log::info!("relayed to {}: {}", next_hop, description);
-            log_event(state, format!("TX {} {}", next_hop, description));
-        }
-        Err(e) => {
-            log::error!("relay forward failed: {}", e);
-            log_event(state, format!("ERR TX: {}", e));
-        }
-    }
-}
 
 /// The daemon's own identity and starting config — as opposed to the
 /// runtime handles (radio, sockets, buffers) it operates on.
 struct DaemonIdentity {
     own_addr: u16,
-    dest: u16,
-    heartbeat_interval: u64,
     /// Seconds between BEACON broadcasts; 0 = off.
     beacon_interval: u64,
-    relay: bool,
 }
 
 /// How often run_daemon_loop calls Radio::check_and_recover — about ten SPI
@@ -788,18 +653,20 @@ fn run_daemon_loop(
     cmd_rx: std::sync::mpsc::Receiver<String>,
     mut radio: Box<dyn Radio>,
     si_rx: std::sync::mpsc::Receiver<crate::sportident::CardReadout>,
-    punch_buffer: Arc<crate::punch_buffer::PunchBuffer>,
+    store: Arc<crate::meos::store::Store>,
+    competition_id: SharedCompetitionId,
     state: crate::daemon_state::SharedState,
 ) -> Result<()> {
-    let DaemonIdentity { own_addr, dest, heartbeat_interval, beacon_interval, relay } = identity;
-    let mut heartbeat_period = (heartbeat_interval > 0).then(|| Duration::from_secs(heartbeat_interval));
+    let DaemonIdentity { own_addr, beacon_interval } = identity;
     // BEACON broadcasts: nodes use them to show whether they reach this base
     // station and how strongly (≈0.6 s per minute at SF11, <1 % airtime).
     let beacon_period = (beacon_interval > 0).then(|| Duration::from_secs(beacon_interval));
     let mut last_beacon = Instant::now();
-    let mut last_heartbeat = Instant::now();
     let mut last_radio_check = Instant::now();
-    let mut dest = dest;
+    // Where lora-tui's raw SEND/SENDBIN go (SET_DEST); broadcast until set.
+    // Not used for routing: this is a base station, commands go straight to
+    // their target.
+    let mut dest: u16 = 0xFFFF;
     let mut pending_commands: Vec<PendingCommand> = Vec::new();
     // Nodes waiting for their `update=` command: sent one at a time (the
     // next once the previous one answered or gave up), so their acks and
@@ -811,7 +678,6 @@ fn run_daemon_loop(
     let mut settime_awaiting: Option<(u16, Instant)> = None;
     // Sequence number for pings this daemon originates.
     let mut ping_seq: u16 = 0;
-    let mut pending_punch: Option<PendingPunch> = None;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -855,7 +721,7 @@ fn run_daemon_loop(
                 if let (Some(target_str), Some(secs_str)) = (parts.next(), parts.next()) {
                     if let (Ok(target), Ok(secs)) = (target_str.parse::<u16>(), secs_str.parse::<u32>()) {
                         let setting = Setting::HeartbeatIntervalSecs(secs);
-                        send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                        send_command_frame(radio.as_mut(), &state, target, own_addr, setting);
                         pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
                     }
                 }
@@ -870,7 +736,7 @@ fn run_daemon_loop(
                 let mut parts = rest.splitn(2, ' ');
                 if let (Some(target_str), Some(setting_str)) = (parts.next(), parts.next()) {
                     if let (Ok(target), Some(setting)) = (target_str.parse::<u16>(), Setting::parse(setting_str)) {
-                        send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                        send_command_frame(radio.as_mut(), &state, target, own_addr, setting);
                         pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
                     } else {
                         log::error!("SETCFG command had invalid target or setting: {:?}", rest);
@@ -886,7 +752,7 @@ fn run_daemon_loop(
                             let time_s = local_seconds_since_midnight();
                             let setting = Setting::TestPunch { card_id, station, time_s };
                             state.lock().unwrap().test_punch_commanded(target, card_id, station, time_s);
-                            send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                            send_command_frame(radio.as_mut(), &state, target, own_addr, setting);
                             pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
                         }
                         _ => log::error!("NODETESTPUNCH had invalid values: {:?}", rest),
@@ -920,7 +786,7 @@ fn run_daemon_loop(
                 match rest.trim().parse::<u16>() {
                     Ok(target) => {
                         state.lock().unwrap().set_reboot(target, crate::daemon_state::RebootState::Requested);
-                        send_command_frame(radio.as_mut(), &state, dest, target, own_addr, Setting::Reboot);
+                        send_command_frame(radio.as_mut(), &state, target, own_addr, Setting::Reboot);
                         pending_commands.push(PendingCommand { target, setting: Setting::Reboot, sent_at: Instant::now(), attempts: 1 });
                     }
                     Err(_) => log::error!("REBOOT needs a node address: {:?}", rest),
@@ -993,10 +859,10 @@ fn run_daemon_loop(
                     // an acceptable substitute for automatic retry.
                     let frame = Frame::VersionQuery { target };
                     let payload = frame.encode();
-                    match radio.send(dest, payload.as_bytes()) {
+                    match radio.send(target, payload.as_bytes()) {
                         Ok(()) => {
-                            log::info!("VQUERY to {} (via {})", target, dest);
-                            log_event(&state, format!("TX {} {}", dest, payload));
+                            log::info!("VQUERY to {}", target);
+                            log_event(&state, format!("TX {} {}", target, payload));
                         }
                         Err(e) => {
                             log::error!("VQUERY send failed: {}", e);
@@ -1005,17 +871,15 @@ fn run_daemon_loop(
                     }
                 }
             } else if let Some(rest) = cmd.strip_prefix("TESTPUNCH ") {
-                // Recorded as "test", not "local" — deliberately flows
-                // through the exact same buffer/send/retry/ack pipeline as
-                // a genuine local punch (see unsent_local's doc comment in
-                // punch_buffer.rs), but stays identifiable as synthetic
-                // rather than indistinguishable from a real card tap.
+                // Stored like a real punch, with source "test" so it stays
+                // identifiable as synthetic.
                 let mut parts = rest.splitn(3, ' ');
                 match (parts.next(), parts.next(), parts.next()) {
                     (Some(card_str), Some(station_str), Some(time_str)) => {
                         match (card_str.parse::<u32>(), station_str.parse::<u8>(), time_str.parse::<u32>()) {
                             (Ok(card_id), Ok(station), Ok(time_s)) => {
-                                match punch_buffer.record(card_id, station, time_s, "test") {
+                                let cid = competition_id.lock().unwrap().clone();
+                                match store.record(card_id, station, time_s, "test", &cid) {
                                     Ok(_) => {
                                         log::info!("test punch recorded: card {} station {} time {}", card_id, station, time_s);
                                         log_event(&state, format!("TESTPUNCHOK {} {} {}", card_id, station, time_s));
@@ -1030,37 +894,6 @@ fn run_daemon_loop(
                         }
                     }
                     _ => log_event(&state, "ERR TESTPUNCH: usage TESTPUNCH <card_id> <station> <time_s>".to_string()),
-                }
-            } else if let Some(rest) = cmd.strip_prefix("CLEARPUNCH ") {
-                match rest.trim().parse::<i64>() {
-                    Ok(id) => match punch_buffer.clear_local_unsent(id) {
-                        Ok(true) => {
-                            // The row is gone from the DB, but if it was the
-                            // batch currently being retried in memory, that
-                            // in-memory state doesn't know that — without
-                            // this, run_daemon_loop would keep retrying a
-                            // payload whose backing row(s) no longer exist,
-                            // forever, since nothing else ever clears it.
-                            if pending_punch.as_ref().is_some_and(|p| p.row_ids.contains(&id)) {
-                                pending_punch = None;
-                            }
-                            log::info!("cleared unsent local punch {id}");
-                            log_event(&state, format!("CLEARPUNCHOK {id}"));
-                        }
-                        Ok(false) => log_event(&state, format!("ERR CLEARPUNCH: no unsent local punch {id}")),
-                        Err(e) => log_event(&state, format!("ERR CLEARPUNCH: {}", e)),
-                    },
-                    Err(_) => log_event(&state, "ERR CLEARPUNCH: usage CLEARPUNCH <id>".to_string()),
-                }
-            } else if cmd.trim() == "CLEARPUNCHES" {
-                match punch_buffer.clear_all_local_unsent() {
-                    Ok(n) => {
-                        // Whatever was in flight is now definitely gone too.
-                        pending_punch = None;
-                        log::info!("cleared {n} unsent local punch(es)");
-                        log_event(&state, format!("CLEARPUNCHESOK {n}"));
-                    }
-                    Err(e) => log_event(&state, format!("ERR CLEARPUNCHES: {}", e)),
                 }
             }
         }
@@ -1089,7 +922,7 @@ fn run_daemon_loop(
             }
             cmd.attempts += 1;
             cmd.sent_at = Instant::now();
-            send_command_frame(radio.as_mut(), &state, dest, cmd.target, own_addr, cmd.setting);
+            send_command_frame(radio.as_mut(), &state, cmd.target, own_addr, cmd.setting);
             true
         });
         if let Some((node, acked_at)) = settime_awaiting {
@@ -1100,14 +933,14 @@ fn run_daemon_loop(
         }
         if settime_awaiting.is_none() && !pending_commands.iter().any(|p| p.setting == Setting::SetSiClock) {
             if let Some(target) = settime_queue.pop_front() {
-                send_command_frame(radio.as_mut(), &state, dest, target, own_addr, Setting::SetSiClock);
+                send_command_frame(radio.as_mut(), &state, target, own_addr, Setting::SetSiClock);
                 pending_commands.push(PendingCommand { target, setting: Setting::SetSiClock, sent_at: Instant::now(), attempts: 1 });
             }
         }
         if !pending_commands.iter().any(|p| matches!(p.setting, Setting::Update { .. })) {
             if let Some((target, force)) = update_queue.pop_front() {
                 let setting = Setting::Update { force };
-                send_command_frame(radio.as_mut(), &state, dest, target, own_addr, setting);
+                send_command_frame(radio.as_mut(), &state, target, own_addr, setting);
                 pending_commands.push(PendingCommand { target, setting, sent_at: Instant::now(), attempts: 1 });
             }
         }
@@ -1129,35 +962,6 @@ fn run_daemon_loop(
             }
         }
 
-        if let Some(period) = heartbeat_period {
-            if last_heartbeat.elapsed() >= period {
-                last_heartbeat = Instant::now();
-                if dest == own_addr {
-                    // Sending a heartbeat to ourselves is meaningless —
-                    // dest never actually filters radio reception (LoRa is
-                    // a broadcast medium; see CardReadout::to_payload's doc
-                    // comment on why `dest` exists at all), so this isn't
-                    // about anyone failing to hear it. It's just burning
-                    // airtime and log noise announcing our own liveness to
-                    // ourselves — easy to end up here by accident once a
-                    // node's own address happens to match its configured
-                    // dest (e.g. a base station whose dest was set before
-                    // it existed, pointing at the address it'd eventually
-                    // be assigned).
-                } else {
-                    match radio.send(dest, b"HB") {
-                        Ok(()) => {
-                            log::info!("HB sent to {}", dest);
-                            log_event(&state, format!("HB {}", dest));
-                        }
-                        Err(e) => {
-                            log::error!("HB send failed: {}", e);
-                            log_event(&state, format!("ERR HB: {}", e));
-                        }
-                    }
-                }
-            }
-        }
 
         if last_radio_check.elapsed() >= RADIO_CHECK_INTERVAL {
             last_radio_check = Instant::now();
@@ -1175,61 +979,16 @@ fn run_daemon_loop(
         }
 
         while let Ok(readout) = si_rx.try_recv() {
-            // Buffer immediately, unconditionally — every punch a SportIdent
-            // master hands us is safe on disk before we ever try to send it.
-            // Actual transmission (and its stop-and-wait retry) happens below,
-            // driven by the buffer itself rather than sent inline here.
+            // A punch read by this base's own SI reader goes straight into
+            // the punch table MeOS reads from.
+            let cid = competition_id.lock().unwrap().clone();
             for p in &readout.punches {
-                if let Err(e) = punch_buffer.record(readout.card_id, p.station, p.time_s, "local") {
-                    log::error!("failed to buffer local punch: {}", e);
+                if let Err(e) = store.record(readout.card_id, p.station, p.time_s, "local", &cid) {
+                    log::error!("failed to store local punch: {}", e);
+                    log_event(&state, format!("ERR store: {}", e));
                 }
             }
-            log::info!("buffered {} punch(es) for card {}", readout.punches.len(), readout.card_id);
-        }
-
-        if dest == own_addr {
-            // Radio-transmitting a punch toward ourselves is exactly as
-            // meaningless as the self-heartbeat skip above, and for the
-            // same reason — nothing to send toward if we're also the
-            // destination. Left buffered (sent=0) either way: still picked
-            // up by the HTTP pusher if --push-to is configured, or just
-            // waiting for `dest` to actually point somewhere. Without this,
-            // next_local_batch would keep re-attempting (and PUNCH_RETRY_INTERVAL
-            // would keep retrying any already-picked-up batch) forever,
-            // logging a stream of pointless send attempts.
-        } else if pending_punch.is_none() {
-            match next_local_batch(&punch_buffer, own_addr, dest) {
-                Ok(Some((card_id, row_ids, payload))) => {
-                    match radio.send(dest, &payload) {
-                        Ok(()) => {
-                            log::info!("PUNCH to {}: {}", dest, describe_payload(&payload));
-                            log_event(&state, format!("TX {} {}", dest, describe_payload(&payload)));
-                            pending_punch = Some(PendingPunch { card_id, row_ids, payload, sent_at: Instant::now(), attempts: 1 });
-                        }
-                        Err(e) => {
-                            log::error!("PUNCH send failed: {}", e);
-                            log_event(&state, format!("ERR TX: {}", e));
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => log::error!("failed to query punch buffer: {}", e),
-            }
-        } else if let Some(p) = &mut pending_punch {
-            if p.sent_at.elapsed() >= PUNCH_RETRY_INTERVAL {
-                p.attempts += 1;
-                p.sent_at = Instant::now();
-                match radio.send(dest, &p.payload) {
-                    Ok(()) => {
-                        log::info!("PUNCH retry #{} to {}: {}", p.attempts, dest, describe_payload(&p.payload));
-                        log_event(&state, format!("TX {} {}", dest, describe_payload(&p.payload)));
-                    }
-                    Err(e) => {
-                        log::error!("PUNCH retry failed: {}", e);
-                        log_event(&state, format!("ERR TX: {}", e));
-                    }
-                }
-            }
+            log::info!("stored {} punch(es) for card {}", readout.punches.len(), readout.card_id);
         }
 
         match radio.receive() {
@@ -1265,59 +1024,39 @@ fn run_daemon_loop(
                     if punch_dest == own_addr {
                         state.lock().unwrap().record_punch(origin, pkt.rssi);
                         log_event(&state, format!("PUNCHRX {} {}", origin, readout.card_id));
+                        // Stored where MeOS reads it before the node is acked:
+                        // without the ack the node keeps the punch and resends.
+                        let cid = competition_id.lock().unwrap().clone();
+                        let mut stored = true;
                         for p in &readout.punches {
                             state.lock().unwrap().test_punch_event(
                                 origin,
                                 crate::daemon_state::TestPunchEvent::PunchReceived { card_id: readout.card_id, station: p.station, time_s: p.time_s },
                             );
-                            if let Err(e) = punch_buffer.record(readout.card_id, p.station, p.time_s, &origin.to_string()) {
-                                log::error!("failed to buffer remote punch: {}", e);
+                            if let Err(e) = store.record(readout.card_id, p.station, p.time_s, &origin.to_string(), &cid) {
+                                log::error!("failed to store punch from {}: {}", origin, e);
+                                log_event(&state, format!("ERR store: punch from {} not stored, not acked: {}", origin, e));
+                                stored = false;
+                                break;
                             }
                         }
-                        // Ack names the true origin (so a relay downstream
-                        // knows who it's ultimately for) but is transmitted
-                        // to whoever handed us this packet — retracing the
-                        // same path backward, one hop at a time. Best-effort,
-                        // not itself retried: if it's lost, the sender's own
-                        // retry timeout resends the punch, prompting another
-                        // ack attempt — self-healing without needing the ack
-                        // path itself to be reliable.
-                        let ack = crate::protocol::encode_punch_ack(origin, readout.card_id);
-                        match radio.send(pkt.src_addr, &ack) {
-                            Ok(()) => log_event(&state, format!("TX {} {}", pkt.src_addr, describe_payload(&ack))),
-                            Err(e) => {
-                                log::error!("failed to ack punch: {}", e);
-                                log_event(&state, format!("ERR punch ack to {}: {}", pkt.src_addr, e));
+                        if stored {
+                            let ack = crate::protocol::encode_punch_ack(origin, readout.card_id);
+                            match radio.send(pkt.src_addr, &ack) {
+                                Ok(()) => log_event(&state, format!("TX {} {}", pkt.src_addr, describe_payload(&ack))),
+                                Err(e) => {
+                                    log::error!("failed to ack punch: {}", e);
+                                    log_event(&state, format!("ERR punch ack to {}: {}", pkt.src_addr, e));
+                                }
                             }
                         }
-                    } else if relay {
-                        // Not ours to consume — pass it on toward our own
-                        // next hop unchanged. `punch_dest` (the ORIGINAL
-                        // final destination, not us) travels along with it
-                        // untouched, so whoever ends up consuming it still
-                        // checks against the right address.
-                        forward(radio.as_mut(), &state, dest, &pkt.payload);
                     }
                 } else if let Some((node, card_id)) = crate::protocol::parse_punch_ack(&pkt.payload) {
                     payload_display = describe_payload(&pkt.payload);
                     log::info!("RX from {}: {}{}", pkt.src_addr, payload_display, rssi_suffix);
-                    if node == own_addr {
-                        if pending_punch.as_ref().is_some_and(|p| p.card_id == card_id) {
-                            let p = pending_punch.take().unwrap();
-                            for id in &p.row_ids {
-                                if let Err(e) = punch_buffer.mark_sent(*id) {
-                                    log::error!("failed to mark punch {} sent: {}", id, e);
-                                }
-                            }
-                            log::info!("PUNCH card {} acked by {}", card_id, pkt.src_addr);
-                            log_event(&state, format!("PACKOK {} {}", card_id, pkt.src_addr));
-                        }
-                    } else if relay {
-                        // Named node isn't us — pass the ack on toward it
-                        // directly (single-hop relay: assumed within direct
-                        // reach downstream of this relay).
-                        forward(radio.as_mut(), &state, node, &pkt.payload);
-                    }
+                    // A base station sends no punches, so a PACK is always
+                    // another base's ack to a node: logged only.
+                    let _ = (node, card_id);
                 } else if crate::protocol::parse_beacon(&pkt.payload).is_some() {
                     // Another base station's beacon: logged, nothing to do.
                     payload_display = describe_payload(&pkt.payload);
@@ -1405,17 +1144,9 @@ fn run_daemon_loop(
                             // command — the commander's own retry/no-ack
                             // display is the signal that this daemon isn't
                             // the right target for that setting.
-                            let applied = match setting {
-                                Setting::HeartbeatIntervalSecs(secs) => {
-                                    heartbeat_period = (secs > 0).then(|| Duration::from_secs(secs as u64));
-                                    log::info!("heartbeat interval changed to {}s by command from {}", secs, pkt.src_addr);
-                                    true
-                                }
-                                _ => {
-                                    log::warn!("ignoring unsupported setting {:?} from {}", setting, pkt.src_addr);
-                                    false
-                                }
-                            };
+                            // No setting applies to the base station itself.
+                            log::warn!("ignoring unsupported setting {:?} from {}", setting, pkt.src_addr);
+                            let applied = false;
                             if applied {
                                 // Ack names the true commander (so a relay
                                 // downstream of it knows where to forward this)
@@ -1432,14 +1163,8 @@ fn run_daemon_loop(
                                 log_event(&state, format!("CMDAPPLIED {} {}", commander, setting.encode()));
                             }
                         }
-                        Frame::Command { target, .. } if relay => {
-                            // Not addressed to us — pass it on toward the
-                            // named target directly (single-hop relay:
-                            // assumed within direct reach downstream).
-                            forward(radio.as_mut(), &state, target, payload.as_bytes());
-                        }
                         Frame::Command { .. } => {
-                            // Not addressed to us and not relaying — ignore.
+                            // Not addressed to us — ignore.
                         }
                         Frame::Ack { origin, commander, setting } if commander == own_addr => {
                             let had = pending_commands.len();
@@ -1465,11 +1190,6 @@ fn run_daemon_loop(
                                 }
                             }
                         }
-                        Frame::Ack { commander, .. } if relay => {
-                            // Not for us — forward toward the commander who
-                            // originally issued this command.
-                            forward(radio.as_mut(), &state, commander, payload.as_bytes());
-                        }
                         Frame::Ack { .. } => {
                             // Not relaying and not ours — ignore.
                         }
@@ -1482,13 +1202,8 @@ fn run_daemon_loop(
                             }
                             log_event(&state, format!("VQUERYRX {}", pkt.src_addr));
                         }
-                        Frame::VersionQuery { target } if relay => {
-                            // Not addressed to us — pass it on toward the
-                            // named target directly, same pattern as Command.
-                            forward(radio.as_mut(), &state, target, payload.as_bytes());
-                        }
                         Frame::VersionQuery { .. } => {
-                            // Not addressed to us and not relaying — ignore.
+                            // Not addressed to us — ignore.
                         }
                         Frame::VersionReport { origin, version } => {
                             // No addressing/relay to check — same accepted
@@ -1618,14 +1333,6 @@ fn parse_status_line(line: &str) -> Option<StatusEvent> {
         let station: u8 = parts.next()?.parse().ok()?;
         let time_s: u32 = parts.next()?.parse().ok()?;
         return Some(StatusEvent::TestPunchOk { card_id, station, time_s });
-    }
-    if let Some(rest) = line.strip_prefix("CLEARPUNCHOK ") {
-        let id: i64 = rest.trim().parse().ok()?;
-        return Some(StatusEvent::ClearPunchOk { id });
-    }
-    if let Some(rest) = line.strip_prefix("CLEARPUNCHESOK ") {
-        let count: usize = rest.trim().parse().ok()?;
-        return Some(StatusEvent::ClearPunchesOk { count });
     }
     if let Some(rest) = line.strip_prefix("PACKOK ") {
         let mut parts = rest.splitn(2, ' ');
@@ -1833,20 +1540,6 @@ impl Radio for HttpRadio {
         Ok(())
     }
 
-    fn clear_punch(&mut self, id: i64) -> Result<()> {
-        ureq::post(&format!("{}/clearpunch", self.base_url))
-            .send_string(&format!("id={}", id))
-            .map_err(|e| anyhow::anyhow!("POST /clearpunch failed: {}", e))?;
-        Ok(())
-    }
-
-    fn clear_all_punches(&mut self) -> Result<()> {
-        ureq::post(&format!("{}/clearpunches", self.base_url))
-            .send_string("")
-            .map_err(|e| anyhow::anyhow!("POST /clearpunches failed: {}", e))?;
-        Ok(())
-    }
-
     fn query_version(&mut self, target: u16) -> Result<()> {
         ureq::post(&format!("{}/queryversion", self.base_url))
             .send_string(&format!("target={}", target))
@@ -1920,53 +1613,9 @@ mod tests {
         assert_eq!(from_hex(""), Some(vec![]));
     }
 
-    #[test]
-    fn test_next_local_batch_empty_buffer_is_none() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
-        assert!(next_local_batch(&buffer, 5, 1).unwrap().is_none());
-    }
 
-    #[test]
-    fn test_next_local_batch_groups_same_card_id_and_matches_wire_format() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
-        let id1 = buffer.record(123456, 31, 36070, "local").unwrap();
-        let id2 = buffer.record(123456, 32, 36200, "local").unwrap();
 
-        let (card_id, row_ids, payload) = next_local_batch(&buffer, 5, 1).unwrap().unwrap();
-        assert_eq!(card_id, 123456);
-        assert_eq!(row_ids, vec![id1, id2]);
 
-        let expected = crate::sportident::CardReadout {
-            card_id: 123456,
-            punches: vec![
-                crate::sportident::ControlPunch { station: 31, time_s: 36070 },
-                crate::sportident::ControlPunch { station: 32, time_s: 36200 },
-            ],
-        }.to_payload(5, 1);
-        assert_eq!(payload, expected);
-    }
-
-    #[test]
-    fn test_next_local_batch_does_not_mix_different_card_ids() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
-        buffer.record(1, 1, 100, "local").unwrap();
-        buffer.record(2, 2, 200, "local").unwrap();
-
-        let (card_id, row_ids, _) = next_local_batch(&buffer, 5, 1).unwrap().unwrap();
-        assert_eq!(card_id, 1);
-        assert_eq!(row_ids.len(), 1);
-    }
-
-    #[test]
-    fn test_next_local_batch_ignores_remote_sourced_rows() {
-        let buffer = crate::punch_buffer::PunchBuffer::open(":memory:").unwrap();
-        buffer.record(1, 1, 100, "192.168.1.5").unwrap();
-        let id = buffer.record(2, 2, 200, "local").unwrap();
-
-        let (card_id, row_ids, _) = next_local_batch(&buffer, 5, 1).unwrap().unwrap();
-        assert_eq!(card_id, 2);
-        assert_eq!(row_ids, vec![id]);
-    }
 
     #[test]
     fn test_parse_status_line_cmdok() {
@@ -2280,163 +1929,10 @@ mod tests {
         ReceivedPacket { src_addr, payload: p, rssi: None }
     }
 
-    /// Real run_daemon_loop, not just PunchBuffer::clear_local_unsent in
-    /// isolation: proves CLEARPUNCH also cancels an *in-flight* pending_punch,
-    /// not just the DB row. Without that cancellation the loop would keep
-    /// retrying the now-deleted payload forever (pending_punch is only
-    /// re-derived from the buffer once it's None), so the second buffered
-    /// punch would never go out — the assertion below is exactly the
-    /// regression that cancellation prevents.
-    #[test]
-    fn test_clearpunch_cancels_in_flight_pending_punch_so_next_punch_can_go_out() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
-        let id1 = punch_buffer.record(111, 31, 100, "local").unwrap();
 
-        let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
-        let (_si_tx, si_rx) = std::sync::mpsc::channel();
-        let state = crate::daemon_state::new_shared();
 
-        let pb = Arc::clone(&punch_buffer);
-        let state_for_loop = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, pb, state_for_loop,
-            );
-        });
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !state.lock().unwrap().log.iter().any(|e| e.line.contains("111")) {
-            assert!(Instant::now() < deadline, "first punch (card 111) was never sent");
-            std::thread::sleep(Duration::from_millis(10));
-        }
 
-        // Only after the first punch is truly in flight — buffer a second,
-        // different-card punch now, so it's not part of the first batch.
-        punch_buffer.record(222, 32, 200, "local").unwrap();
-        cmd_tx.send(format!("CLEARPUNCH {}", id1)).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !state.lock().unwrap().log.iter().any(|e| e.line.contains("222")) {
-            assert!(Instant::now() < deadline, "clearing the in-flight punch never let the next one go out");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        assert!(punch_buffer.unsent().unwrap().iter().all(|p| p.id != id1));
-    }
-
-    #[test]
-    fn test_clearpunches_command_removes_all_unsent_punches() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
-        punch_buffer.record(111, 31, 100, "local").unwrap();
-        punch_buffer.record(222, 32, 200, "local").unwrap();
-
-        let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
-        let (_si_tx, si_rx) = std::sync::mpsc::channel();
-        let state = crate::daemon_state::new_shared();
-
-        let pb = Arc::clone(&punch_buffer);
-        std::thread::spawn(move || {
-            let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 5, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, pb, state,
-            );
-        });
-
-        cmd_tx.send("CLEARPUNCHES".to_string()).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !punch_buffer.unsent().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "CLEARPUNCHES never cleared the buffer");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Real run_daemon_loop: a node whose own dest happens to equal its own
-    /// address (easy to end up with by accident — see the skip's own doc
-    /// comment at the call site) must not send itself a heartbeat. Uses a
-    /// short real interval and waits past it, then confirms no "HB " line
-    /// ever appears in the daemon log.
-    #[test]
-    fn test_heartbeat_skipped_when_dest_equals_own_addr() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
-        let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
-        let (_si_tx, si_rx) = std::sync::mpsc::channel();
-        let state = crate::daemon_state::new_shared();
-        let state_for_check = Arc::clone(&state);
-
-        std::thread::spawn(move || {
-            let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 1, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
-            );
-        });
-
-        std::thread::sleep(Duration::from_millis(1200)); // past the 1s heartbeat interval
-        let has_hb_line = state_for_check.lock().unwrap().log.iter().any(|e| e.line.starts_with("HB "));
-        assert!(!has_hb_line, "sent a heartbeat to itself: dest == own_addr");
-
-        drop(cmd_tx);
-    }
-
-    /// Same bug, punch-sending side: reported live as "the web interface's
-    /// test-punch button is annoying" — a base station whose dest equals
-    /// its own address kept radio-retrying a self-addressed punch forever.
-    /// A buffered local/test punch should be left alone (still unsent, so
-    /// the HTTP pusher can still pick it up if --push-to is configured)
-    /// rather than radio-transmitted or retried toward itself.
-    #[test]
-    fn test_local_punch_send_skipped_when_dest_equals_own_addr() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
-        punch_buffer.record(111, 31, 100, "test").unwrap();
-
-        let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
-        let (_si_tx, si_rx) = std::sync::mpsc::channel();
-        let state = crate::daemon_state::new_shared();
-        let state_for_check = Arc::clone(&state);
-        let pb = Arc::clone(&punch_buffer);
-
-        std::thread::spawn(move || {
-            let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 1, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, pb, state,
-            );
-        });
-
-        std::thread::sleep(Duration::from_millis(300));
-        let attempted_send = state_for_check
-            .lock()
-            .unwrap()
-            .log
-            .iter()
-            .any(|e| e.line.starts_with("TX ") || e.line.starts_with("ERR TX"));
-        assert!(!attempted_send, "attempted to radio-send a local punch to itself: dest == own_addr");
-        assert_eq!(
-            punch_buffer.unsent().unwrap().len(), 1,
-            "punch should remain buffered, not consumed by a self-send attempt"
-        );
-
-        drop(cmd_tx);
-    }
-
-    /// Real run_daemon_loop, not just CardReadout::parse_payload in
-    /// isolation: LoRa is a broadcast medium (see to_payload's doc comment
-    /// in sportident.rs) — every node in range decodes every packet
-    /// regardless of what `dest` its sender used, so the embedded `dest`
-    /// field is the only thing that stops a non-relay node from also
-    /// consuming/acking traffic addressed to someone else. Feeds two
-    /// overheard punches through a real (non-relay) daemon loop — one
-    /// addressed to it, one not — and confirms only the addressed one ends
-    /// up buffered.
-    #[test]
-    fn command_ack_shows_in_the_traffic_log() {
-        let (_cmd_tx, state, _inbox) = run_loop_with(2, vec![packet(1, "CMD 2 1 hb_interval=30")]);
-        wait_for_log(&state, |l| l == "TX 1 ACK 2 1 hb_interval=30", "command ack logged as TX");
-    }
 
     #[test]
     fn punch_ack_shows_in_the_traffic_log() {
@@ -2450,7 +1946,8 @@ mod tests {
 
     #[test]
     fn test_run_daemon_loop_only_consumes_punches_addressed_to_own_addr() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
 
         let ours = crate::sportident::CardReadout {
             card_id: 111,
@@ -2470,19 +1967,19 @@ mod tests {
         let state = crate::daemon_state::new_shared();
         let state_for_check = Arc::clone(&state);
 
-        let pb = Arc::clone(&punch_buffer);
+        let pb = Arc::clone(&store);
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, pb, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, pb, competition_id, state,
             );
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let unsent = punch_buffer.unsent().unwrap();
-            if unsent.iter().any(|p| p.card_id == 111) {
-                assert!(unsent.iter().all(|p| p.card_id != 222), "punch not addressed to us was consumed anyway");
+            let stored = store.since(0, "comp").unwrap();
+            if stored.iter().any(|p| p.card_id == 111) {
+                assert!(stored.iter().all(|p| p.card_id != 222), "punch not addressed to us was consumed anyway");
                 break;
             }
             assert!(Instant::now() < deadline, "the punch addressed to us was never buffered");
@@ -2503,7 +2000,8 @@ mod tests {
     /// VERSION sent back, over a real (fake) radio.
     #[test]
     fn test_run_daemon_loop_replies_to_version_query_addressed_to_own_addr() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let query = Frame::VersionQuery { target: 2 }.encode();
 
         let radio: Box<dyn Radio> = Box::new(FakeRadio {
@@ -2517,8 +2015,8 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
@@ -2546,7 +2044,8 @@ mod tests {
     /// a node's version passively even when it never asked for it.
     #[test]
     fn test_run_daemon_loop_records_version_report_from_any_node() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let report = Frame::VersionReport { origin: 10, version: "0.1.0+a1b2c3d4".to_string() }.encode();
 
         let radio: Box<dyn Radio> = Box::new(FakeRadio {
@@ -2560,8 +2059,8 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
@@ -2586,7 +2085,8 @@ mod tests {
     /// doc comment).
     #[test]
     fn test_run_daemon_loop_sends_config_ack_for_any_version_report() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let report = Frame::VersionReport { origin: 10, version: "0.1.0+a1b2c3d4".to_string() }.encode();
 
         let radio: Box<dyn Radio> = Box::new(FakeRadio {
@@ -2600,8 +2100,8 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
@@ -2624,7 +2124,8 @@ mod tests {
     /// out over the radio toward the daemon's configured `dest`.
     #[test]
     fn test_run_daemon_loop_sends_version_query_on_command() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
         let (_si_tx, si_rx) = std::sync::mpsc::channel();
@@ -2633,14 +2134,14 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
         cmd_tx.send("QUERYVERSION 10".to_string()).unwrap();
 
-        let expected_tx = format!("TX 1 {}", Frame::VersionQuery { target: 10 }.encode());
+        let expected_tx = format!("TX 10 {}", Frame::VersionQuery { target: 10 }.encode());
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let sent = state_for_check.lock().unwrap().log.iter().any(|e| e.line == expected_tx);
@@ -2658,7 +2159,8 @@ mod tests {
     /// through the same retry path as SETCFG, and starts tracking it.
     #[test]
     fn test_nodetestpunch_sends_command_frame() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
         let (_si_tx, si_rx) = std::sync::mpsc::channel();
@@ -2667,14 +2169,14 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
         cmd_tx.send("NODETESTPUNCH 10 31 511764".to_string()).unwrap();
 
-        let prefix = "TX 1 CMD 10 2 testpunch=511764/31/";
+        let prefix = "TX 10 CMD 10 2 testpunch=511764/31/";
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let guard = state_for_check.lock().unwrap();
@@ -2723,7 +2225,14 @@ mod tests {
     fn run_loop_with(
         own_addr: u16, incoming: Vec<ReceivedPacket>,
     ) -> (std::sync::mpsc::Sender<String>, crate::daemon_state::SharedState, Inbox) {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        run_loop_with_store(own_addr, incoming, Arc::new(crate::meos::store::Store::open(":memory:").unwrap()))
+    }
+
+    /// run_loop_with on a given store, competition "comp".
+    fn run_loop_with_store(
+        own_addr: u16, incoming: Vec<ReceivedPacket>, store: Arc<crate::meos::store::Store>,
+    ) -> (std::sync::mpsc::Sender<String>, crate::daemon_state::SharedState, Inbox) {
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let inbox: Inbox = Arc::new(Mutex::new(incoming.into()));
         let radio: Box<dyn Radio> = Box::new(InboxRadio(Arc::clone(&inbox)));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
@@ -2733,8 +2242,8 @@ mod tests {
         std::thread::spawn(move || {
             let _keep_si_open = si_tx;
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, s,
+                DaemonIdentity { own_addr, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, s,
             );
         });
         (cmd_tx, state, inbox)
@@ -2749,6 +2258,56 @@ mod tests {
             assert!(Instant::now() < deadline, "never saw: {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn punch_from(node: u16, to: u16, card_id: u32, station: u8, time_s: u32) -> ReceivedPacket {
+        let readout = crate::sportident::CardReadout { card_id, punches: vec![crate::sportident::ControlPunch { station, time_s }] };
+        packet(node, readout.to_payload(node, to))
+    }
+
+    #[test]
+    fn lora_punch_is_stored_before_ack() {
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let (_cmd_tx, state, _inbox) = run_loop_with_store(2, vec![punch_from(10, 2, 1234, 31, 36000)], Arc::clone(&store));
+        wait_for_log(&state, |l| l == "TX 10 PACK node=10 card=1234", "punch acked");
+        let rows = store.since(0, "comp").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].card_id, rows[0].station, rows[0].time_s), (1234, 31, 36000));
+        assert_eq!(store.recent("comp", 1).unwrap()[0].source, "10");
+    }
+
+    #[test]
+    fn local_and_test_punches_are_stored_directly() {
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let (cmd_tx, state, _inbox) = run_loop_with_store(2, vec![], Arc::clone(&store));
+        cmd_tx.send("TESTPUNCH 1234 31 36000".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TESTPUNCHOK 1234 31 36000", "test punch stored");
+        assert_eq!(store.recent("comp", 1).unwrap()[0].source, "test");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!state.lock().unwrap().log.iter().any(|e| e.line.starts_with("TX") && e.line.contains("PUNCH")), "nothing transmitted");
+    }
+
+    #[test]
+    fn punch_not_acked_when_store_fails() {
+        let dir = std::env::temp_dir().join(format!("loc-store-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loc.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Arc::new(crate::meos::store::Store::open(path.to_str().unwrap()).unwrap());
+        rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE punches;").unwrap();
+        let (cmd_tx, state, _inbox) = run_loop_with_store(2, vec![punch_from(10, 2, 1234, 31, 36000)], store);
+        wait_for_log(&state, |l| l.starts_with("ERR store"), "store error logged");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!state.lock().unwrap().log.iter().any(|e| e.line.contains("PACK")), "no ack without a stored punch");
+        cmd_tx.send("CFGQUERY 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 10 CFGQUERY 10", "loop still running");
+    }
+
+    #[test]
+    fn commands_go_to_the_target() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("SETTIME 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 siclock=1", "command sent to the node itself");
     }
 
     #[test]
@@ -2792,7 +2351,8 @@ mod tests {
 
     /// Like run_loop_with, with a beacon every `beacon_interval` s.
     fn run_loop_with_beacon(own_addr: u16, beacon_interval: u64, incoming: Vec<ReceivedPacket>) -> crate::daemon_state::SharedState {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let inbox: Inbox = Arc::new(Mutex::new(incoming.into()));
         let radio: Box<dyn Radio> = Box::new(InboxRadio(Arc::clone(&inbox)));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
@@ -2802,8 +2362,8 @@ mod tests {
         std::thread::spawn(move || {
             let (_keep_si_open, _keep_cmd_open) = (si_tx, cmd_tx);
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr, dest: 1, heartbeat_interval: 0, beacon_interval, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, s,
+                DaemonIdentity { own_addr, beacon_interval },
+                cmd_rx, radio, si_rx, store, competition_id, s,
             );
         });
         state
@@ -2864,12 +2424,12 @@ mod tests {
         use crate::daemon_state::UpdateState;
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("UPDATE 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=1", "update command sent");
         wait_update(&state, 10, UpdateState::Requested, "update never marked requested");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 update=1"));
         wait_update(&state, 10, UpdateState::Acked, "update never marked acked");
         std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
-        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 10 CMD 10 2 update=1").count();
         assert_eq!(sends, 1, "an acked update must not be re-sent");
     }
 
@@ -2878,7 +2438,7 @@ mod tests {
         use crate::daemon_state::SiClockState;
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("SETTIME 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "siclock command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 siclock=1", "siclock command sent");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
         inbox.lock().unwrap().push_back(packet(10, "SICLOCK 10 ok 0"));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2895,17 +2455,17 @@ mod tests {
         state.lock().unwrap().record_heartbeat(10, None, None, None);
         state.lock().unwrap().record_heartbeat(11, None, None, None);
         cmd_tx.send("SETTIME all".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "sent to 10");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 siclock=1", "sent to 10");
         std::thread::sleep(Duration::from_millis(400));
-        assert!(!state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 siclock=1"), "11 waits for 10");
+        assert!(!state.lock().unwrap().log.iter().any(|e| e.line == "TX 11 CMD 11 2 siclock=1"), "11 waits for 10");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
         std::thread::sleep(Duration::from_millis(150));
         assert!(
-            !state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 siclock=1"),
+            !state.lock().unwrap().log.iter().any(|e| e.line == "TX 11 CMD 11 2 siclock=1"),
             "11 waits for 10's SICLOCK report, which follows the ack at once"
         );
         inbox.lock().unwrap().push_back(packet(10, "SICLOCK 10 ok 0"));
-        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "sent to 11 after 10 reported");
+        wait_for_log(&state, |l| l == "TX 11 CMD 11 2 siclock=1", "sent to 11 after 10 reported");
     }
 
     #[test]
@@ -2915,9 +2475,9 @@ mod tests {
         state.lock().unwrap().record_heartbeat(10, None, None, None);
         state.lock().unwrap().record_heartbeat(11, None, None, None);
         cmd_tx.send("SETTIME all".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "sent to 10");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 siclock=1", "sent to 10");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
-        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "11 goes once 10's report is overdue");
+        wait_for_log(&state, |l| l == "TX 11 CMD 11 2 siclock=1", "11 goes once 10's report is overdue");
         let s = state.lock().unwrap().nodes[&10].si_clock_set.as_ref().unwrap().state;
         assert_eq!(s, SiClockState::NoAnswer);
     }
@@ -2938,7 +2498,7 @@ mod tests {
     fn update_force_wire() {
         let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("UPDATE 10 force".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=force", "forced update command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=force", "forced update command sent");
     }
 
     #[test]
@@ -2948,24 +2508,24 @@ mod tests {
         state.lock().unwrap().record_heartbeat(10, None, None, None);
         state.lock().unwrap().record_heartbeat(11, None, None, None);
         cmd_tx.send("UPDATE all".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update sent to 10");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=1", "update sent to 10");
         wait_update(&state, 11, UpdateState::Requested, "11 never marked requested");
         std::thread::sleep(Duration::from_millis(500));
-        let sent_11 = state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 update=1");
+        let sent_11 = state.lock().unwrap().log.iter().any(|e| e.line == "TX 11 CMD 11 2 update=1");
         assert!(!sent_11, "node 11 must wait until node 10 answered");
         inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 update=1"));
-        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 update=1", "update sent to 11 after 10 acked");
+        wait_for_log(&state, |l| l == "TX 11 CMD 11 2 update=1", "update sent to 11 after 10 acked");
     }
 
     #[test]
     fn ota_frame_clears_pending_update_retry() {
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("UPDATE 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=1", "update command sent");
         inbox.lock().unwrap().push_back(packet(10, "OTA 10 checking"));
         wait_for_log(&state, |l| l == "OTARX 10 checking", "OTA frame received");
         std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
-        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 10 CMD 10 2 update=1").count();
         assert_eq!(sends, 1, "an OTA report proves the command arrived — no retry");
     }
 
@@ -2974,7 +2534,7 @@ mod tests {
         use crate::daemon_state::UpdateState;
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("UPDATE 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=1", "update command sent");
         for p in ["ACK 10 2 update=1", "OTA 10 checking", "OTA 10 downloading 0.4.1+x", "VERSION 10 0.4.1+x"] {
             inbox.lock().unwrap().push_back(packet(10, p));
         }
@@ -2986,11 +2546,11 @@ mod tests {
     fn version_clears_pending_update_retry() {
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("UPDATE 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 update=1", "update command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 update=1", "update command sent");
         inbox.lock().unwrap().push_back(packet(10, "VERSION 10 0.4.1+x"));
         wait_for_log(&state, |l| l == "VERSIONRX 10 0.4.1+x", "version received");
         std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
-        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
+        let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 10 CMD 10 2 update=1").count();
         assert_eq!(sends, 1, "the update must not be re-sent once the node announced itself");
     }
 
@@ -2998,7 +2558,7 @@ mod tests {
     fn version_report_completes_pending_reboot() {
         let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
         cmd_tx.send("REBOOT 10".to_string()).unwrap();
-        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 reboot=1", "reboot command sent");
+        wait_for_log(&state, |l| l == "TX 10 CMD 10 2 reboot=1", "reboot command sent");
         // The node restarts before its ack gets through, then announces itself.
         inbox.lock().unwrap().push_back(packet(10, "VERSION 10 0.2.0+x"));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -3013,7 +2573,7 @@ mod tests {
         }
         // No further reboot commands after the retry interval.
         std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
-        let resends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 reboot=1").count();
+        let resends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 10 CMD 10 2 reboot=1").count();
         assert_eq!(resends, 1, "the reboot must not be re-sent once the node announced itself");
     }
 
@@ -3023,7 +2583,8 @@ mod tests {
     /// HeartbeatIntervalSecs.
     #[test]
     fn test_run_daemon_loop_sends_command_frame_on_setcfg() {
-        let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
+        let store = Arc::new(crate::meos::store::Store::open(":memory:").unwrap());
+        let competition_id: SharedCompetitionId = Arc::new(Mutex::new("comp".to_string()));
         let radio: Box<dyn Radio> = Box::new(FakeRadio { sent: Vec::new(), to_receive: Default::default() });
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
         let (_si_tx, si_rx) = std::sync::mpsc::channel();
@@ -3032,15 +2593,15 @@ mod tests {
 
         std::thread::spawn(move || {
             let _ = run_daemon_loop(
-                DaemonIdentity { own_addr: 2, dest: 1, heartbeat_interval: 0, beacon_interval: 0, relay: false },
-                cmd_rx, radio, si_rx, punch_buffer, state,
+                DaemonIdentity { own_addr: 2, beacon_interval: 0 },
+                cmd_rx, radio, si_rx, store, competition_id, state,
             );
         });
 
         cmd_tx.send("SETCFG 10 sf=11".to_string()).unwrap();
 
         let expected_frame = Frame::Command { target: 10, commander: 2, setting: Setting::Sf(11) };
-        let expected_tx = format!("TX 1 {}", expected_frame.encode());
+        let expected_tx = format!("TX 10 {}", expected_frame.encode());
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let sent = state_for_check.lock().unwrap().log.iter().any(|e| e.line == expected_tx);

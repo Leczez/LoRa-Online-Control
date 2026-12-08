@@ -33,8 +33,6 @@ const HELP_TEXT: &[&str] = &[
     "  /queryversion <target-addr>          ask a node to report its firmware version",
     "  /competitionid <id>                  change the competition id pushed to roc-server",
     "  /testpunch <card_id> <station> <time_s>  inject a synthetic test punch",
-    "  /clearpunch <id>                     abandon one stuck unsent local punch",
-    "  /clearpunches                        abandon every stuck unsent local punch",
     "  /expected <a,b,...>                  nodes the status line should expect (empty: off)",
     "  /testcard <card>                     card number test punches use (empty: none)",
     "  /nodetestpunch <addr> [control]      make a node send a test punch over LoRa",
@@ -527,16 +525,6 @@ fn format_entry(entry: &LogEntry) -> Line<'static> {
                 Style::default().fg(Color::Magenta).add_modifier(Modifier::ITALIC),
             ),
         ]),
-        LogEntry::ClearPunchResult { timestamp, message } => Line::from(vec![
-            Span::styled(
-                format!("[{}] ", timestamp),
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
-            ),
-            Span::styled(
-                format!("CLEAR {}", message),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
-            ),
-        ]),
         LogEntry::Info { timestamp, message } => Line::from(vec![
             Span::styled(
                 format!("[{}] ", timestamp),
@@ -847,22 +835,6 @@ pub fn run_app(
                                             message: "usage: /testpunch <card_id> <station> <time_s>".to_string(),
                                         }),
                                     }
-                                } else if let Some(val) = msg.strip_prefix("/clearpunch ") {
-                                    match val.trim().parse::<i64>() {
-                                        Ok(id) => match radio.clear_punch(id) {
-                                            Ok(()) => {} // confirmed later via CLEARPUNCHOK, not here
-                                            Err(e) => app.push_log(LogEntry::Error { timestamp: ts, message: e.to_string() }),
-                                        },
-                                        Err(_) => app.push_log(LogEntry::Error {
-                                            timestamp: ts,
-                                            message: "usage: /clearpunch <id>".to_string(),
-                                        }),
-                                    }
-                                } else if msg.trim() == "/clearpunches" {
-                                    match radio.clear_all_punches() {
-                                        Ok(()) => {} // confirmed later via CLEARPUNCHESOK, not here
-                                        Err(e) => app.push_log(LogEntry::Error { timestamp: ts, message: e.to_string() }),
-                                    }
                                 } else if msg.trim() == "/help" {
                                     for line in HELP_TEXT {
                                         app.push_log(LogEntry::Info { timestamp: ts.clone(), message: line.to_string() });
@@ -976,16 +948,6 @@ pub fn run_app(
                     crate::backend::StatusEvent::TestPunchOk { card_id, station, time_s } => {
                         app.push_log(LogEntry::TestPunchResult {
                             timestamp: timestamp(), card_id, station, time_s,
-                        });
-                    }
-                    crate::backend::StatusEvent::ClearPunchOk { id } => {
-                        app.push_log(LogEntry::ClearPunchResult {
-                            timestamp: timestamp(), message: format!("cleared punch {id}"),
-                        });
-                    }
-                    crate::backend::StatusEvent::ClearPunchesOk { count } => {
-                        app.push_log(LogEntry::ClearPunchResult {
-                            timestamp: timestamp(), message: format!("cleared {count} punch(es)"),
                         });
                     }
                     crate::backend::StatusEvent::PunchAckOk { card_id, acked_by } => {

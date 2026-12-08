@@ -61,20 +61,6 @@ pub struct Args {
     #[arg(long, env = "LORA_ADDR", default_value_t = 0)]
     pub addr: u16,
 
-    /// Destination address for sent messages (0-65535). For a node acting
-    /// as a relay (--relay), this also doubles as the next hop for traffic
-    /// it forwards on behalf of other nodes.
-    #[arg(long, env = "LORA_DEST", default_value_t = 1)]
-    pub dest: u16,
-
-    /// Act as a relay: forward punches/acks/commands this node receives
-    /// that aren't its own, on toward --dest, rather than treating itself
-    /// as the final consumer. A node can be a relay and still have its own
-    /// local SI reader — the two roles are independent (see the "Relay
-    /// Nodes" section of docs/protocols/lora_online_control_protocol.md).
-    #[arg(long, env = "LORA_RELAY", default_value_t = false)]
-    pub relay: bool,
-
     /// TX power in dBm (2-20; the driver clamps to that range). Default 10
     /// is the EU limit (10mW ERP) for the 433.05-434.79MHz band — with an
     /// antenna gain above 0dBd, lower this to stay legal.
@@ -85,56 +71,20 @@ pub struct Args {
     #[arg(long, env = "LORA_HEARTBEAT_INTERVAL", default_value_t = 60)]
     pub heartbeat_interval: u64,
 
-    /// Address:port this daemon's own GET /health check server binds, so
-    /// roc-server (or an operator) can confirm it's alive over the network —
-    /// separate from the LoRa radio link's own liveness signal.
-    #[arg(long, env = "LORA_HEALTH_LISTEN", default_value = "0.0.0.0:8081")]
-    pub health_listen: String,
-
-    /// roc-server's health-check URL (e.g. http://100.x.y.z:8080/health).
-    /// If unset, this daemon doesn't check roc-server's reachability at all
-    /// (it still serves its own /health regardless).
-    #[arg(long, env = "LORA_ROC_HEALTH_URL")]
-    pub roc_health_url: Option<String>,
-
-    /// How often to check roc-server's health endpoint, in seconds.
-    #[arg(long, env = "LORA_HEALTH_CHECK_INTERVAL_SECS", default_value_t = 30)]
-    pub health_check_interval_secs: u64,
-
     /// Address:port for the browser-facing status dashboard (node health,
     /// packet log, send-a-test-punch form) — separate from --health-listen,
     /// which is deliberately minimal/machine-readable only.
     #[arg(long, env = "LORA_WEB_LISTEN", default_value = "0.0.0.0:8082")]
     pub web_listen: String,
 
-    /// Path to the persistent punch buffer (SQLite). Every punch, local or
-    /// remote, is recorded here before anything else happens to it.
-    #[arg(long, env = "LORA_PUNCH_DB", default_value = "/var/lib/lora-server/punches.db")]
-    pub punch_db: String,
+    /// The database (SQLite): every punch, where MeOS reads it, and the
+    /// settings saved from the pages.
+    #[arg(long, env = "LORA_DB", default_value = "/var/lib/lora-online-control/loc.db")]
+    pub db: String,
 
-    /// URL of the remote roc-server's ingestion endpoint (e.g.
-    /// http://100.x.y.z:8080/punches). If unset, punches are still buffered
-    /// locally but never pushed anywhere.
-    #[arg(long, env = "LORA_PUSH_TO")]
-    pub push_to: Option<String>,
-
-    /// How often the background pusher checks the buffer for unsent punches.
-    #[arg(long, env = "LORA_PUSH_INTERVAL_SECS", default_value_t = 10)]
-    pub push_interval_secs: u64,
-
-    /// The current competition's ID — mandatory, and must equal whatever
-    /// roc-server's own --competition-id/ROC_SERVER_COMPETITION_ID is set
-    /// to. Sent with every punch pushed to roc-server (see pusher.rs);
-    /// roc-server rejects a push whose competition_id doesn't match its own
-    /// configured value, and only ever serves /mip and /roc punches tagged
-    /// with the current one — this is what actually stops a previous
-    /// event's punches from leaking into a new one that reuses the same
-    /// roc-server (see roc-server's own Args::competition_id doc comment
-    /// for the full rationale). Runtime-changeable without a restart via
-    /// POST /setcompetitionid (web.rs) or lora-tui's /competitionid
-    /// command — this value is only a *starting* point for whatever a
-    /// technician sets at the start of an event, not fixed at boot like
-    /// most of the other settings here.
+    /// The current competition's ID — mandatory. Punches are stored under
+    /// it and MeOS only gets punches of the ID it asks with. Only the
+    /// starting value: one saved from a page wins (settings.rs).
     #[arg(long, env = "LORA_COMPETITION_ID")]
     pub competition_id: String,
 
