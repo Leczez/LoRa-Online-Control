@@ -88,6 +88,15 @@ pub struct Args {
     #[arg(long, env = "LOC_DB", default_value = "/var/lib/lora-online-control/loc.db")]
     pub db: String,
 
+    /// roc-server's 0.4.x database, imported once on the first start
+    /// (import.rs); the container mounts its volume here read-only.
+    #[arg(long, env = "LOC_ROC_IMPORT_DB", default_value = "/var/lib/roc-server-import/punches.db")]
+    pub roc_import_db: String,
+
+    /// lora-server's 0.4.x punch buffer, imported the same way.
+    #[arg(long, env = "LOC_LORA_IMPORT_DB", default_value = "/var/lib/lora-server/punches.db")]
+    pub lora_import_db: String,
+
     /// The current competition's ID — mandatory. Punches are stored under
     /// it and MeOS only gets punches of the ID it asks with. Only the
     /// starting value: one saved from a page wins (settings.rs).

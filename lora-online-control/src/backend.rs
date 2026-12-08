@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sx127x::ReceivedPacket;
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
@@ -383,6 +383,24 @@ fn log_event(state: &crate::daemon_state::SharedState, msg: String) {
 fn open_store(args: &Args, competition_id: &SharedCompetitionId) -> Result<Arc<crate::meos::store::Store>> {
     if let Some(parent) = std::path::Path::new(&args.db).parent() {
         std::fs::create_dir_all(parent).ok();
+    }
+    // First start after 0.4.x: carry its data over (refuses to start if
+    // that fails, so nothing is lost silently).
+    let imported = crate::import::import_legacy(
+        std::path::Path::new(&args.db),
+        Some(std::path::Path::new(&args.roc_import_db)),
+        Some(std::path::Path::new(&args.lora_import_db)),
+        &args.competition_id,
+    )
+    .context("importing the 0.4.x databases")?;
+    if let Some(r) = imported {
+        log::warn!(
+            "imported 0.4.x data: {} roc-server punch(es), {} unpushed lora-server punch(es) under competition {:?}",
+            r.roc_punches, r.lora_unpushed, r.competition_id
+        );
+        if let Some(l) = r.lora_competition_id {
+            log::warn!("lora-server had competition ID {l:?}, roc-server {:?}: kept roc-server's", r.competition_id);
+        }
     }
     let store = Arc::new(crate::meos::store::Store::open(&args.db)?);
     let initial = crate::settings::initial_competition_id(&store, &args.competition_id);
