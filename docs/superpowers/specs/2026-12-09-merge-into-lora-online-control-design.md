@@ -216,6 +216,16 @@ that name lora-server/roc-server; a short "upgrading to 0.5.0" section (what
 changes on the host, MeOS address unchanged on a Pi). VERSION → 0.5.0 in its
 own commit.
 
+### 8. Looking ahead: several ESP32 base stations
+
+The next project lets several ESP32 bases connect at once, over 4G or Wi-Fi.
+Not built here, but nothing in this merge may assume exactly one radio for
+good: keep the radio behind the `Radio` abstraction and keep per-node
+signal data (RSSI, last heard) in a shape that can later be kept per base.
+That project brings duplicate filtering (the same punch heard by two bases),
+choosing one base to ack and to carry commands for a node, beacon timing
+between bases, and per-base status on the Monitor.
+
 ## Testing
 
 - Moved tests keep passing (roc store, `/roc`, `/mip`, monitor rules,
