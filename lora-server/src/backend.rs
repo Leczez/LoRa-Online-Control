@@ -1214,8 +1214,12 @@ fn run_daemon_loop(
                         // ack attempt — self-healing without needing the ack
                         // path itself to be reliable.
                         let ack = crate::protocol::encode_punch_ack(origin, readout.card_id);
-                        if let Err(e) = radio.send(pkt.src_addr, &ack) {
-                            log::error!("failed to ack punch: {}", e);
+                        match radio.send(pkt.src_addr, &ack) {
+                            Ok(()) => log_event(&state, format!("TX {} {}", pkt.src_addr, describe_payload(&ack))),
+                            Err(e) => {
+                                log::error!("failed to ack punch: {}", e);
+                                log_event(&state, format!("ERR punch ack to {}: {}", pkt.src_addr, e));
+                            }
                         }
                     } else if relay {
                         // Not ours to consume — pass it on toward our own
@@ -2332,6 +2336,16 @@ mod tests {
     /// overheard punches through a real (non-relay) daemon loop — one
     /// addressed to it, one not — and confirms only the addressed one ends
     /// up buffered.
+    #[test]
+    fn punch_ack_shows_in_the_traffic_log() {
+        let punch = crate::sportident::CardReadout {
+            card_id: 511764,
+            punches: vec![crate::sportident::ControlPunch { station: 31, time_s: 100 }],
+        }.to_payload(10, 2);
+        let (_cmd_tx, state, _inbox) = run_loop_with(2, vec![packet(10, &punch)]);
+        wait_for_log(&state, |l| l == "TX 10 PACK node=10 card=511764", "punch ack logged as TX");
+    }
+
     #[test]
     fn test_run_daemon_loop_only_consumes_punches_addressed_to_own_addr() {
         let punch_buffer = Arc::new(crate::punch_buffer::PunchBuffer::open(":memory:").unwrap());
