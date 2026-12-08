@@ -10,5 +10,5 @@ FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libudev1 \
     && rm -rf /var/lib/apt/lists/*
-COPY lora-server lora-tui /usr/local/bin/
-ENTRYPOINT ["/usr/local/bin/lora-server"]
+COPY lora-online-control lora-tui /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/lora-online-control"]

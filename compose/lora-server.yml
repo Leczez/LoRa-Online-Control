@@ -18,7 +18,7 @@ x-podman:
 services:
   lora-server:
     build:
-      context: ../lora-server/container
+      context: ../lora-online-control/container
       # Fingerprint of the sources the binaries were built from — deploy.py
       # compares it to skip rebuilding an unchanged service.
       labels:

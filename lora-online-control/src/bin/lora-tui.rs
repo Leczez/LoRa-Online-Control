@@ -19,5 +19,5 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    lora_server::backend::attach(&args.server_url, args.dest)
+    lora_online_control::backend::attach(&args.server_url, args.dest)
 }

@@ -207,8 +207,8 @@ marimo/_lsp/
 __marimo__/
 
 # Binaries copied in by scripts/deploy.py before building the lora-server image
-/lora-server/container/lora-server
-/lora-server/container/lora-tui
+/lora-online-control/container/lora-online-control
+/lora-online-control/container/lora-tui
 /roc-server/container/roc-server
 /dashboard/container/dashboard
 
@@ -223,3 +223,4 @@ schematics/**/output/
 .kicad-mcp/
 fp-info-cache
 *-backups/
+/lora-online-control/container/lora-server

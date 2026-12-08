@@ -1,5 +1,5 @@
 use clap::Parser;
-use lora_server::Args;
+use lora_online_control::Args;
 
 fn load_env_file(path: &str) {
     if let Ok(content) = std::fs::read_to_string(path) {
@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
 
     log::info!(
         "lora-server {} starting on SPI (reset pin {}) addr {} dest {} freq {}MHz sf {} bw {}Hz heartbeat {}s",
-        lora_server::version::VERSION, args.reset_pin, args.addr, args.dest, args.freq, args.sf, args.bw_hz, args.heartbeat_interval
+        lora_online_control::version::VERSION, args.reset_pin, args.addr, args.dest, args.freq, args.sf, args.bw_hz, args.heartbeat_interval
     );
-    lora_server::backend::run(args)
+    lora_online_control::backend::run(args)
 }

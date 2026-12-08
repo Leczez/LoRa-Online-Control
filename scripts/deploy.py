@@ -67,8 +67,8 @@ COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml
                  "all": "all.yml"}
 # Everything is compiled on the deploying machine (cross); the host only gets
 # the compose files and each service's runtime image context with its binary.
-SYNC_PATHS = ["compose", "lora-server/container", "roc-server/container", "dashboard/container"]
-LORA_IMAGE_CONTEXT = "lora-server/container"
+SYNC_PATHS = ["compose", "lora-online-control/container", "roc-server/container", "dashboard/container"]
+LORA_IMAGE_CONTEXT = "lora-online-control/container"
 
 
 @dataclass(frozen=True)
@@ -80,8 +80,8 @@ class Service:
 
 
 SERVICES = {
-    "lora-server": Service("lora-server", ("lora-server", "lora-tui"), "lora-server/container",
-                           ("lora-server", "sx127x", "monitor-rules")),
+    "lora-server": Service("lora-server", ("lora-online-control", "lora-tui"), "lora-online-control/container",
+                           ("lora-online-control", "sx127x", "sx126x", "monitor-rules")),
     "roc-server": Service("roc-server", ("roc-server",), "roc-server/container", ("roc-server",)),
     "dashboard": Service("dashboard", ("dashboard",), "dashboard/container", ("dashboard", "monitor-rules")),
 }
