@@ -10,11 +10,11 @@ Wire format: "SI Master Clock" in `docs/protocols/lora_online_control_protocol.m
 
 ## Where the right time comes from
 
-The base station's beacon (every `LORA_BEACON_INTERVAL`, default 60 s)
+The base station's beacon (every `LOC_BEACON_INTERVAL`, default 60 s)
 carries its clock and time zone. A node sets its own clock from the first
 beacon it hears after boot and keeps it in step with every later one. Until
 then it is **not synced**: it reports no master offset and refuses to set a
-master. So the base's clock must be right — the lora-server page shows it
+master. So the base's clock must be right — the Radio page shows it
 with its time zone ("Clock" under Status, flagged if the zone differs from
 your browser's); the Pi gets its time from NTP over Wi-Fi and its zone from
 the host (`/etc/localtime`, mounted into the container).
@@ -29,7 +29,7 @@ against every punch the master sends. When it's more than
 
 - competition monitor and lora-tui: "Node 10: SI master clock off by +3 h
   12 min — send Set SI clock";
-- lora-server page and lora-tui details: "SI master clock off by …";
+- Radio page and lora-tui details: "SI master clock off by …";
 - pcb-v1 OLED: `SI   clock +3h12m`.
 
 A master that doesn't understand GET TIME (old firmware, extended protocol
@@ -39,7 +39,7 @@ off) gives no offset and no warning — only the punch check.
 
 - lora-tui: select the node, press `k`, confirm with `y` — or `/settime 10`,
   `/settime all`.
-- lora-server page / competition monitor: "Set SI clock" on the node, or "Set
+- Radio page / Monitor page: "Set SI clock" on the node, or "Set
   SI clock on all nodes".
 
 The result shows on the node: `ok` (the master now reads back within 2 s of

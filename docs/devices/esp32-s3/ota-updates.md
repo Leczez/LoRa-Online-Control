@@ -2,7 +2,7 @@
 
 Nodes can install new firmware over your home Wi-Fi when told to over LoRa:
 publish a build on the base station, then press Update in lora-tui or on the
-lora-server page. How it works on the wire: the protocol doc,
+Radio page. How it works on the wire: the protocol doc,
 "Firmware Updates over Wi-Fi". Design:
 `docs/superpowers/specs/2026-12-05-ota-updates-design.md`.
 
@@ -15,7 +15,7 @@ fill it in:
 |---|---|
 | `OTA_WIFI_SSID`, `OTA_WIFI_PASS` | your home network |
 | `OTA_WIFI_SSID2`, `OTA_WIFI_PASS2` | optional second network, tried when the first fails |
-| `OTA_BASE_URL` | where lora-server runs; default `http://lora-base-station.local:8082` (mDNS). Use the Pi's IP if `.local` names don't resolve on your network |
+| `OTA_BASE_URL` | where LoRa Online Control runs; default `http://lora-base-station.local:8080` (mDNS; nodes built before 0.5.0 use `:8082`, which the server still answers on). Use the Pi's IP if `.local` names don't resolve on your network |
 
 The details are compiled into the firmware, so a later update can also
 change them.
@@ -62,17 +62,17 @@ uv run scripts/deploy.py esp32-node lora-base-station
 
 This builds the firmware for **both boards** (same version), makes the app
 images, and copies `esp32-node-proto.*` and `esp32-node-pcb-v1.*` with their
-version lines to `/var/lib/lora-server/firmware` on the Pi. lora-server's
+version lines to `/var/lib/lora-online-control/firmware` on the Pi. the server's
 page then shows "Node firmware (proto)" and "(pcb-v1)". The script refuses
 without `OTA_WIFI_SSID` (nodes updated to such a build could only be updated
 over USB again), refuses if either build fails or doesn't fit a slot, and
 skips boards whose build is already published.
 
 **The firmware contains your Wi-Fi password** (anyone with the file can
-read it). lora-server therefore only hands it out while a node is updating
+read it). The server therefore only hands it out while a node is updating
 (requested within the last 5 minutes and not finished); the rest of the
 time, including at competitions, `/firmware/…` answers 404. The file itself
-stays on the Pi in `/var/lib/lora-server/firmware` — delete it there if the
+stays on the Pi in `/var/lib/lora-online-control/firmware` — delete it there if the
 Pi goes somewhere you don't trust.
 
 Only a **newer** version installs (SemVer from the repo's `VERSION` file),
@@ -84,7 +84,7 @@ roll back to an older one).
 
 - **lora-tui:** select the node and press `u`, or type `/update 10`,
   `/update all` or `/update 10 force`; confirm with `y`.
-- **lora-server page:** "Update" on a node card, or "Update all nodes".
+- **Radio page:** "Update" on a node card, or "Update all nodes".
 
 "Update all" sends the command to one node at a time: the next node gets it
 once the previous one has acked (or given up), so their replies don't

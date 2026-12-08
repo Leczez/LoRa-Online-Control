@@ -14,7 +14,7 @@ Previously implemented as a plaintext deployment-ID prefix sent on *every*
 frame (`--network-id`/`NetworkFilteredRadio`) — removed as part of a wire
 protocol efficiency pass, since it cost airtime on every single packet for
 something the radio's own hardware can already do for free: the LoRa
-**sync word** (`--sync-word`/`LORA_SYNC_WORD` on lora-server,
+**sync word** (`--sync-word`/`LOC_SYNC_WORD` on the base station,
 `NodeConfig::sync_word` on esp32-node — see "RF Parameters" below for how
 that gets set/verified) is checked by the chip itself during preamble
 detection, rejecting a
@@ -63,7 +63,7 @@ Two encodings coexist on this protocol, split by traffic volume:
   a typical HB drops from 12 bytes to 5; a PACK drops from 15 to 7.
 
 - **CMD, ACK, VQUERY, VERSION, and CACK stay plain ASCII text**
-  (`lora-server/src/protocol.rs`'s `Frame` enum). Each of these is sent at
+  (`lora-online-control/src/protocol.rs`'s `Frame` enum). Each of these is sent at
   most a handful of times per node per session — a boot announcement, an
   occasional settings change — so the airtime cost of decimal-text framing
   is negligible in aggregate, and staying human-readable in `lora-tui`'s
@@ -74,12 +74,12 @@ Two encodings coexist on this protocol, split by traffic volume:
 *before* attempting any UTF-8 decode of a payload — `String::from_utf8_lossy`
 silently substitutes invalid byte sequences rather than failing, which would
 corrupt a genuinely binary PUNCH/PACK/HB payload instead of just failing to
-match it. Both `lora-server` (`backend.rs`'s receive loop) and `esp32-node`
+match it. Both `lora-online-control` (`backend.rs`'s receive loop) and `esp32-node`
 (`main.rs`'s receive loop) check the binary shapes first and only fall back
 to text for whatever's left.
 
 **Logging stays fully readable despite the wire bytes not being.** Every
-log line — journal output, and the dashboard/`lora-tui` traffic log alike —
+log line — journal output, and the Radio page's/`lora-tui`'s traffic log alike —
 shows a decoded human-readable description (`describe_payload` in
 `backend.rs`) rather than the raw bytes, so this efficiency pass costs
 nothing in field debuggability; only the actual over-the-air bytes shrank.
@@ -129,7 +129,7 @@ transmitted. Delivery over the radio link itself works as **stop-and-wait**:
   overhears it checks `dest == own_addr` before reacting: only the
   addressed node buffers and acks it. A non-addressed, non-relay node still
   logs it — decoded back to a readable description, not the raw wire bytes
-  — in `lora-tui`'s packet log or the web dashboard, full visibility into
+  — in `lora-tui`'s packet log or the Radio page, full visibility into
   everything overheard, it just doesn't buffer or ack. A relay forwards the
   raw bytes unchanged, so `dest` stays the true final destination through
   every hop rather than needing to be rewritten per-hop. (`Frame::Command`/
@@ -154,146 +154,137 @@ transmitted. Delivery over the radio link itself works as **stop-and-wait**:
   only needs to name it — no separate sequence number was needed on top of
   what `PUNCH` already carries.
 
-## lora-server ↔ roc-server reachability
+## LoRa Online Control (the base station program)
 
-Separate from the LoRa-radio heartbeat below: `lora-server` and `roc-server`
-each expose a plain `GET /health` over HTTP, and each can optionally run a
-background thread that polls the *other's* `/health` on an interval
-(`--roc-health-url` on lora-server, `--lora-health-url` on roc-server; both
-default-off, and logging only on state transitions so a healthy link
-doesn't spam the log). This checks the network path between the two
-servers, independent of whether punches are actually flowing — a
-`lora-server` with nothing to push would otherwise give no signal at all
-that its link to `roc-server` is down until a punch actually needed to go
-out.
+Since 0.5.0 one program, `lora-online-control` (one container,
+`compose/lora-online-control.yml`), does what lora-server, roc-server and
+the competition monitor (`dashboard`) did as three: it runs the radio, stores
+every punch where MeOS reads it, and serves the pages. Design:
+`docs/superpowers/specs/2026-12-09-merge-into-lora-online-control-design.md`.
+It is a base station only — no field-node or relay role (see "Relay Nodes").
 
-On lora-server, `/health` starts serving *before* the radio hardware is
-even opened, not after — and reports `200 ok` only once the SX1276/RFM95W
-module has actually responded, `503 lora module not found` while still
-retrying. Starting it later (after a successful radio connect, as this
-originally shipped) meant a daemon stuck retrying "SPI module not
-responding" forever looked identical from outside to the process not
-running at all — `/health` simply wasn't listening yet during that window.
+**Punches.** A punch from a node, from an SI reader on the base, or a test
+punch is stored in the one SQLite database (`LOC_DB`, default
+`/var/lib/lora-online-control/loc.db`) under the current competition ID,
+and only then is the node acked — without the ack the node keeps the punch
+and resends it. There is no push queue any more, and no duplicate
+filtering (a punch resent after a lost ack reaches MeOS twice, as before).
 
-Both run as podman-compose containers (`compose/lora-server.yml`,
-`compose/roc-server.yml`, or `compose/all.yml` for both on one host, the
-usual Pi setup) with host networking, so on one host they reach each other
-at `127.0.0.1` exactly as two native processes would.
+### Web server
 
-## lora-server web API (dashboard + lora-tui transport)
+One HTTP server on `LOC_LISTEN` (default `0.0.0.0:8080`, the port MeOS used
+for roc-server) and, while nodes or a `lora-tui` from 0.4.x are around, the
+same on `LOC_LEGACY_LISTEN` (default `0.0.0.0:8082`; empty = off; a busy
+port is logged, not fatal). It is the pages, the API and `lora-tui`'s *only*
+transport: `lora-tui` is a plain HTTP client (`--server-url` /
+`LOC_SERVER_URL`, default `http://127.0.0.1:8080`), so it can attach from
+another machine.
 
-`lora-server` embeds an HTTP server (`--web-listen`, default
-`0.0.0.0:8082`) that is both a browser-facing status dashboard and
-`lora-tui`'s *only* transport when attaching to a running daemon — there is
-no other control channel; `lora-tui` is a plain HTTP client, so it can
-attach to a `lora-server` on a different machine, not just one on the same
-host.
+Pages: `/` Radio, `/meos` MeOS, `/monitor` Monitor (each links the other
+two). `GET /health` → 200 `ok`.
 
-- `GET /status.json` — this daemon's own `own_addr`, radio/roc-server
-  reachability, the per-node health table, and the recent packet log.
-  `own_addr` is what `lora-tui` displays as its own address on attach —
-  discovered from the daemon rather than taken from a `--addr` flag of its
-  own (which it doesn't have), since a hardcoded client-side default has no
-  way to stay correct across different daemons you might point it at. Each
-  log line carries a monotonically increasing `seq` (never reused, even
-  once the line itself ages out of the bounded history) so a polling client
-  can tell "new since last poll" apart from "same line, just formatted with
-  a fresher age" — comparing the line text alone can't do that. `lora-tui`'s
-  `HttpRadio` (`backend.rs`) polls this every 500ms, tracks the highest
-  `seq` it's seen, and feeds any newer lines through
-  `parse_rx_line`/`parse_status_line` — reusing 100% of the existing
-  packet/heartbeat/command-ack display logic.
-  It also carries what the competition monitor needs: each node's
-  `last_heard_secs_ago` and `last_rssi` (heartbeats update it too),
-  `started_secs_ago`, `heartbeat_interval_secs`, `push` (punches waiting for
-  roc-server and the last push success/error), `expected_nodes`,
-  `test_card_id`, `node_test_punches` (each node's latest test punch:
-  `commanded` → `acked` → `received`, or `failed`), and `dashboard_url`.
-  Fields are only ever added, never renamed.
-- `GET /` — a static status page that renders itself from `/status.json`.
+- `GET /status.json` — the base's `own_addr`, `version`, `competition_id`,
+  `radio_ready`, the per-node table, the recent packet log, `meos` (below)
+  and `problems` (the Monitor's warnings, below). Each log line carries a
+  monotonically increasing `seq` (never reused, even once the line ages out
+  of the bounded history) so a polling client can tell "new since last poll"
+  apart from "same line, fresher age". `lora-tui`'s `HttpRadio`
+  (`backend.rs`) polls this every 500 ms and feeds newer lines through
+  `parse_rx_line`/`parse_status_line`. Also: each node's
+  `last_heard_secs_ago` and `last_rssi`, `started_secs_ago`,
+  `heartbeat_interval_secs`, `expected_nodes`, `test_card_id`,
+  `node_test_punches` (`commanded` → `acked` → `received`, or `failed`),
+  `base_tx_power_dbm`, `base_time`, `base_temp_c` and `firmware`. 0.5.0
+  removed `roc_reachable`, `push` and `dashboard_url`.
+- `meos` — what MeOS reads: `competition_id`, `meos` (last accepted poll:
+  age, protocol, lastId; last rejected poll: age and the competition ID it
+  carried), `store` (`latest_id`, `unfetched` — null until MeOS has polled
+  since start — and the oldest unfetched age), `recent_punches` (last 30,
+  each `fetched` once MeOS has polled past its id), `sources` (punches per
+  node) and `competitions` (every competition ID with stored punches:
+  `competition_id`, `punches`, `first_received`, `last_received` as
+  ISO-8601 UTC, newest activity first).
+- `GET /roc` (`unitId` = competition ID, `lastId`) and `GET /mip`
+  (`competition` header, `LastId` header or `lastid`) — what MeOS's Online
+  Input polls, unchanged from roc-server: punches of the current competition
+  after the given id; 403 for another competition ID. Punch ids are
+  AUTOINCREMENT, never reused.
+- `POST /setcompetitionid` (form `competition_id`) — saved, so a restart
+  keeps it; `LOC_COMPETITION_ID` only applies until one is saved.
+- `POST /clearcompetition` (form `competition_id`, `confirm`) — deletes one
+  competition's punches when `confirm` repeats the ID exactly (400
+  otherwise), answers `{"deleted": n}`.
 - `POST /testpunch` (form: `card_id`, `station`, and `time_s` or `time` as
-  `HH:MM[:SS]`) — injects a synthetic punch tagged `source="test"` through
-  the real send/retry/ack pipeline.
+  `HH:MM[:SS]`) — stores a punch tagged `source="test"`, without the radio.
 - `POST /nodetestpunch` (form: `addr`, optional `station`, default = `addr`)
   — asks that node to send a test punch over LoRa (the `TestPunch` command,
   see "Command Packets"), using the configured test card and the current
   local time. 400 `set a test card number first` when none is set.
 - `POST /setexpectednodes` (form: `expected_nodes`, e.g. `10, 11, 12`;
   empty turns it off) and `POST /settestcard` (form: `test_card_id`; empty
-  clears it) — saved in the punch database, so they survive a restart;
-  `LORA_EXPECTED_NODES` / `LORA_TEST_CARD_ID` only seed them. Answer 303
-  back to `/`, or 400 naming the bad value.
-- `POST /send` (raw text body, not form-encoded — a radio payload can
-  contain `&`/`=`) — sends to the daemon's currently configured `dest`. For
-  a human operator's manual/test sends; a plain-text body can't carry one
-  of the binary hot-path frames (see "Wire Format" above) without
-  corrupting it.
-- `POST /sendbin` (hex-encoded body) — byte-safe counterpart to `/send`,
-  used internally by `HttpRadio::send` (e.g. `lora-tui` forwarding a
-  directly attached SI reader's punches, or its own heartbeat, through a
-  remote daemon) rather than by a human. A malformed (odd-length or
-  non-hex) body 400s immediately.
-- `POST /setdest` (form: `dest`) — changes the daemon's `dest`.
-- `POST /cmd` (form: `target`, `heartbeat_interval_secs`) — originates a
-  Command Packet (see below) toward `target`, tracked with the same
-  retry/ack bookkeeping any command gets.
-- `POST /setcfg` (form: `target`, `setting` — the same `key=value` text
-  `Setting::encode()` produces, e.g. `sf=11`, `settings_mode=1`) — generic
-  counterpart to `/cmd` for any `Setting`, not just heartbeat interval; this
-  is what drives a settings-mode session (see "Command Packets" below).
-- `POST /clearpunch` (form: `id`) — permanently abandons one unsent local
-  punch (a genuine delete, not mark-sent, since it was never actually
-  delivered). If that punch happens to be the one currently in flight (mid
-  retry), the daemon also drops its in-memory retry state, not just the DB
-  row — otherwise it would keep retrying a payload whose backing row no
-  longer exists, forever, since nothing else would ever clear it.
-- `POST /clearpunches` (no body) — the same, but for every unsent local
-  punch at once.
+  clears it) — saved, so they survive a restart; `LOC_EXPECTED_NODES` /
+  `LOC_TEST_CARD_ID` only seed them. Answer 303 back to `/`, or 400 naming
+  the bad value.
+- `POST /send` (raw text body) and `POST /sendbin` (hex body) — `lora-tui`'s
+  raw sends, to the address set with `POST /setdest` (form `dest`; broadcast
+  until set). A debugging tool, not routing.
+- `POST /cmd` (form: `target`, `heartbeat_interval_secs`) and
+  `POST /setcfg` (form: `target`, `setting` — the `key=value` text
+  `Setting::encode()` produces, e.g. `sf=11`) — originate a Command Packet
+  (see below) to `target`, with the usual retry/ack bookkeeping.
+- `/askconfig`, `/askstatus`, `/ping`, `/reboot`, `/update`, `/settime`,
+  `/setbasepower` and `/firmware/…` — see their sections below.
 
-The command POST endpoints forward to the daemon's internal command channel,
-read by the same `run_daemon_loop` dispatch regardless of which endpoint a
-command came in on — a browser form and `lora-tui` are two callers of the
-same underlying commands.
+The command endpoints feed the daemon's internal command channel, read by
+the same `run_daemon_loop` dispatch whichever endpoint (or `lora-tui`) sent
+the command.
 
-## Competition monitor
+### Competition monitor
 
-The `dashboard` service (default port 8090, `compose/dashboard.yml`) fetches
-lora-server's and roc-server's `/status.json` server-side and serves one
-monitoring page. `GET /api/status` returns both payloads (or the error for a
-service that didn't answer within 5 s — longer than lora-server's own 2 s
-check of roc-server, so a roc-server outage can't make lora-server look down), the configured URLs, and `problems`:
-`{level: "warn"|"alarm", key, message}`, alarms first. Keys: `node:<addr>`,
-`lora`, `radio`, `roc`, `push`, `meos:poll`, `meos:rejected`,
-`meos:unfetched`. Thresholds come from `DASHBOARD_*_SECS` env vars.
-`POST /api/nodes/<addr>/testpunch` (optional form `station`) forwards to
-lora-server's `/nodetestpunch`; `POST /api/settime` (form `addr` = node or
-`all`) to lora-server's `/settime`.
+The `/monitor` page. `GET /api/status` returns `{version, lora, roc,
+problems, fetched_at}` — `lora` is `/status.json`, `roc` its `meos` part
+(the shape the separate dashboard service served). `problems`:
+`{level: "warn"|"alarm", key, message}`, alarms first; keys `node:<addr>`,
+`radio`, `meos:poll`, `meos:rejected`, `meos:unfetched` (from
+`monitor-rules`, shared with `lora-tui`). Limits: `LOC_MONITOR_*` settings.
+The page's actions: `POST /api/competition` (form `competition_id`; answers
+`{"lora": null, "roc": null}` when saved), `POST /api/settime`,
+`POST /api/competitions/clear` and `POST /nodetestpunch`.
 
-`POST /api/competition` (form `competition_id`) sets the competition ID on
-both services and answers `{lora, roc}` (null = saved, else the error), 502
-if either didn't take it. A `competition` problem is raised whenever the two
-services report different IDs.
+### Settings and upgrading to 0.5.0
 
-Both services save the competition ID (roc-server: `POST /setcompetitionid`,
-form `competition_id`; lora-server: the same route), so a restart keeps it;
-`LORA_COMPETITION_ID` / `ROC_SERVER_COMPETITION_ID` only apply until one is
-saved.
+Every setting is a `LOC_*` environment variable, read from
+`/etc/lora-online-control/env` (`scripts/deploy.py` writes and validates
+it). During 0.5.x the 0.4.x names still work when the `LOC_` one is unset,
+each with a warning at start-up (`legacy_env.rs`): `LORA_X` → `LOC_X`,
+`ROC_SERVER_COMPETITION_ID` → `LOC_COMPETITION_ID` (it wins over
+`LORA_COMPETITION_ID`), `ROC_SERVER_LISTEN` → `LOC_LISTEN`,
+`LORA_WEB_LISTEN` → `LOC_LEGACY_LISTEN`, `DASHBOARD_X` → `LOC_MONITOR_X`.
+Removed: `LORA_PUSH_TO`, `LORA_PUSH_INTERVAL_SECS`, `LORA_ROC_HEALTH_URL`,
+`LORA_HEALTH_LISTEN`, `LORA_HEALTH_CHECK_INTERVAL_SECS`,
+`LORA_DASHBOARD_URL`, `LORA_RELAY`, `LORA_DEST`, `ROC_SERVER_LORA_HEALTH_URL`,
+`ROC_SERVER_DASHBOARD_URL`, `ROC_SERVER_HEALTH_CHECK_INTERVAL_SECS`,
+`DASHBOARD_LISTEN`, `DASHBOARD_LORA_URL`, `DASHBOARD_ROC_URL` and the
+dashboard's push limits.
 
-roc-server's `/status.json` adds `competition_id`, `meos` (last accepted
-poll: age, protocol, lastId; last rejected poll: age and the competition ID
-it carried), `store` (`latest_id`, `unfetched` — null until MeOS has polled
-since start — and the oldest unfetched age) and `recent_punches` (last 30,
-each `fetched` once MeOS has polled past its id).
+**Upgrading a 0.4.x base station** is `scripts/deploy.py all
+lora-base-station`, nothing by hand:
 
-It also lists `competitions`: every competition ID with stored punches
-(`competition_id`, `punches`, `first_received`, `last_received` as ISO-8601
-UTC; newest activity first; punches from before competition IDs existed are
-left out). `POST /clearcompetition` (form `competition_id`, `confirm`)
-deletes one competition's punches when `confirm` repeats the ID exactly —
-400 otherwise — and answers `{"deleted": n}`. Punch IDs are AUTOINCREMENT,
-never reused, so MeOS's "after id N" polling stays correct. The competition
-monitor forwards the same form as `POST /api/competitions/clear`; both pages
-list the competitions with a "Clear…" button that asks for the ID.
+- it builds `/etc/lora-online-control/env` from the three old env files
+  (kept), and refuses a setup whose services ran on different machines;
+- once the new image is built it removes the old `lora-server`,
+  `roc-server` and `dashboard` containers (their volumes stay);
+- on its first start the program imports roc-server's punches with their
+  ids (MeOS keeps its place), lora-server's punches that never reached
+  roc-server (under roc-server's competition ID) and the saved settings
+  (`import.rs`; the old databases are mounted read-only and left as they
+  are). If that import fails the program doesn't start, and says why.
+
+MeOS keeps polling `http://<base>:8080/roc` (or `/mip`) — unchanged on a Pi.
+Nodes already in the field fetch firmware updates from `:8082`, which stays
+served; new node builds use `:8080`. Turn `LOC_LEGACY_LISTEN` off only once
+every node runs 0.5.x firmware. The pages move from :8082 (lora-server) and
+:8090 (monitor) to :8080.
 
 ## Heartbeats
 
@@ -325,7 +316,7 @@ covers every sender via its `flags` byte, replacing what used to be three
 separate text shapes:
 
 - No battery, no SI-master status (`flags` bits 0 and 1 both clear) — what
-  `lora-server` itself sends (a relay has neither concept), and older
+  `lora-online-control` itself sends (a relay has neither concept), and older
   firmware.
 - Battery only (`flags` bit 0 set, bit 1 clear) — a shape nothing currently
   emits, kept possible by the format without needing a distinct encoding.
@@ -409,7 +400,7 @@ doesn't answer.
 
 | Purpose | Request | Reply |
 |---|---|---|
-| Ask config | `CFGQUERY <target>` | `CFG <origin> addr=<a> dest=<d> freq_hz=<f> sf=<n> bw_hz=<b> cr=<c> sync_word=<s> tx_power_dbm=<p> hb_interval=<secs> board=<n>` (live values, the first nine keys required; `board` = 1 prototype, 2 pcb-v1 — numeric because lora-server ≤ 0.3.0 drops a `CFG` with any non-integer value) |
+| Ask config | `CFGQUERY <target>` | `CFG <origin> addr=<a> dest=<d> freq_hz=<f> sf=<n> bw_hz=<b> cr=<c> sync_word=<s> tx_power_dbm=<p> hb_interval=<secs> board=<n>` (live values, the first nine keys required; `board` = 1 prototype, 2 pcb-v1 — numeric because lora-online-control ≤ 0.3.0 drops a `CFG` with any non-integer value) |
 | Ask status | `STATQUERY <target>` | `STAT <origin> bat=<pct>/<mv>\|- si=<0\|1\|-> queue=<n> uptime=<secs>` (`queue` = punches the node still holds; counts as a heartbeat) |
 | Ping | `PING <seq> <path> <rssis>` | `PONG <seq> <path> <rssis>` |
 | Reboot | `CMD <target> <commander> reboot=1` | `ACK …`, then the node restarts |
@@ -424,7 +415,7 @@ ping can't multiply. It appends its RSSI and passes the packet on; the target
 answers with a `PONG` back along the path, which keeps collecting RSSIs. The
 originator matches `seq` and gets one reading per hop each way plus the
 round-trip time; it gives up after 4 s per hop each way. Forwarding isn't
-retried — the operator pings again. Nodes and lora-server (relay or not) all
+retried — the operator pings again. Nodes and lora-online-control (relay or not) all
 forward and answer pings; this is independent of `--relay`, so links can be
 tested before any relay is configured.
 
@@ -433,8 +424,8 @@ The node acks, then restarts. Because the restart can beat the ack, the
 commander also treats the node's boot `VERSION` announcement as confirmation
 and stops retrying — otherwise a retry would reboot it a second time.
 
-lora-server's web API for these: `POST /askconfig` (`addr`), `POST /askstatus`
-(`addr`), `POST /ping` (`path`: the stations after lora-server, e.g. `12` or
+The web API for these: `POST /askconfig` (`addr`), `POST /askstatus`
+(`addr`), `POST /ping` (`path`: the stations after lora-online-control, e.g. `12` or
 `10,12`), `POST /reboot` (`addr`). Answers appear in `/status.json` per node:
 `config {secs_ago, fields}`, `status {secs_ago, queue, uptime_s}`,
 `pings [{path, state: pending|answered|no_answer, rssis, rtt_ms, secs_ago}]`
@@ -446,7 +437,7 @@ secs_ago}`. lora-tui uses the same routes (`/askconfig`, `/askstatus`,
 
 A node can update its own firmware over the home Wi-Fi when told to over
 LoRa. The radio only carries the trigger and short progress reports; the
-image (~0.7 MB) comes over HTTP from lora-server. LoRa can't carry it:
+image (~0.7 MB) comes over HTTP from lora-online-control. LoRa can't carry it:
 ≈540 bit/s at SF11 plus the 10 % duty cycle would take 60+ hours per node.
 Design: `docs/superpowers/specs/2026-12-05-ota-updates-design.md`; how-to:
 `docs/devices/esp32-s3/ota-updates.md`.
@@ -478,7 +469,7 @@ failure leaves the running firmware in place and Wi-Fi off. A repeated
 **Rollback.** After an OTA restart the new image must confirm itself (once
 the radio is up and the main loop runs); if it crashes first, the bootloader
 returns to the previous image, whose `VERSION` then shows the old version.
-lora-server reports the outcome per node from the `VERSION` after
+lora-online-control reports the outcome per node from the `VERSION` after
 `downloading`: the downloaded version → `updated`, another → `rolled_back`;
 a `VERSION` while still `acked`/`checking` → `failed` (`restarted`). Like
 `VERSION` and `HB`, `OTA` frames are recorded from whoever overhears them and
@@ -488,10 +479,10 @@ aren't relayed.
 recognise `update=` and doesn't ack (lora-server shows `no_answer`); an older
 lora-server ignores `OTA` frames.
 
-lora-server's web API for this: `GET /firmware/esp32-node-<board>` (the
+The web API for this: `GET /firmware/esp32-node-<board>` (the
 version line) and `GET /firmware/esp32-node-<board>.bin` (the image), from
-`esp32-node-<board>.version` / `.bin` in `LORA_FIRMWARE_DIR` (default
-`/var/lib/lora-server/firmware`, filled for every board by
+`esp32-node-<board>.version` / `.bin` in `LOC_FIRMWARE_DIR` (default
+`/var/lib/lora-online-control/firmware`, filled for every board by
 `scripts/deploy.py esp32-node <host>`); unknown board, nothing published or
 no update in progress → 404. `POST /update` (`addr` = a
 node or `all`, optional `force=1`; `all` needs at least one known node).
@@ -501,7 +492,7 @@ node or `all`, optional `force=1`; `all` needs at least one known node).
 no_answer`. lora-tui: `/update <addr|all> [force]` and the `u` key, both with
 a y/n confirmation.
 
-lora-server sends `update=` to one node at a time (the next once the previous
+lora-online-control sends `update=` to one node at a time (the next once the previous
 one acked, reported progress or gave up) and stops retrying as soon as an
 `OTA` frame arrives; a late ack never moves a node's state backwards. The two
 firmware routes answer 404 unless some node is updating (requested within
@@ -511,8 +502,8 @@ image, and erases the spare slot before it starts the download.
 
 ## Base Station Beacon
 
-lora-server broadcasts a binary beacon `[0x04][unix_s: u32][utc_offset: i8
-in 15-minute units]` (see "Wire Format") every `LORA_BEACON_INTERVAL` seconds
+lora-online-control broadcasts a binary beacon `[0x04][unix_s: u32][utc_offset: i8
+in 15-minute units]` (see "Wire Format") every `LOC_BEACON_INTERVAL` seconds
 (default 60, 0 = off; 0.99 s on air at SF12 — the same as the text `BEACON
 <origin>` it replaced — under 2 % of the base's airtime). It carries the
 base's clock and time zone: nodes set their own clock from it (plus its time
@@ -554,19 +545,18 @@ manual.
 
 The node measures the offset with GET TIME when a master connects and after
 `siclock`, and from every autosend punch (12-hour time, compared modulo 12
-h); it doesn't poll. lora-server keeps it per node as `si_clock_offset_s`
+h); it doesn't poll. lora-online-control keeps it per node as `si_clock_offset_s`
 and the shared problem rule warns above 120 s: "Node 10: SI master clock off
 by +3 h 12 min — send Set SI clock".
 
-lora-server: daemon command `SETTIME <addr|all>` (`all` goes one node at a
+lora-online-control: daemon command `SETTIME <addr|all>` (`all` goes one node at a
 time), `POST /settime` (`addr` = node or `all`; 400 for anything else or
 `all` with no known nodes), per node `si_clock_set {state, offset_s,
 secs_ago}` with `state` one of `requested acked ok notsynced nomaster failed
 no_answer`, and top-level `base_time {unix_s, utc_offset_s}` in
 `/status.json`. lora-tui: `/settime <addr|all>` and the `k` key (y/n
 confirm). Buttons "Set SI clock" / "Set SI clock on all nodes" on the
-lora-server page and the competition monitor (`POST /api/settime`, forwarded
-to `/settime`).
+Radio page and the Monitor (`POST /api/settime`, the same as `/settime`).
 
 **Deploy order:** none needed for the beacon or field 3 (older nodes ignore
 the binary beacon, older bases skip field 3 by its length). An older node
@@ -574,7 +564,7 @@ doesn't know `siclock=` and doesn't ack it (`no_answer`).
 
 ## Version Reporting
 
-Every node and lora-server instance embeds its own build version
+Every node and lora-online-control instance embeds its own build version
 (`<semver>+<git-sha>[.dirty]` — see each crate's `version.rs`/`VERSION`
 const, and the repo-root `VERSION` file for the semver half). Two ways it
 reaches the base station:
@@ -600,7 +590,7 @@ Both are deliberately simple compared to `Command`/`Ack`:
   overheard `HB`. This is a one-off diagnostic value, not safety-critical
   config, so the complexity of `Command`'s retry-tracked, relay-aware
   exchange isn't worth it here.
-- **`lora-server` acks every `VersionReport` it receives with a
+- **`lora-online-control` acks every `VersionReport` it receives with a
   `ConfigAck`** (see "RF Parameters" below), whether that report was a
   `VQUERY` reply or the unprompted boot announcement — it doesn't
   distinguish which prompted it, since either is equally valid proof the
@@ -616,6 +606,11 @@ Both are deliberately simple compared to `Command`/`Ack`:
   commander routing, same as `HB`.
 
 ## Relay Nodes
+
+**Since 0.5.0 nothing implements relaying:** it was a lora-server role
+(`--relay`, `--dest`), and the merged base-station program dropped it.
+What follows is the design the wire format still supports (origin and
+commander travel in the payload), kept for a future ESP32 node relay mode.
 
 A control point out of direct range of the base station can reach it via a
 relay — another node (either a dedicated relay-only device, or a normal
@@ -673,14 +668,14 @@ for receiver sensitivity — every SF step roughly doubles symbol length and
 meaningfully improves sensitivity; halving the bandwidth does the same.
 
 Applied as the default: **SF12 at 125kHz** (433.92MHz, 10dBm, CR 4:5) —
-`LORA_SF` on `lora-server` and `STANDARD_SF` (`esp32-node/src/config.rs`,
+`LOC_SF` on the base station and `STANDARD_SF` (`esp32-node/src/config.rs`,
 also the post-boot fallback) on the nodes, both 12 since 0.4.0 (SF11
 before). The operator chose SF12 for range (about 2.5 dB more than SF11)
 over capacity: every frame takes about twice as long as at SF11 (punch
 ≈1.5 s, ack ≈1 s, heartbeat ≈1.2 s, beacon ≈1 s), so the base's 10 % duty
 cycle allows roughly 300 punch acks per hour instead of ~650. **Changing
 the network SF needs the base and every node changed together** (base
-`LORA_SF`, nodes' fallback in firmware): a node whose fallback differs from
+`LOC_SF`, nodes' fallback in firmware): a node whose fallback differs from
 the base is lost after any missed post-boot check. Not narrower than
 125 kHz (e.g. SF12 at 7.8kHz), because:
 
@@ -704,7 +699,7 @@ the configured SF/BW rather than needing it set by hand.
 **Airtime, concretely:** a ~30-byte punch frame that took roughly 70ms at
 SF7 takes roughly 900ms at SF11 — about a 12x increase. A 60s heartbeat
 interval still keeps that comfortably under 2% duty cycle per node, but
-this is the number to revisit before shortening `LORA_HEARTBEAT_INTERVAL`
+this is the number to revisit before shortening `LOC_HEARTBEAT_INTERVAL`
 or adding more per-node periodic traffic.
 
 **Changing SF/BW/CR on an already-commissioned node requires physical
@@ -716,9 +711,9 @@ dest/freq/sync_word) on a boot-time Wi-Fi config portal for this
 (`config.rs`/`wifi_config.rs`) — that portal still exists and still works,
 but is **disabled by default** now (`wifi-config-portal` Cargo feature) in
 favor of the self-healing mechanism below, which needs no operator present
-and doesn't cost every boot a fixed 2-minute Wi-Fi window. On `lora-server`,
-changing these is unchanged: edit `/etc/lora-server/env`'s
-`LORA_SF`/`LORA_BW_HZ`/`LORA_CR` and restart the service — no rebuild
+and doesn't cost every boot a fixed 2-minute Wi-Fi window. On `lora-online-control`,
+changing these is unchanged: edit `/etc/lora-online-control/env`'s
+`LOC_SF`/`LOC_BW_HZ`/`LOC_CR` and restart the service — no rebuild
 needed. A mismatch between the two ends still means silent
 non-communication, no error on either side, so change both together.
 
@@ -728,7 +723,7 @@ current session instead of possibly staying unreachable.** For
 announcement (`VERSION`, see "Version Reporting" above) every
 `CONFIG_VERIFY_RETRY_INTERVAL` (10s) — several attempts, not a single shot,
 so one lost packet in either direction can't by itself cause a false "this
-config doesn't work" conclusion. `lora-server` replies to *every*
+config doesn't work" conclusion. `lora-online-control` replies to *every*
 `VersionReport` it receives (whether unprompted or a reply to its own
 `VQUERY`) with a `ConfigAck` frame — the node's only proof its current mode
 (freq/sf/bw_hz/cr/sync_word) is actually reaching the base station. If no
@@ -755,7 +750,7 @@ physical access at all.
 | Bandwidth | 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 (kHz) | Lower = more range, longer airtime. Below ~20.8kHz risks exceeding this hardware's crystal drift margin (non-TCXO SX1276/RFM9x modules) — packets can simply stop arriving as temperature shifts. 125kHz is the current default; 62.5kHz is the practical next step down if more range is needed, with comfortable drift margin still intact. |
 | Coding rate | 4/5, 4/6, 4/7, 4/8 | Higher denominator = more forward error correction (better tolerance of a noisy/marginal link), more airtime overhead. 4/5 is the current default. |
 
-That's 6 × 10 × 4 = 240 raw combinations; the three axes are independent; the table above (not a full cross-product listing) is the useful reference since any SF can be paired with any BW and any CR. `sx127x::Bandwidth::from_hz`/`CodingRate::from_denominator` are the single source of truth both `lora-server` and `esp32-node` validate against, so an out-of-range value is rejected (or, on `esp32-node`'s side, silently kept at its previous value) rather than producing an unpredictable radio configuration.
+That's 6 × 10 × 4 = 240 raw combinations; the three axes are independent; the table above (not a full cross-product listing) is the useful reference since any SF can be paired with any BW and any CR. `sx127x::Bandwidth::from_hz`/`CodingRate::from_denominator` are the single source of truth both `lora-online-control` and `esp32-node` validate against, so an out-of-range value is rejected (or, on `esp32-node`'s side, silently kept at its previous value) rather than producing an unpredictable radio configuration.
 
 *(Note: EBYTE E22 module support — a separate `sx126x` driver crate over
 UART — has been dropped. Every node, base station included, now runs bare
