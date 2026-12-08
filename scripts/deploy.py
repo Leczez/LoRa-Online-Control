@@ -3,41 +3,46 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Deploy lora-server and/or roc-server to a host as podman-compose containers.
+"""Deploy LoRa Online Control to a host as a podman-compose container.
 
-    scripts/deploy.py all lora-base-station
-    scripts/deploy.py lora-server lora-base-station --set LORA_POWER=10
-    scripts/deploy.py roc-server some-other-host --set ROC_SERVER_COMPETITION_ID=spring-cup  (first install only)
+    scripts/deploy.py lora-online-control lora-base-station
+    scripts/deploy.py all lora-base-station --set LOC_POWER=10      (all = the same)
     scripts/deploy.py all lora-base-station --dry-run
     scripts/deploy.py esp32-node lora-base-station   (publish node firmware for OTA updates)
 
-Each target uses its own compose file in compose/ (lora-server.yml,
-roc-server.yml, or all.yml for both on one machine). The repo's compose/
-folder and the sources roc-server builds from are synced to
-/opt/lora-online-control on the host, and the containers run rootful under
-podman-compose with `restart: always` (podman-restart.service brings them
-back at boot).
+One program does everything on the base station since 0.5.0: the radio,
+the punches MeOS reads (/roc, /mip) and the Radio, MeOS and Monitor pages.
+compose/ and the image context are synced to /opt/lora-online-control on
+the host; the container runs rootful under podman-compose with
+`restart: always` (podman-restart.service brings it back at boot).
 
 Asks for the remote sudo password once, up front (or not at all if
 passwordless sudo works), and reuses it for every privileged step over one
-shared ssh connection. Before building anything it reads each service's env
-file from the host (/etc/lora-server/env, /etc/roc-server/env), adds
-required keys that are missing, applies --set overrides and validates the
-result; nothing on the host changes if validation fails. After starting the
-containers it waits for each service to come up and fails loudly if one
-doesn't.
+shared ssh connection. Before building anything it reads the env file from
+the host (/etc/lora-online-control/env), adds required keys that are
+missing, applies --set overrides and validates the result; nothing on the
+host changes if validation fails. After starting the container it waits
+for the radio and the web server to come up and fails loudly if not.
 
-lora-server's binaries are cross-compiled here (via `cross`, podman by
-default — set CROSS_CONTAINER_ENGINE=docker to override) and packed into a
-small image on the host; roc-server's image is built on the host from source.
+Upgrading a 0.4.x host (lora-server, roc-server and the competition monitor
+as three containers): the env file is built from the three old ones
+(/etc/lora-server/env, /etc/roc-server/env, /etc/dashboard/env), which are
+kept, as are the old databases — the program imports them on its first
+start. The old containers are removed once the new image is built. A setup
+where those services ran on different hosts is refused (move by hand).
+
+The binaries are cross-compiled here (via `cross`, podman by default — set
+CROSS_CONTAINER_ENGINE=docker to override) and packed into a small image on
+the host.
 
 `esp32-node` builds the node firmware here for every board (needs the esp
-toolchain: ~/export-esp.sh) and publishes one app image per board to the host's
-/var/lib/lora-server/firmware, where lora-server serves it to nodes that are
-told to update over Wi-Fi (docs/devices/esp32-s3/ota-updates.md). Refuses
-without Wi-Fi details in esp32-node/ota.env.
+toolchain: ~/export-esp.sh) and publishes one app image per board to the
+host's /var/lib/lora-online-control/firmware, where the server gives it to
+nodes that are told to update over Wi-Fi
+(docs/devices/esp32-s3/ota-updates.md). Refuses without Wi-Fi details in
+esp32-node/ota.env.
 
-One-time migration, done automatically when found: the old lora-server
+One-time migrations, done automatically when found: the old lora-server
 systemd service is removed, and an old Docker roc-server is stopped with its
 punch database copied into the podman volume (the Docker volume is kept).
 """
@@ -63,12 +68,17 @@ from pathlib import Path
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
 REMOTE_DIR = "/opt/lora-online-control"
-COMPOSE_FILES = {"lora-server": "lora-server.yml", "roc-server": "roc-server.yml", "dashboard": "dashboard.yml",
-                 "all": "all.yml"}
+NAME = "lora-online-control"
+COMPOSE_FILE = "lora-online-control.yml"
+TARGETS = ("lora-online-control", "all")
 # Everything is compiled on the deploying machine (cross); the host only gets
-# the compose files and each service's runtime image context with its binary.
-SYNC_PATHS = ["compose", "lora-online-control/container", "roc-server/container", "dashboard/container"]
-LORA_IMAGE_CONTEXT = "lora-online-control/container"
+# the compose files and the runtime image context with the binaries.
+IMAGE_CONTEXT = "lora-online-control/container"
+SYNC_PATHS = ["compose", IMAGE_CONTEXT]
+# The three 0.4.x containers this one replaces.
+OLD_CONTAINERS = ("lora-server", "roc-server", "dashboard")
+OLD_ENV_PATHS = {"lora-server": "/etc/lora-server/env", "roc-server": "/etc/roc-server/env",
+                 "dashboard": "/etc/dashboard/env"}
 
 
 @dataclass(frozen=True)
@@ -79,19 +89,15 @@ class Service:
     inputs: tuple[str, ...]  # repo paths whose contents decide whether a rebuild is needed
 
 
-SERVICES = {
-    "lora-server": Service("lora-server", ("lora-online-control", "lora-tui"), "lora-online-control/container",
-                           ("lora-online-control", "sx127x", "sx126x", "monitor-rules")),
-    "roc-server": Service("roc-server", ("roc-server",), "roc-server/container", ("roc-server",)),
-    "dashboard": Service("dashboard", ("dashboard",), "dashboard/container", ("dashboard", "monitor-rules")),
-}
-# Inputs every service shares (workspace manifest, lockfile, version, cross config).
+SERVICE = Service(NAME, ("lora-online-control", "lora-tui"), IMAGE_CONTEXT,
+                  ("lora-online-control", "sx127x", "sx126x", "monitor-rules"))
+# Inputs every build shares (workspace manifest, lockfile, version, cross config).
 COMMON_INPUTS = ("Cargo.toml", "Cargo.lock", "VERSION", "Cross.toml")
 FINGERPRINT_LABEL = "lora-online-control.fingerprint"
 
 # esp32-node OTA firmware (docs/superpowers/specs/2026-12-05-ota-updates-design.md).
 OTA_ENV_PATH = WORKSPACE_ROOT / "esp32-node" / "ota.env"
-FIRMWARE_DIR = "/var/lib/lora-server/firmware"      # lora-server's LORA_FIRMWARE_DIR default
+FIRMWARE_DIR = "/var/lib/lora-online-control/firmware"   # LOC_FIRMWARE_DIR's default
 FIRMWARE_SLOT_SIZE = 0x1F0000                       # one app slot in esp32-node/partitions.csv
 ESP32_NODE_ELF = "esp32-node/target/xtensa-esp32s3-espidf/release/esp32-node"
 # One OTA image per node board (esp32-node's board-* features).
@@ -107,72 +113,44 @@ RUST_TARGETS = {
     "x86_64": "x86_64-unknown-linux-gnu",
 }
 
-LORA_ENV_TEMPLATE = """\
-# lora-server configuration, read by its container (compose/lora-server.yml).
-# Change values with: scripts/deploy.py lora-server <host> --set KEY=VALUE
-# (validates them first), or edit here and run, from /opt/lora-online-control/compose:
-#   sudo podman-compose -f lora-server.yml up -d --force-recreate
-LORA_RESET_PIN=25
+LOC_ENV_TEMPLATE = """\
+# LoRa Online Control configuration, read by its container
+# (compose/lora-online-control.yml). Change values with:
+#   scripts/deploy.py all <host> --set KEY=VALUE   (validates them first)
+# or edit here and run, from /opt/lora-online-control/compose:
+#   sudo podman-compose -f lora-online-control.yml up -d --force-recreate
+LOC_RESET_PIN=25
 # SF12 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
-# "RF Parameters") — must match every field node's own setting exactly, since
+# "RF Parameters") — must match every node's own setting exactly, since
 # this is commissioning-time only, not remotely changeable: a mismatch means
 # the node and base station simply never hear each other.
-LORA_SF=12
-LORA_BW_HZ=125000
-LORA_CR=5
+LOC_SF=12
+LOC_BW_HZ=125000
+LOC_CR=5
 # The only guard against cross-talk with another event running this same
 # firmware nearby. 18 (0x12) is a very common LoRa default — change it for a
 # real deployment, and make every node's sync word match exactly.
-LORA_SYNC_WORD=18
+LOC_SYNC_WORD=18
 # In MHz, not Hz. 433.92 keeps a 125kHz signal inside the EU 433.05-434.79MHz band.
-LORA_FREQ=433.92
-LORA_ADDR=0
-LORA_DEST=1
+LOC_FREQ=433.92
+LOC_ADDR=0
 # dBm. 10 is the EU limit (10mW ERP) in the 433MHz band.
-LORA_POWER=10
-LORA_HEARTBEAT_INTERVAL=60
-LORA_HEALTH_LISTEN=0.0.0.0:8081
-LORA_HEALTH_CHECK_INTERVAL_SECS=30
-# roc-server's own /health, for the mutual reachability check, and where
-# punches are pushed. 127.0.0.1 when roc-server runs on this same host.
-LORA_ROC_HEALTH_URL=http://127.0.0.1:8080/health
-LORA_PUSH_TO=http://127.0.0.1:8080/punches
-# Mandatory — the daemon refuses to start without it. Must equal roc-server's
-# and MEOS's Online Input setting. Only the starting value: once the ID is
-# changed on the status page or the competition monitor, the saved value
-# wins and this is ignored.
-LORA_COMPETITION_ID=your-competition-id
-# Optional: the competition monitor's address, linked from the status page.
-#LORA_DASHBOARD_URL=http://lora-base-station:8090
-"""
-
-ROC_ENV_TEMPLATE = """\
-# roc-server configuration, read by its container (compose/roc-server.yml).
-# Change values with: scripts/deploy.py roc-server <host> --set KEY=VALUE
-ROC_SERVER_LISTEN=0.0.0.0:8080
-# lora-server's /health, for the mutual reachability check. 127.0.0.1 when
-# lora-server runs on this same host; comment out to disable the check.
-ROC_SERVER_LORA_HEALTH_URL=http://127.0.0.1:8081/health
-# Mandatory. Must equal lora-server's and MEOS's Online Input setting; only
-# punches tagged with it are served. Only the starting value: once the ID is
-# changed on the status page or the competition monitor (do that for every
-# event), the saved value wins and this is ignored.
-ROC_SERVER_COMPETITION_ID=your-competition-id
-# Optional: the competition monitor's address, linked from the status page.
-#ROC_SERVER_DASHBOARD_URL=http://lora-base-station:8090
-"""
-
-DASHBOARD_ENV_TEMPLATE = """\
-# Competition monitor configuration, read by its container (compose/dashboard.yml).
-# Change values with: scripts/deploy.py dashboard <host> --set KEY=VALUE
-DASHBOARD_LISTEN=0.0.0.0:8090
-# Where the dashboard reaches the two services. 127.0.0.1 when they run on
-# this same host.
-DASHBOARD_LORA_URL=http://127.0.0.1:8082
-DASHBOARD_ROC_URL=http://127.0.0.1:8080
-# Warning thresholds in seconds (defaults shown), e.g.:
-#DASHBOARD_NODE_WARN_SECS=150
-#DASHBOARD_NODE_ALARM_SECS=300
+LOC_POWER=10
+# How often nodes send a heartbeat (s); the pages judge them by it.
+LOC_HEARTBEAT_INTERVAL=60
+# The pages, /roc and /mip for MeOS, and node firmware updates. MeOS's Online
+# Input points at http://<this host>:8080/roc.
+LOC_LISTEN=0.0.0.0:8080
+# The same on 0.4.x's port, for nodes whose firmware still updates from
+# :8082 and an older lora-tui. Empty = off, once every node is updated.
+LOC_LEGACY_LISTEN=0.0.0.0:8082
+# Mandatory — the program refuses to start without it. Must equal MeOS's
+# Online Input setting. Only the starting value: once the ID is changed on a
+# page, the saved value wins and this is ignored.
+LOC_COMPETITION_ID=your-competition-id
+# Monitor limits in seconds (defaults shown), e.g.:
+#LOC_MONITOR_NODE_WARN_SECS=150
+#LOC_MONITOR_NODE_ALARM_SECS=300
 """
 
 # Copies an old Docker roc-server's punch database into the podman volume.
@@ -212,6 +190,7 @@ if systemctl list-unit-files lora-cli.service >/dev/null 2>&1; then
 fi
 rm -f /usr/local/bin/lora-cli
 """
+
 
 SUPPORTED_BW_HZ = {7_800, 10_400, 15_600, 20_800, 31_250, 41_700, 62_500, 125_000, 250_000, 500_000}
 EU_433_BAND = (433.05, 434.79)
@@ -266,7 +245,16 @@ def _check_competition_id(values: dict[str, str], key: str, errors: list[str]) -
         errors.append(f"{key} must be set to a real value (e.g. --set {key}=spring-cup)")
 
 
-def validate_lora_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
+def _check_listen(values: dict[str, str], key: str, errors: list[str], *, may_be_empty: bool) -> None:
+    listen = values.get(key)
+    if listen is None or (may_be_empty and listen.strip() == ""):
+        return
+    m = LISTEN_RE.match(listen)
+    if not m or not 1 <= int(m[1]) <= 65535:
+        errors.append(f"{key}={listen} should be address:port, e.g. 0.0.0.0:8080")
+
+
+def validate_loc_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
     """Returns (errors, warnings). Errors block the deploy; warnings don't."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -286,35 +274,34 @@ def validate_lora_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
             return None
         return value
 
-    integer("LORA_RESET_PIN", 0, 27)
-    integer("LORA_SF", 7, 12)
-    integer("LORA_CR", 5, 8)
-    integer("LORA_SYNC_WORD", 0, 255)
-    integer("LORA_ADDR", 0, 65535)
-    integer("LORA_DEST", 0, 65535)
-    integer("LORA_HEARTBEAT_INTERVAL", 0, 86_400)
-    power = integer("LORA_POWER", 2, 20)
+    integer("LOC_RESET_PIN", 0, 27)
+    integer("LOC_SF", 7, 12)
+    integer("LOC_CR", 5, 8)
+    integer("LOC_SYNC_WORD", 0, 255)
+    integer("LOC_ADDR", 0, 65535)
+    integer("LOC_HEARTBEAT_INTERVAL", 0, 86_400)
+    power = integer("LOC_POWER", 2, 20)
 
-    bw_hz = integer("LORA_BW_HZ", 1, 1_000_000)
+    bw_hz = integer("LOC_BW_HZ", 1, 1_000_000)
     if bw_hz is not None and bw_hz not in SUPPORTED_BW_HZ:
-        errors.append(f"LORA_BW_HZ={bw_hz} is not a supported bandwidth ({', '.join(map(str, sorted(SUPPORTED_BW_HZ)))})")
+        errors.append(f"LOC_BW_HZ={bw_hz} is not a supported bandwidth ({', '.join(map(str, sorted(SUPPORTED_BW_HZ)))})")
         bw_hz = None
 
     freq = None
-    raw_freq = values.get("LORA_FREQ")
+    raw_freq = values.get("LOC_FREQ")
     if raw_freq is None:
-        errors.append("LORA_FREQ is missing")
+        errors.append("LOC_FREQ is missing")
     else:
         try:
             freq = float(raw_freq)
         except ValueError:
-            errors.append(f"LORA_FREQ={raw_freq} is not a number")
+            errors.append(f"LOC_FREQ={raw_freq} is not a number")
         else:
             if freq >= 100_000:
-                errors.append(f"LORA_FREQ={raw_freq} looks like Hz — it's in MHz, e.g. LORA_FREQ={freq / 1e6:g}")
+                errors.append(f"LOC_FREQ={raw_freq} looks like Hz — it's in MHz, e.g. LOC_FREQ={freq / 1e6:g}")
                 freq = None
             elif not (410 <= freq <= 493 or 850 <= freq <= 930):
-                errors.append(f"LORA_FREQ={raw_freq} MHz is outside the radio's bands (410-493 or 850-930)")
+                errors.append(f"LOC_FREQ={raw_freq} MHz is outside the radio's bands (410-493 or 850-930)")
                 freq = None
 
     if freq is not None and 430 <= freq <= 440:
@@ -327,66 +314,30 @@ def validate_lora_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
                     f"{lo_band}-{hi_band}MHz band"
                 )
         if power is not None and power > EU_433_MAX_DBM:
-            warnings.append(f"LORA_POWER={power}dBm is over the EU {EU_433_MAX_DBM}dBm limit in the 433MHz band")
+            warnings.append(f"LOC_POWER={power}dBm is over the EU {EU_433_MAX_DBM}dBm limit in the 433MHz band")
 
-    _check_competition_id(values, "LORA_COMPETITION_ID", errors)
+    _check_listen(values, "LOC_LISTEN", errors, may_be_empty=False)
+    _check_listen(values, "LOC_LEGACY_LISTEN", errors, may_be_empty=True)
+    _check_competition_id(values, "LOC_COMPETITION_ID", errors)
     return errors, warnings
-
-
-def validate_roc_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
-    errors: list[str] = []
-    listen = values.get("ROC_SERVER_LISTEN")
-    if listen is not None:
-        m = LISTEN_RE.match(listen)
-        if not m or not 1 <= int(m[1]) <= 65535:
-            errors.append(f"ROC_SERVER_LISTEN={listen} should be address:port, e.g. 0.0.0.0:8080")
-    url = values.get("ROC_SERVER_LORA_HEALTH_URL")
-    if url is not None and not url.startswith(("http://", "https://")):
-        errors.append(f"ROC_SERVER_LORA_HEALTH_URL={url} should be an http:// URL")
-    _check_competition_id(values, "ROC_SERVER_COMPETITION_ID", errors)
-    return errors, []
-
-
-def validate_dashboard_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
-    errors: list[str] = []
-    listen = values.get("DASHBOARD_LISTEN")
-    if listen is not None:
-        m = LISTEN_RE.match(listen)
-        if not m or not 1 <= int(m[1]) <= 65535:
-            errors.append(f"DASHBOARD_LISTEN={listen} should be address:port, e.g. 0.0.0.0:8090")
-    for key in ("DASHBOARD_LORA_URL", "DASHBOARD_ROC_URL"):
-        url = values.get(key)
-        if not url:
-            errors.append(f"{key} is missing — where the dashboard reaches that service, e.g. http://127.0.0.1:8082")
-        elif not url.startswith(("http://", "https://")):
-            errors.append(f"{key}={url} should be an http:// URL")
-    return errors, []
 
 
 @dataclass(frozen=True)
 class EnvSpec:
-    service: str
     path: str
-    prefix: str
     template: str
-    # Keys that get the template's default when missing. lora-server needs
-    # its radio settings spelled out; roc-server's flags all have defaults.
+    # Keys that get the template's default when missing: the radio settings
+    # are spelled out rather than left to defaults.
     required: tuple[str, ...]
     validate: Callable[[dict[str, str]], tuple[list[str], list[str]]]
 
 
-LORA_ENV = EnvSpec(
-    "lora-server", "/etc/lora-server/env", "LORA_", LORA_ENV_TEMPLATE,
-    ("LORA_RESET_PIN", "LORA_SF", "LORA_BW_HZ", "LORA_CR", "LORA_SYNC_WORD",
-     "LORA_FREQ", "LORA_ADDR", "LORA_DEST", "LORA_POWER", "LORA_HEARTBEAT_INTERVAL"),
-    validate_lora_env,
+LOC_ENV = EnvSpec(
+    "/etc/lora-online-control/env", LOC_ENV_TEMPLATE,
+    ("LOC_RESET_PIN", "LOC_SF", "LOC_BW_HZ", "LOC_CR", "LOC_SYNC_WORD",
+     "LOC_FREQ", "LOC_ADDR", "LOC_POWER", "LOC_HEARTBEAT_INTERVAL", "LOC_LISTEN", "LOC_LEGACY_LISTEN"),
+    validate_loc_env,
 )
-ROC_ENV = EnvSpec("roc-server", "/etc/roc-server/env", "ROC_SERVER_", ROC_ENV_TEMPLATE, (), validate_roc_env)
-DASHBOARD_ENV = EnvSpec(
-    "dashboard", "/etc/dashboard/env", "DASHBOARD_", DASHBOARD_ENV_TEMPLATE,
-    ("DASHBOARD_LORA_URL", "DASHBOARD_ROC_URL"), validate_dashboard_env,
-)
-ENV_SPECS = {s.service: s for s in (LORA_ENV, ROC_ENV, DASHBOARD_ENV)}
 
 
 @dataclass
@@ -405,20 +356,17 @@ class EnvPlan:
         return parse_env(self.new_text)
 
 
-def parse_sets(sets: list[str], services: list[str]) -> dict[str, dict[str, str]]:
-    """Splits --set KEY=VALUE by service, using the key's prefix."""
-    result: dict[str, dict[str, str]] = {s: {} for s in services}
+def parse_sets(sets: list[str]) -> dict[str, str]:
+    """--set KEY=VALUE, LOC_* settings only."""
+    result: dict[str, str] = {}
     for item in sets:
         key, sep, value = item.partition("=")
         if not sep or not ENV_LINE.match(f"{key}={value}"):
             raise DeployError(f"--set {item!r}: expected KEY=VALUE")
-        spec = next((s for s in ENV_SPECS.values() if key.startswith(s.prefix)), None)
-        if spec is None:
-            prefixes = " or ".join(f"{s.prefix}*" for s in ENV_SPECS.values())
-            raise DeployError(f"--set {key}: only {prefixes} settings can be set")
-        if spec.service not in services:
-            raise DeployError(f"--set {key}: that's a {spec.service} setting, which this deploy doesn't include")
-        result[spec.service][key] = value
+        if not key.startswith("LOC_"):
+            raise DeployError(f"--set {key}: only LOC_* settings can be set (0.5.0 renamed LORA_*, ROC_SERVER_* "
+                              f"and DASHBOARD_* to LOC_*)")
+        result[key] = value
     return result
 
 
@@ -440,19 +388,59 @@ def plan_env(spec: EnvSpec, existing: str | None, sets: dict[str, str],
     return EnvPlan(spec, existing, new_text, created or new_text != existing, created, added, errors, warnings)
 
 
-def competition_id_mismatch(lora: dict[str, str] | None, roc: dict[str, str] | None) -> str | None:
-    """lora-server's pushes are rejected by a roc-server with a different
-    competition ID — worth refusing when both live on one host."""
-    if lora is None or roc is None:
-        return None
-    a, b = lora.get("LORA_COMPETITION_ID"), roc.get("ROC_SERVER_COMPETITION_ID")
-    if a and b and a != b:
-        return (f"LORA_COMPETITION_ID={a} and ROC_SERVER_COMPETITION_ID={b} differ, so roc-server would reject "
-                f"every punch lora-server pushes — make them equal with --set")
+# 0.4.x setting → LOC_ setting; mirrors lora-online-control/src/legacy_env.rs
+# (which reads the old names at run time during 0.5.x). First match wins, so
+# roc-server's competition ID (what MeOS used) beats lora-server's.
+_SAME = ("RESET_PIN", "DIO0_PIN", "SF", "BW_HZ", "CR", "SYNC_WORD", "FREQ", "ADDR", "POWER",
+         "HEARTBEAT_INTERVAL", "EXPECTED_NODES", "TEST_CARD_ID", "BEACON_INTERVAL")
+_MONITOR = ("NODE_WARN_SECS", "NODE_ALARM_SECS", "NEVER_HEARD_GRACE_SECS", "MEOS_POLL_WARN_SECS",
+            "MEOS_POLL_ALARM_SECS", "REJECT_WINDOW_SECS", "UNFETCHED_WARN_SECS", "UNFETCHED_ALARM_SECS",
+            "BASE_TEMP_WARN_C", "BASE_TEMP_ALARM_C", "CHIP_TEMP_WARN_C", "CHIP_TEMP_ALARM_C",
+            "BATTERY_TEMP_WARN_C", "BATTERY_TEMP_ALARM_C")
+LEGACY_NAMES: dict[str, tuple[str, ...]] = {
+    **{f"LOC_{n}": (f"LORA_{n}",) for n in _SAME},
+    "LOC_COMPETITION_ID": ("ROC_SERVER_COMPETITION_ID", "LORA_COMPETITION_ID"),
+    "LOC_LISTEN": ("ROC_SERVER_LISTEN",),
+    "LOC_LEGACY_LISTEN": ("LORA_WEB_LISTEN",),
+    **{f"LOC_MONITOR_{n}": (f"DASHBOARD_{n}",) for n in _MONITOR},
+}
+
+
+def migrate_env(lora: str | None, roc: str | None, dashboard: str | None) -> str:
+    """The new env file for a host that ran 0.4.x: the template with every
+    setting the old files had, under its LOC_ name. Settings that only
+    existed for three programs (push, health checks, relaying, LORA_DEST,
+    the URLs between them) are dropped."""
+    old = {**parse_env(dashboard or ""), **parse_env(lora or ""), **parse_env(roc or "")}
+    values: dict[str, str] = {}
+    for new, names in LEGACY_NAMES.items():
+        for name in names:
+            if name in old and old[name] != PLACEHOLDER_COMPETITION_ID:
+                values[new] = old[name]
+                break
+    return update_env(LOC_ENV_TEMPLATE, values)
+
+
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+_CROSS_HOST_URLS = ("LORA_PUSH_TO", "LORA_ROC_HEALTH_URL", "ROC_SERVER_LORA_HEALTH_URL",
+                    "DASHBOARD_LORA_URL", "DASHBOARD_ROC_URL")
+
+
+def split_host_error(lora: str | None, roc: str | None, dashboard: str | None) -> str | None:
+    """0.4.x services that talked to another machine: the upgrade only
+    handles all three on this host, so say what to move by hand."""
+    values = {**parse_env(lora or ""), **parse_env(roc or ""), **parse_env(dashboard or "")}
+    for key in _CROSS_HOST_URLS:
+        url = values.get(key, "")
+        host = re.sub(r"^https?://", "", url).split("/")[0].rsplit(":", 1)[0]
+        if url and host not in _LOCAL_HOSTS:
+            return (f"{key}={url} points at {host}: this host ran 0.4.x services split across machines, which "
+                    f"the upgrade doesn't handle. Run LoRa Online Control on the base station only: copy "
+                    f"roc-server's database (podman volume roc-server-data) there first, then deploy")
     return None
 
 
-def listen_port(values: dict[str, str], default: int = 8080, key: str = "ROC_SERVER_LISTEN") -> int:
+def listen_port(values: dict[str, str], default: int = 8080, key: str = "LOC_LISTEN") -> int:
     m = LISTEN_RE.match(values.get(key, ""))
     return int(m[1]) if m else default
 
@@ -631,7 +619,7 @@ def deploy_firmware(remote: Remote, *, dry_run: bool, ota_env_text: str | None,
     remote.sudo(" && ".join(commands) + f" && rm -rf {tmp}")
     for board in changed:
         info(f"published esp32-node {version} for {board} ({len(images[board])} bytes) on {remote.host}")
-    print("    update nodes from lora-tui (u) or the lora-server page")
+    print("    update nodes from lora-tui (u) or the Radio page")
     return 0
 
 
@@ -665,31 +653,28 @@ def show_env_plan(plan: EnvPlan) -> None:
         print(f"error: {e}", file=sys.stderr)
 
 
-def cross_build(rust_target: str, sha: str, services: list[str]) -> None:
-    """Cross-compiles `services` and copies their binaries into their image contexts."""
+def cross_build(rust_target: str, sha: str) -> None:
+    """Cross-compiles the program and copies its binaries into the image context."""
     if shutil.which("cross") is None:
         raise DeployError("`cross` not found — install it with: cargo install cross")
     engine = os.environ.get("CROSS_CONTAINER_ENGINE", "podman")
     if shutil.which(engine) is None:
         raise DeployError(f"container engine '{engine}' not found (needed by cross) — install it or set CROSS_CONTAINER_ENGINE=docker")
-    info(f"cross-compiling {', '.join(services)} for {rust_target} (using {engine})")
+    info(f"cross-compiling {SERVICE.package} for {rust_target} (using {engine})")
     # GIT_SHA is computed here, on the host, because cross builds inside a
     # container that can't see a worktree's real .git — Cross.toml passes it
-    # through, each build.rs reads it.
+    # through, build.rs reads it.
     env = {**os.environ, "GIT_SHA": sha, "CROSS_CONTAINER_ENGINE": engine}
-    packages = [arg for s in services for arg in ("-p", SERVICES[s].package)]
-    result = subprocess.run(["cross", "build", "--release", *packages, "--target", rust_target],
+    result = subprocess.run(["cross", "build", "--release", "-p", SERVICE.package, "--target", rust_target],
                             cwd=WORKSPACE_ROOT, env=env, check=False)
     if result.returncode != 0:
         raise DeployError("cross build failed")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", WORKSPACE_ROOT / "target"))
-    for name in services:
-        svc = SERVICES[name]
-        for b in svc.binaries:
-            built = target_dir / rust_target / "release" / b
-            if not built.is_file():
-                raise DeployError(f"expected binary not found at {built}")
-            shutil.copy2(built, WORKSPACE_ROOT / svc.context / b)
+    for b in SERVICE.binaries:
+        built = target_dir / rust_target / "release" / b
+        if not built.is_file():
+            raise DeployError(f"expected binary not found at {built}")
+        shutil.copy2(built, WORKSPACE_ROOT / SERVICE.context / b)
 
 
 def fingerprint_files(root: Path, files: list[str]) -> str:
@@ -702,52 +687,46 @@ def fingerprint_files(root: Path, files: list[str]) -> str:
     return h.hexdigest()[:16]
 
 
-def service_files(service: str) -> list[str]:
-    """The files a service's image is built from: tracked or new, not ignored
-    (so the built binaries copied into the image context don't count)."""
-    paths = [*SERVICES[service].inputs, *COMMON_INPUTS]
+def service_files() -> list[str]:
+    """The files the image is built from: tracked or new, not ignored (so the
+    built binaries copied into the image context don't count)."""
+    paths = [*SERVICE.inputs, *COMMON_INPUTS]
     out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "--", *paths],
                          cwd=WORKSPACE_ROOT, capture_output=True, text=True, check=True).stdout
     return [f for f in out.splitlines() if (WORKSPACE_ROOT / f).is_file()]
 
 
-def service_fingerprint(service: str) -> str:
-    return fingerprint_files(WORKSPACE_ROOT, service_files(service))
+def service_fingerprint() -> str:
+    return fingerprint_files(WORKSPACE_ROOT, service_files())
 
 
 @dataclass(frozen=True)
 class RemoteImage:
     fingerprint: str | None     # label on the host's current image
     image_id: str | None        # that image's id
-    container_image: str | None  # the image the service's container runs
+    container_image: str | None  # the image the container runs
     running: bool
 
 
-REMOTE_IMAGES_SCRIPT = f"""\
-for s in {' '.join(SERVICES)}; do
-  fp=$(podman image inspect localhost/$s:latest --format '{{{{index .Config.Labels "{FINGERPRINT_LABEL}"}}}}' 2>/dev/null)
-  id=$(podman image inspect localhost/$s:latest --format '{{{{.Id}}}}' 2>/dev/null)
-  ci=$(podman container inspect $s --format '{{{{.Image}}}}' 2>/dev/null)
-  run=$(podman container inspect $s --format '{{{{.State.Running}}}}' 2>/dev/null)
-  echo "$s ${{fp:--}} ${{id:--}} ${{ci:--}} ${{run:-false}}"
-done
+REMOTE_IMAGE_SCRIPT = f"""\
+fp=$(podman image inspect localhost/{NAME}:latest --format '{{{{index .Config.Labels "{FINGERPRINT_LABEL}"}}}}' 2>/dev/null)
+id=$(podman image inspect localhost/{NAME}:latest --format '{{{{.Id}}}}' 2>/dev/null)
+ci=$(podman container inspect {NAME} --format '{{{{.Image}}}}' 2>/dev/null)
+run=$(podman container inspect {NAME} --format '{{{{.State.Running}}}}' 2>/dev/null)
+echo "${{fp:--}} ${{id:--}} ${{ci:--}} ${{run:-false}}"
 """
 
 
-def parse_remote_images(out: str) -> dict[str, RemoteImage]:
-    """Parses REMOTE_IMAGES_SCRIPT's output; '-' or '<no value>' = unknown."""
+def parse_remote_image(out: str) -> RemoteImage | None:
+    """Parses REMOTE_IMAGE_SCRIPT's output; '-' or '<no value>' = unknown;
+    None = no image on the host yet."""
     def val(v: str) -> str | None:
         return None if v in ("-", "<no value>", "") else v
-    images: dict[str, RemoteImage] = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) != 5 or parts[0] not in SERVICES:
-            continue
-        name, fp, image_id, container_image, running = parts
-        if val(image_id) is None:
-            continue
-        images[name] = RemoteImage(val(fp), val(image_id), val(container_image), running == "true")
-    return images
+    parts = out.split()
+    if len(parts) != 4 or val(parts[1]) is None:
+        return None
+    fp, image_id, container_image, running = parts
+    return RemoteImage(val(fp), val(image_id), val(container_image), running == "true")
 
 
 def decide_action(local_fp: str, remote: RemoteImage | None, env_changed: bool) -> str:
@@ -777,9 +756,10 @@ def ensure_podman_compose(remote: Remote) -> None:
 def sync_sources(remote: Remote) -> None:
     user = remote.run("whoami").stdout.strip()
     remote.sudo(f"mkdir -p {REMOTE_DIR} && chown {shlex.quote(user)} {REMOTE_DIR}")
-    info(f"syncing compose files and image contexts to {remote.host}:{REMOTE_DIR}")
-    # --relative keeps e.g. roc-server/container/ at the same path on the
-    # host; --delete only acts inside the synced folders.
+    info(f"syncing compose files and the image context to {remote.host}:{REMOTE_DIR}")
+    # --relative keeps e.g. lora-online-control/container/ at the same path on
+    # the host; --delete only acts inside the synced folders (so 0.4.x's
+    # compose files go, and their container dirs are left alone).
     rsync = subprocess.run(
         ["rsync", "-az", "--relative", "--delete",
          "-e", shlex.join(["ssh", *remote.ssh_opts]),
@@ -795,7 +775,7 @@ def write_env(remote: Remote, plan: EnvPlan) -> None:
         return
     path = plan.spec.path
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    tmp = f"/tmp/{plan.spec.service}-env.new"
+    tmp = f"/tmp/{NAME}-env.new"
     remote.write_file(plan.new_text, tmp)
     remote.sudo(f"mkdir -p {shlex.quote(os.path.dirname(path))} && "
                 f"if [ -f {path} ]; then cp -p {path} {path}.bak-{stamp}; fi && "
@@ -803,156 +783,128 @@ def write_env(remote: Remote, plan: EnvPlan) -> None:
     info(f"wrote {path}" + ("" if plan.created else f" (previous version saved as {path}.bak-{stamp})"))
 
 
-def compose_command(compose_file: str, args: str, sha: str, services: list[str] | None = None,
-                    fingerprints: dict[str, str] | None = None) -> str:
+def compose_command(compose_file: str, args: str, sha: str, fingerprint: str | None = None) -> str:
     # podman-compose 1.3 changes into the compose file's folder and then opens
     # the file by the name it was given — so run from that folder.
     # Builds use the host's network: a Docker daemon on the same host sets
     # the FORWARD policy to DROP, which silently blocks podman's build
-    # bridge. The running containers already use host networking.
+    # bridge. The running container already uses host networking.
     build_net = "--podman-build-args=--network=host " if args.split()[0] == "build" else ""
-    fp_env = "".join(f"LOC_FP_{name.upper().replace('-', '_')}={shlex.quote(fp)} "
-                     for name, fp in (fingerprints or {}).items())
-    targets = "".join(f" {shlex.quote(s)}" for s in (services or []))
+    fp_env = f"LOC_FP={shlex.quote(fingerprint)} " if fingerprint else ""
     return (f"cd {REMOTE_DIR}/compose && env GIT_SHA={shlex.quote(sha)} {fp_env}"
-            f"podman-compose {build_net}-f {compose_file} {args}{targets}")
+            f"podman-compose {build_net}-f {compose_file} {args}")
 
 
-def compose(remote: Remote, compose_file: str, args: str, sha: str, services: list[str] | None = None,
-            fingerprints: dict[str, str] | None = None) -> None:
-    remote.sudo(compose_command(compose_file, args, sha, services, fingerprints), stream=True)
+def compose(remote: Remote, args: str, sha: str, fingerprint: str | None = None) -> None:
+    remote.sudo(compose_command(COMPOSE_FILE, args, sha, fingerprint), stream=True)
 
 
-def verify_lora_server(remote: Remote, since_epoch: str, sha: str | None, timeout_s: int = 40) -> None:
-    """`sha` = the version just built, checked against the startup line;
-    None after a restart without a rebuild (the version is unchanged)."""
-    info("waiting for lora-server to bring up the radio")
+# Removes the 0.4.x containers (their volumes, env files and databases stay).
+REMOVE_OLD_CONTAINERS = (
+    f"for c in {' '.join(OLD_CONTAINERS)}; do "
+    'if podman container exists "$c"; then echo "Removing the old $c container"; podman rm -f "$c" >/dev/null; fi; '
+    "done"
+)
+
+
+def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout_s: int = 60) -> None:
+    """Waits for the radio (journal) and the web server (/health). `sha` =
+    the version just built, checked against the startup line; None after a
+    restart without a rebuild."""
+    info("waiting for the radio and the web server")
     deadline = time.monotonic() + timeout_s
     lines: list[str] = []
     while time.monotonic() < deadline:
         time.sleep(2)
-        journal = remote.run(f"journalctl CONTAINER_NAME=lora-server --since @{since_epoch} -o cat --no-pager", check=False)
+        journal = remote.run(f"journalctl CONTAINER_NAME={NAME} --since @{since_epoch} -o cat --no-pager", check=False)
         lines = [l for l in journal.stdout.splitlines() if l.strip()]
         if any(l.startswith("Error:") for l in lines):
             break
-        if any("module ready" in l for l in lines):
+        web_up = remote.run(f"curl -fsS http://127.0.0.1:{port}/health", check=False).returncode == 0
+        if web_up and any("module ready" in l for l in lines):
             start = next((l for l in lines if "starting on" in l), "")
             for l in lines:
-                if "starting on" in l or "module ready" in l:
+                if "starting on" in l or "module ready" in l or "imported" in l:
                     print(f"    {l}")
             if sha and sha not in start:
                 warn(f"the running version doesn't look like {sha} — check the line above")
+            info(f"web server is up on port {port}")
             return
     print("\n".join(f"    {l}" for l in lines[-15:]) or "    (no log output)", file=sys.stderr)
-    state = remote.sudo("podman inspect -f '{{.State.Status}}' lora-server", check=False).stdout.strip()
-    raise DeployError(f"lora-server didn't bring up the radio within {timeout_s}s (container: {state or 'missing'}) — "
-                      f"see the log above, or: ssh {remote.host} journalctl CONTAINER_NAME=lora-server")
+    state = remote.sudo(f"podman inspect -f '{{{{.State.Status}}}}' {NAME}", check=False).stdout.strip()
+    raise DeployError(f"{NAME} didn't bring up the radio and its web server within {timeout_s}s (container: "
+                      f"{state or 'missing'}) — see the log above, or: ssh {remote.host} journalctl CONTAINER_NAME={NAME}")
 
 
-def verify_roc_server(remote: Remote, port: int, timeout_s: int = 60) -> None:
-    info("waiting for roc-server's /health")
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if remote.run(f"curl -fsS http://127.0.0.1:{port}/health", check=False).returncode == 0:
-            info(f"roc-server is up on port {port}")
-            return
-        time.sleep(2)
-    raise DeployError(f"roc-server didn't answer on :{port}/health within {timeout_s}s — "
-                      f"check: ssh {remote.host} journalctl CONTAINER_NAME=roc-server")
-
-
-def verify_dashboard(remote: Remote, port: int, timeout_s: int = 60) -> None:
-    info("waiting for the dashboard's /api/status")
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if remote.run(f"curl -fsS -o /dev/null http://127.0.0.1:{port}/api/status", check=False).returncode == 0:
-            info(f"dashboard is up on port {port}")
-            return
-        time.sleep(2)
-    raise DeployError(f"the dashboard didn't answer on :{port}/api/status within {timeout_s}s — "
-                      f"check: ssh {remote.host} journalctl CONTAINER_NAME=dashboard")
-
-
-def deploy(remote: Remote, what: str, plans: dict[str, EnvPlan], rust_target: str, sha: str) -> None:
-    compose_file = COMPOSE_FILES[what]
+def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
     if shutil.which("rsync") is None:
         raise DeployError("rsync not found locally")
 
     ensure_podman_compose(remote)
-    fingerprints = {name: service_fingerprint(name) for name in plans}
-    remote_images = parse_remote_images(remote.sudo(REMOTE_IMAGES_SCRIPT, check=False).stdout)
-    actions = {name: decide_action(fingerprints[name], remote_images.get(name), plans[name].changed) for name in plans}
-    for name, action in actions.items():
-        info({"build": f"{name}: changed — building",
-              "restart": f"{name}: code unchanged, restarting (settings changed or not running)",
-              "unchanged": f"{name}: unchanged — left running"}[action])
-    to_build = [n for n, a in actions.items() if a == "build"]
-    to_start = [n for n, a in actions.items() if a != "unchanged"]
-    if not to_start:
+    fingerprint = service_fingerprint()
+    image = parse_remote_image(remote.sudo(REMOTE_IMAGE_SCRIPT, check=False).stdout)
+    old_running = remote.sudo(
+        f"for c in {' '.join(OLD_CONTAINERS)}; do podman container exists $c && echo $c; done", check=False
+    ).stdout.split()
+    action = decide_action(fingerprint, image, plan.changed or bool(old_running))
+    info({"build": f"{NAME}: changed — building",
+          "restart": f"{NAME}: code unchanged, restarting (settings changed or not running)",
+          "unchanged": f"{NAME}: unchanged — left running"}[action])
+    if action == "unchanged":
         info("nothing to do")
         return
 
-    if to_build:
-        cross_build(rust_target, sha, to_build)
+    if action == "build":
+        cross_build(rust_target, sha)
     sync_sources(remote)
-    if "lora-server" in to_build:
+    if action == "build":
         # lora-tui on the host too: `ssh host lora-tui` keeps working (it
-        # attaches to the container's dashboard port over host networking).
-        remote.sudo(f"install -m 755 {REMOTE_DIR}/{LORA_IMAGE_CONTEXT}/lora-tui /usr/local/bin/lora-tui && "
-                    "mkdir -p /var/lib/lora-server")
-    for plan in plans.values():
-        write_env(remote, plan)
+        # attaches to the container's web port over host networking).
+        remote.sudo(f"install -m 755 {REMOTE_DIR}/{IMAGE_CONTEXT}/lora-tui /usr/local/bin/lora-tui")
+    remote.sudo("mkdir -p /var/lib/lora-online-control /var/lib/lora-server")
+    write_env(remote, plan)
 
-    if to_build:
-        info(f"building images: {', '.join(to_build)}")
-        compose(remote, compose_file, "build", sha, to_build, {n: fingerprints[n] for n in to_build})
+    if action == "build":
+        info(f"building the image")
+        compose(remote, "build", sha, fingerprint)
 
     # Switch-over, kept short: only now stop whatever ran before.
-    if "lora-server" in to_start:
-        out = remote.sudo(LEGACY_LORA_CLEANUP).stdout.strip()
-        if out:
-            print(out)
-    if "roc-server" in to_start:
-        out = remote.sudo(DOCKER_ROC_MIGRATION).stdout.strip()
-        for line in out.splitlines():
-            if line.startswith("MIGRATED "):
-                info(f"copied roc-server's punch database from Docker volume {line.split()[1]} into podman volume "
-                     "roc-server-data (the Docker volume is kept as a backup)")
-                remote.sudo("podman run --rm --user root --entrypoint chown -v roc-server-data:/data "
-                            "localhost/roc-server:latest -R roc-server:roc-server /data")
-            else:
-                print(line)
+    out = remote.sudo(LEGACY_LORA_CLEANUP).stdout.strip()
+    if out:
+        print(out)
+    out = remote.sudo(DOCKER_ROC_MIGRATION).stdout.strip()
+    for line in out.splitlines():
+        if line.startswith("MIGRATED "):
+            info(f"copied roc-server's punch database from Docker volume {line.split()[1]} into podman volume "
+                 "roc-server-data (the Docker volume is kept as a backup); it is imported on the first start")
+        else:
+            print(line)
+    out = remote.sudo(REMOVE_OLD_CONTAINERS).stdout.strip()
+    if out:
+        print(out)
 
     since = remote.run("date +%s").stdout.strip()
-    info(f"starting: {', '.join(to_start)}")
-    compose(remote, compose_file, "up -d --no-build --force-recreate", sha, to_start)
+    info(f"starting {NAME}")
+    compose(remote, "up -d --no-build --force-recreate", sha)
     remote.sudo("podman image prune -f >/dev/null", check=False)
-
-    if "lora-server" in to_start:
-        verify_lora_server(remote, since, sha if "lora-server" in to_build else None)
-    if "roc-server" in to_start:
-        verify_roc_server(remote, listen_port(plans["roc-server"].values))
-    if "dashboard" in to_start:
-        verify_dashboard(remote, listen_port(plans["dashboard"].values, default=8090, key="DASHBOARD_LISTEN"))
+    verify(remote, since, sha if action == "build" else None, listen_port(plan.values))
 
 
 def main(argv: list[str] | None = None) -> int:
     # Keep stdout and stderr lines in order when piped (e.g. into a log).
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("what", choices=[*COMPOSE_FILES, "esp32-node"],
-                        help="which service(s); `all` = all three on this host; "
+    parser.add_argument("what", choices=[*TARGETS, "esp32-node"],
+                        help="`lora-online-control` (or `all`) = the base station's program; "
                              "`esp32-node` = publish node firmware for OTA updates")
     parser.add_argument("host", help="ssh destination, e.g. lora-base-station or pi@raspberrypi.local")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="change a setting in /etc/lora-server/env (LORA_*), /etc/roc-server/env "
-                             "(ROC_SERVER_*) or /etc/dashboard/env (DASHBOARD_*), repeatable, "
-                             "e.g. --set LORA_POWER=10")
+                        help="change a setting in /etc/lora-online-control/env (LOC_*), repeatable, "
+                             "e.g. --set LOC_POWER=10")
     parser.add_argument("--dry-run", action="store_true",
                         help="only read and validate the host's config and show what would change")
     args = parser.parse_args(argv)
 
-    services = ["lora-server", "roc-server", "dashboard"] if args.what == "all" else [args.what]
     remote = Remote(args.host)
     try:
         if args.what == "esp32-node":
@@ -960,63 +912,45 @@ def main(argv: list[str] | None = None) -> int:
                 raise DeployError("--set doesn't apply to esp32-node")
             ota_env = OTA_ENV_PATH.read_text() if OTA_ENV_PATH.exists() else None
             return deploy_firmware(remote, dry_run=args.dry_run, ota_env_text=ota_env)
-        sets = parse_sets(args.set, services)
+        sets = parse_sets(args.set)
         info(f"connecting to {args.host}")
         arch = remote.run("uname -m").stdout.strip()
         sha = git_sha()
         rust_target = RUST_TARGETS.get(arch, "")
-        if "lora-server" in services and not rust_target:
+        if not rust_target:
             raise DeployError(f"unsupported remote architecture: {arch}")
 
-        # Read both env files even when deploying one service: the other
-        # one, if it lives on this host too, is checked for a competition-ID
-        # mismatch, and seeds a newly created roc-server env.
-        existing = {name: read_remote_file(remote, spec.path) for name, spec in ENV_SPECS.items()}
-        if existing["lora-server"] is None and "lora-server" in services:
-            legacy = read_remote_file(remote, LEGACY_LORA_ENV)
-            if legacy is not None:
-                info(f"no {LORA_ENV.path} yet — migrating {LEGACY_LORA_ENV}")
-                existing["lora-server"] = legacy
+        existing = read_remote_file(remote, LOC_ENV.path)
+        seed: dict[str, str] = {}
+        if existing is None:
+            old = {name: read_remote_file(remote, path) for name, path in OLD_ENV_PATHS.items()}
+            if old["lora-server"] is None:
+                old["lora-server"] = read_remote_file(remote, LEGACY_LORA_ENV)
+            if any(v is not None for v in old.values()):
+                split = split_host_error(old["lora-server"], old["roc-server"], old["dashboard"])
+                if split:
+                    raise DeployError(f"{split} (nothing on {args.host} was changed)")
+                found = ", ".join(OLD_ENV_PATHS[n] for n, v in old.items() if v is not None and n in OLD_ENV_PATHS)
+                info(f"no {LOC_ENV.path} yet — building it from the 0.4.x settings ({found or LEGACY_LORA_ENV}); "
+                     "the old files are kept")
+                seed = parse_env(migrate_env(old["lora-server"], old["roc-server"], old["dashboard"]))
 
-        plans: dict[str, EnvPlan] = {}
-        if "lora-server" in services:
-            plans["lora-server"] = plan_env(LORA_ENV, existing["lora-server"], sets["lora-server"])
-        if "roc-server" in services:
-            lora_values = plans["lora-server"].values if "lora-server" in plans else (
-                parse_env(existing["lora-server"]) if existing["lora-server"] else {})
-            seed = {}
-            if lora_values.get("LORA_COMPETITION_ID", PLACEHOLDER_COMPETITION_ID) != PLACEHOLDER_COMPETITION_ID:
-                seed["ROC_SERVER_COMPETITION_ID"] = lora_values["LORA_COMPETITION_ID"]
-            plans["roc-server"] = plan_env(ROC_ENV, existing["roc-server"], sets["roc-server"], seed)
-        if "dashboard" in services:
-            plans["dashboard"] = plan_env(DASHBOARD_ENV, existing["dashboard"], sets["dashboard"])
-
-        errors = False
-        for plan in plans.values():
-            show_env_plan(plan)
-            errors |= bool(plan.errors)
-        lora_vals = plans["lora-server"].values if "lora-server" in plans else (
-            parse_env(existing["lora-server"]) if existing["lora-server"] else None)
-        roc_vals = plans["roc-server"].values if "roc-server" in plans else (
-            parse_env(existing["roc-server"]) if existing["roc-server"] else None)
-        mismatch = competition_id_mismatch(lora_vals, roc_vals)
-        if mismatch:
-            print(f"error: {mismatch}", file=sys.stderr)
-            errors = True
-        if errors:
+        plan = plan_env(LOC_ENV, existing, sets, seed)
+        show_env_plan(plan)
+        if plan.errors:
             raise DeployError(f"fix the settings above before deploying (nothing on {args.host} was changed)")
 
         if args.dry_run:
-            info(f"dry run: would deploy {args.what} ({COMPOSE_FILES[args.what]}) version {sha} "
-                 f"to {args.host} ({arch}); nothing changed")
+            info(f"dry run: would deploy {NAME} ({COMPOSE_FILE}) version {sha} to {args.host} ({arch}); nothing changed")
             return 0
 
         remote.authenticate_sudo()
-        deploy(remote, args.what, plans, rust_target, sha)
-        info(f"deploy complete: {args.what} {sha} on {args.host}")
-        if "lora-server" in plans:
-            print(f"    watch live traffic: ssh -t {args.host} lora-tui")
-        print(f"    logs: ssh {args.host} journalctl -f CONTAINER_NAME=<lora-server|roc-server>")
+        deploy(remote, plan, rust_target, sha)
+        info(f"deploy complete: {NAME} {sha} on {args.host}")
+        port = listen_port(plan.values)
+        print(f"    pages: http://{args.host}:{port}/ (Radio), /meos, /monitor")
+        print(f"    watch live traffic: ssh -t {args.host} lora-tui")
+        print(f"    logs: ssh {args.host} journalctl -f CONTAINER_NAME={NAME}")
         return 0
     except DeployError as e:
         print(f"error: {e}", file=sys.stderr)

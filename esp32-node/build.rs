@@ -24,7 +24,7 @@ fn emit_ota_settings() {
         println!("cargo:rerun-if-env-changed={key}");
         let mut value = from_file(key).or_else(|| std::env::var(key).ok()).unwrap_or_default();
         if key == "OTA_BASE_URL" && value.is_empty() {
-            value = "http://lora-base-station.local:8082".to_string();
+            value = "http://lora-base-station.local:8080".to_string();
         }
         println!("cargo:rustc-env={key}={value}");
     }

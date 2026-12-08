@@ -1,0 +1,66 @@
+# LoRa Online Control: the base station's one program — the LoRa radio, the
+# punches MeOS reads (/roc, /mip) and the Radio, MeOS and Monitor pages. For
+# the Raspberry Pi whose SPI/GPIO pins the radio module is wired to.
+#
+# Deployed by scripts/deploy.py, which cross-compiles the binaries into
+# lora-online-control/container/ and validates /etc/lora-online-control/env
+# first. By hand, on the Pi from /opt/lora-online-control:
+#   sudo podman-compose -f compose/lora-online-control.yml up -d --build
+#
+# Rootful on purpose (sudo): the hardware access below needs root.
+name: lora-online-control
+
+# A plain container rather than a podman-compose pod.
+x-podman:
+  in_pod: false
+
+services:
+  lora-online-control:
+    build:
+      context: ../lora-online-control/container
+      # Fingerprint of the sources the binaries were built from — deploy.py
+      # compares it to skip rebuilding an unchanged program.
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP:-}"
+    image: localhost/lora-online-control:latest
+    container_name: lora-online-control
+    # A tiny init as PID 1 that forwards signals: PID 1 gets no default
+    # SIGTERM handling, so without it a stop waits out the timeout and then
+    # SIGKILLs the server (possibly mid-write to its database).
+    init: true
+    # Restarts after a crash; at boot, podman-restart.service starts every
+    # `restart: always` container (deploy.py enables it).
+    restart: always
+    # Host networking: the web server (8080, and 8082 for 0.4.x clients) is
+    # reachable as without a container, lora-tui on the host attaches to it,
+    # and udev's hot-plug notifications reach the container.
+    network_mode: host
+    # SPI (/dev/spidev0.0), GPIO (/dev/gpiochip*, /dev/gpiomem*) and the SI
+    # reader's USB serial port. The reader is hot-plugged, so a fixed device
+    # list can't work: /dev is bind-mounted so new device nodes appear, and
+    # privileged lets them be opened. /run/udev is the device database the
+    # serialport/udev crates read to recognize the reader.
+    privileged: true
+    volumes:
+      - /dev:/dev
+      - /run/udev:/run/udev:ro
+      # The database (LOC_DB) and published node firmware (LOC_FIRMWARE_DIR).
+      - /var/lib/lora-online-control:/var/lib/lora-online-control
+      # The host's time zone: the beacon sends the base's UTC offset to the
+      # nodes, which set SI masters from it (the image itself is UTC).
+      - /etc/localtime:/etc/localtime:ro
+      # 0.4.x data, read once by the first-start import (import.rs):
+      # lora-server's punch buffer and roc-server's database.
+      - /var/lib/lora-server:/var/lib/lora-server:ro
+      - roc-server-data:/var/lib/roc-server-import:ro
+    # Every setting is a LOC_* env var, so the env file is the whole
+    # configuration. Override the path for a local test run.
+    env_file: ${LOC_ENV_FILE:-/etc/lora-online-control/env}
+    # Into the system journal: journalctl CONTAINER_NAME=lora-online-control
+    logging:
+      driver: journald
+
+volumes:
+  # roc-server's 0.4.x volume, under its own name (not prefixed).
+  roc-server-data:
+    name: roc-server-data
