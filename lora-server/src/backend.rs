@@ -1339,9 +1339,13 @@ fn run_daemon_loop(
                                 // downstream of it knows where to forward this)
                                 // but is transmitted to whoever handed us this
                                 // packet, same pattern as the binary punch ack.
-                                let ack = Frame::Ack { origin: own_addr, commander, setting };
-                                if let Err(e) = radio.send(pkt.src_addr, ack.encode().as_bytes()) {
-                                    log::error!("failed to ack command: {}", e);
+                                let ack = Frame::Ack { origin: own_addr, commander, setting }.encode();
+                                match radio.send(pkt.src_addr, ack.as_bytes()) {
+                                    Ok(()) => log_event(&state, format!("TX {} {}", pkt.src_addr, ack)),
+                                    Err(e) => {
+                                        log::error!("failed to ack command: {}", e);
+                                        log_event(&state, format!("ERR command ack to {}: {}", pkt.src_addr, e));
+                                    }
                                 }
                                 log_event(&state, format!("CMDAPPLIED {} {}", commander, setting.encode()));
                             }
@@ -1433,7 +1437,10 @@ fn run_daemon_loop(
                             let ack_payload = ack.encode();
                             match radio.send(pkt.src_addr, ack_payload.as_bytes()) {
                                 Ok(()) => log_event(&state, format!("TX {} {}", pkt.src_addr, ack_payload)),
-                                Err(e) => log::error!("failed to send config ack: {}", e),
+                                Err(e) => {
+                                    log::error!("failed to send config ack: {}", e);
+                                    log_event(&state, format!("ERR config ack to {}: {}", pkt.src_addr, e));
+                                }
                             }
                         }
                         Frame::ConfigAck { .. } => {
@@ -2336,6 +2343,12 @@ mod tests {
     /// overheard punches through a real (non-relay) daemon loop — one
     /// addressed to it, one not — and confirms only the addressed one ends
     /// up buffered.
+    #[test]
+    fn command_ack_shows_in_the_traffic_log() {
+        let (_cmd_tx, state, _inbox) = run_loop_with(2, vec![packet(1, "CMD 2 1 hb_interval=30")]);
+        wait_for_log(&state, |l| l == "TX 1 ACK 2 1 hb_interval=30", "command ack logged as TX");
+    }
+
     #[test]
     fn punch_ack_shows_in_the_traffic_log() {
         let punch = crate::sportident::CardReadout {
