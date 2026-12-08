@@ -3,6 +3,7 @@ pub mod args;
 pub mod backend;
 pub mod daemon_state;
 pub mod firmware;
+pub mod legacy_env;
 pub mod meos;
 pub mod meos_web;
 pub mod protocol;

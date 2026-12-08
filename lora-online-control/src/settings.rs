@@ -21,7 +21,7 @@ pub fn initial_competition_id(buffer: &crate::meos::store::Store, from_args: &st
         Ok(Some(saved)) if !saved.trim().is_empty() => saved,
         Ok(_) => from_args.to_string(),
         Err(e) => {
-            log::error!("failed to read the saved competition ID, using LORA_COMPETITION_ID: {e}");
+            log::error!("failed to read the saved competition ID, using LOC_COMPETITION_ID: {e}");
             from_args.to_string()
         }
     }
@@ -83,7 +83,7 @@ pub fn load(
     });
     let expected_nodes = saved(KEY_EXPECTED_NODES)
         .and_then(|v| parse_expected_nodes(&v).ok())
-        .or_else(|| parse_expected_nodes(args_expected).inspect_err(|e| log::error!("LORA_EXPECTED_NODES: {e}")).ok())
+        .or_else(|| parse_expected_nodes(args_expected).inspect_err(|e| log::error!("LOC_EXPECTED_NODES: {e}")).ok())
         .unwrap_or_default();
     let test_card_id = match saved(KEY_TEST_CARD_ID).map(|v| parse_test_card(&v)) {
         Some(Ok(card)) => card,
@@ -136,7 +136,7 @@ mod tests {
         }
         let buffer = crate::meos::store::Store::open(":memory:").unwrap();
         buffer.set_setting(KEY_BASE_TX_POWER, "99").unwrap();
-        assert_eq!(load(&buffer, "", None, 10).base_tx_power_dbm, 10, "an invalid saved value falls back to LORA_POWER");
+        assert_eq!(load(&buffer, "", None, 10).base_tx_power_dbm, 10, "an invalid saved value falls back to LOC_POWER");
     }
 
     #[test]
