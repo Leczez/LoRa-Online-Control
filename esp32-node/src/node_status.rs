@@ -90,6 +90,22 @@ pub struct StatusView {
     pub si_connected: bool,
     pub base: BaseLink,
     pub now_ms: u64,
+    /// How far the SI master's clock is off (s), when measured.
+    pub si_clock_offset_s: Option<i32>,
+}
+
+/// Same as si_clock::WARN_OFFSET_S (this file is host-tested on its own).
+const SI_CLOCK_WARN_S: i32 = 120;
+
+/// "+3h12m", "-2h", "-5m" — short enough for the 128-px OLED.
+fn short_offset(s: i32) -> String {
+    let sign = if s < 0 { '-' } else { '+' };
+    let m = (s.unsigned_abs() + 30) / 60;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{sign}{m}m"),
+        (h, 0) => format!("{sign}{h}h"),
+        (h, m) => format!("{sign}{h}h{m}m"),
+    }
 }
 
 fn age(ms: u64) -> String {
@@ -119,7 +135,11 @@ pub fn oled_lines(v: &StatusView) -> [String; 5] {
     [
         format!("Node {}", v.addr),
         v.battery_pct.map_or("Batt --".to_string(), |p| format!("Batt {p}%")),
-        if v.si_connected { "SI   connected" } else { "SI   not connected" }.to_string(),
+        match (v.si_connected, v.si_clock_offset_s) {
+            (false, _) => "SI   not connected".to_string(),
+            (true, Some(o)) if o.abs() > SI_CLOCK_WARN_S => format!("SI   clock {}", short_offset(o)),
+            (true, _) => "SI   connected".to_string(),
+        },
         base,
         v.base.rssi.map_or("Sig --".to_string(), |r| format!("Sig {r} dBm")),
     ]
@@ -130,7 +150,23 @@ mod tests {
     use super::*;
 
     fn view(battery_pct: Option<u8>, si: bool, base: BaseLink, now_ms: u64) -> StatusView {
-        StatusView { addr: 10, battery_pct, si_connected: si, base, now_ms }
+        StatusView { addr: 10, battery_pct, si_connected: si, base, now_ms, si_clock_offset_s: None }
+    }
+
+    #[test]
+    fn oled_si_clock_line() {
+        let mut v = view(None, true, BaseLink::default(), 0);
+        v.si_clock_offset_s = Some(11_520);
+        assert_eq!(oled_lines(&v)[2], "SI   clock +3h12m");
+        v.si_clock_offset_s = Some(-7_200);
+        assert_eq!(oled_lines(&v)[2], "SI   clock -2h");
+        v.si_clock_offset_s = Some(-300);
+        assert_eq!(oled_lines(&v)[2], "SI   clock -5m");
+        v.si_clock_offset_s = Some(30);
+        assert_eq!(oled_lines(&v)[2], "SI   connected", "within 120 s is in sync");
+        v.si_connected = false;
+        v.si_clock_offset_s = Some(11_520);
+        assert_eq!(oled_lines(&v)[2], "SI   not connected");
     }
 
     #[test]

@@ -47,7 +47,7 @@
 #![feature(allocator_api)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +64,7 @@ mod battery;
 mod board;
 mod node_status;
 mod chip_temp;
+mod clock;
 mod config;
 // Unreachable under the debug-console feature (main() skips
 // cp210x::install() entirely there) — see Cargo.toml's debug-console
@@ -75,6 +76,7 @@ mod ota_meta;
 mod persistent_log;
 mod protocol;
 mod psram;
+mod si_clock;
 mod sportident;
 // Disabled by default — see its own doc comment and Cargo.toml's
 // wifi-config-portal feature.
@@ -147,16 +149,24 @@ struct PendingPunch {
 /// Unreachable under the debug-console feature (main() never calls this
 /// there) — see Cargo.toml's debug-console feature.
 #[cfg_attr(feature = "debug-console", allow(dead_code))]
-fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<AtomicBool>) {
+fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<AtomicBool>, si_clock_link: SiClockLink) {
+    let SiClockLink { settime_rx, result_tx, offset_s } = si_clock_link;
+    let store_offset = move |o: Option<i32>| offset_s.store(o.unwrap_or(SI_OFFSET_UNKNOWN), Ordering::SeqCst);
     std::thread::Builder::new()
         .name("si-reader".into())
         .spawn(move || loop {
             log::info!("waiting for SI master (VID {:#06x} PID {:#06x})...", sportident::SI_VID, sportident::SI_PID);
             si_present.store(false, Ordering::SeqCst);
+            store_offset(None);
             let transport = cp210x::wait_for_si_master(sportident::SI_PID, sportident::SI_BAUD);
+            // Asked while no master was connected.
+            while settime_rx.try_recv().is_ok() {
+                let _ = result_tx.send(protocol::SiClockResult::NoMaster);
+            }
             si_present.store(true, Ordering::SeqCst);
             log::info!("SI master connected");
             let mut si_reader = sportident::SiReader::new(transport);
+            store_offset(measure_si_offset(&mut si_reader));
 
             loop {
                 if si_reader.transport().is_disconnected() {
@@ -164,9 +174,19 @@ fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<A
                     si_present.store(false, Ordering::SeqCst);
                     break;
                 }
+                if settime_rx.try_recv().is_ok() {
+                    let (result, measured) = set_si_master_clock(&mut si_reader);
+                    log::info!("SI master clock set: {:?}", result);
+                    store_offset(measured);
+                    let _ = result_tx.send(result);
+                }
                 match si_reader.read_event() {
                     Ok(Some(sportident::SiEvent::CardReadout(readout))) => {
                         log::info!("read SI card {} ({} punches)", readout.card_id, readout.punches.len());
+                        // An autosend punch is stamped by the master's clock just now.
+                        if let (Some(t12), Some(node)) = (si_reader.take_autosend_time_12h(), clock::local_seconds_of_day()) {
+                            store_offset(Some(si_clock::offset_12h_s(t12, node)));
+                        }
                         if punch_tx.send(readout).is_err() {
                             // Main thread is gone (panicked/exited) — nothing
                             // left to hand punches to.
@@ -181,6 +201,57 @@ fn spawn_si_reader_thread(punch_tx: mpsc::Sender<CardReadout>, si_present: Arc<A
             }
         })
         .expect("failed to spawn SI reader thread");
+}
+
+/// What the SI thread shares with main() about the master's clock.
+struct SiClockLink {
+    /// "Set the master's clock now" (a `siclock=1` command).
+    settime_rx: mpsc::Receiver<()>,
+    /// What came of it, for main() to report to the base.
+    result_tx: mpsc::Sender<protocol::SiClockResult>,
+    /// The master's clock offset (s) or SI_OFFSET_UNKNOWN.
+    offset_s: Arc<AtomicI32>,
+}
+
+const SI_OFFSET_UNKNOWN: i32 = i32::MIN;
+
+/// After a SET TIME the master must read back within this (s) of the node.
+const SI_SET_TOLERANCE_S: i32 = 2;
+
+/// How far the master's clock is off the (synced) node clock, read with GET
+/// TIME. None while the node isn't synced or the master doesn't answer.
+#[cfg_attr(feature = "debug-console", allow(dead_code))]
+fn measure_si_offset<T: std::io::Read + std::io::Write>(si: &mut sportident::SiReader<T>) -> Option<i32> {
+    if !clock::synced() {
+        return None;
+    }
+    let t = si.get_time().map_err(|e| log::warn!("SI master clock not read: {:?}", e)).ok()?;
+    let node = clock::local_seconds_of_day()?;
+    let offset = si_clock::offset_s(si_clock::si_seconds_of_day(&t), node);
+    if si_clock::out_of_sync(offset) {
+        log::warn!("SI master clock is off by {} s", offset);
+    }
+    Some(offset)
+}
+
+/// Sets the master's clock from the node's synced clock and checks it.
+/// Only ever called for a `siclock=1` command.
+#[cfg_attr(feature = "debug-console", allow(dead_code))]
+fn set_si_master_clock<T: std::io::Read + std::io::Write>(
+    si: &mut sportident::SiReader<T>,
+) -> (protocol::SiClockResult, Option<i32>) {
+    use protocol::SiClockResult;
+    let Some(now_ms) = clock::now_unix_ms() else { return (SiClockResult::NotSynced, None) };
+    if let Err(e) = si.set_time(&si_clock::si_time_bytes(now_ms, clock::utc_offset_s())) {
+        log::warn!("SI master clock not set: {:?}", e);
+        return (SiClockResult::Failed, measure_si_offset(si));
+    }
+    let measured = measure_si_offset(si);
+    let result = match measured {
+        Some(o) if o.abs() <= SI_SET_TOLERANCE_S => SiClockResult::Ok(o),
+        _ => SiClockResult::Failed,
+    };
+    (result, measured)
 }
 
 /// `<semver>+<git-sha>[.dirty]`, e.g. "0.1.0+a1b2c3d4" or
@@ -472,6 +543,11 @@ fn main() -> anyhow::Result<()> {
     // reader plugged in at all.
     let (punch_tx, punch_rx) = mpsc::channel::<CardReadout>();
     let si_present = Arc::new(AtomicBool::new(false));
+    // SI master clock: settime requests to the SI thread, its results back,
+    // and the master's measured offset (see spawn_si_reader_thread).
+    let (settime_tx, settime_rx) = mpsc::channel::<()>();
+    let (si_clock_tx, si_clock_rx) = mpsc::channel::<protocol::SiClockResult>();
+    let si_offset = Arc::new(AtomicI32::new(SI_OFFSET_UNKNOWN));
 
     #[cfg(not(feature = "debug-console"))]
     {
@@ -508,7 +584,11 @@ fn main() -> anyhow::Result<()> {
         }
         log::info!("USB: host mode active, waiting for SI master");
         persistent_log::append(&mut nvs.lock().unwrap(), "usb host mode: ok");
-        spawn_si_reader_thread(punch_tx, Arc::clone(&si_present));
+        spawn_si_reader_thread(
+            punch_tx,
+            Arc::clone(&si_present),
+            SiClockLink { settime_rx, result_tx: si_clock_tx.clone(), offset_s: Arc::clone(&si_offset) },
+        );
         }
     }
     #[cfg(feature = "debug-console")]
@@ -519,6 +599,7 @@ fn main() -> anyhow::Result<()> {
         // si_present stays false forever, same as a node with no reader
         // plugged in at all.
         drop(punch_tx);
+        drop(settime_rx);
         log::warn!("debug-console build: SI master reading is disabled so the USB console stays available — never flash this to a field node");
     }
 
@@ -577,6 +658,21 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        // Results of "set SI clock" → the base.
+        while let Ok(result) = si_clock_rx.try_recv() {
+            let report = protocol::encode_si_clock_report(current.addr, &result);
+            persistent_log::append(&mut nvs.lock().unwrap(), &report);
+            match radio.send(current.dest, report.as_bytes()) {
+                Ok(()) => log::info!("{} to {:#06x}", report, current.dest),
+                Err(e) => {
+                    log::warn!("SICLOCK report failed: {:?}", e);
+                    recover_radio(&mut radio, &radio_config);
+                }
+            }
+        }
+        // The master's clock offset while one is connected and measured.
+        let si_clock_offset_s = Some(si_offset.load(Ordering::SeqCst))
+            .filter(|o| *o != SI_OFFSET_UNKNOWN && si_present.load(Ordering::SeqCst));
         if last_display.elapsed() >= Duration::from_secs(1) {
             last_display = Instant::now();
             display.show(&node_status::StatusView {
@@ -585,6 +681,7 @@ fn main() -> anyhow::Result<()> {
                 si_connected: si_present.load(Ordering::SeqCst),
                 base: base_link.clone(),
                 now_ms: boot_instant.elapsed().as_millis() as u64,
+                si_clock_offset_s,
             });
         }
         if usb.overcurrent() {
@@ -599,7 +696,12 @@ fn main() -> anyhow::Result<()> {
         match protocol::receive_raw(&mut radio) {
             Ok(Some((src_addr, rssi, bytes))) => {
                 let now_ms = boot_instant.elapsed().as_millis() as u64;
-                let is_beacon = protocol::parse_beacon(&bytes).is_some();
+                let beacon = protocol::parse_beacon(&bytes);
+                let is_beacon = beacon.is_some();
+                if let Some((unix_s, quarters)) = beacon {
+                    // On air: the payload plus the 2-byte sender prefix.
+                    clock::set_from_beacon(unix_s, quarters, radio_config.tx_airtime_us(bytes.len() + 2));
+                }
                 if src_addr == current.dest || is_beacon {
                     base_link.heard(now_ms, rssi);
                 }
@@ -698,6 +800,8 @@ fn main() -> anyhow::Result<()> {
                             log::info!("CMD from {:#06x}: {:?}", src_addr, setting);
                             // Set by Setting::Update; handled after the ack.
                             let mut ota_request: Option<bool> = None;
+                            // Set by Setting::SetSiClock; handled after the ack.
+                            let mut si_clock_request = false;
                             let applied = match setting {
                                 Setting::HeartbeatIntervalSecs(secs) => {
                                     heartbeat_interval = Duration::from_secs(secs as u64);
@@ -727,6 +831,12 @@ fn main() -> anyhow::Result<()> {
                                 // OTA report) once the ack is on air.
                                 Setting::Update { force } => {
                                     ota_request = Some(force);
+                                    true
+                                }
+                                // Acked below, then the SI thread sets the
+                                // master and reports SICLOCK.
+                                Setting::SetSiClock => {
+                                    si_clock_request = true;
                                     true
                                 }
                                 Setting::SettingsMode(true) => {
@@ -825,6 +935,27 @@ fn main() -> anyhow::Result<()> {
                                     Err(e) => {
                                         log::warn!("failed to ack command: {:?}", e);
                                         recover_radio(&mut radio, &radio_config);
+                                    }
+                                }
+                            }
+                            if si_clock_request {
+                                use protocol::SiClockResult;
+                                // Never write a guess into the master.
+                                let refused = if !clock::synced() {
+                                    Some(SiClockResult::NotSynced)
+                                } else if !si_present.load(Ordering::SeqCst) {
+                                    Some(SiClockResult::NoMaster)
+                                } else {
+                                    None
+                                };
+                                match refused {
+                                    Some(r) => {
+                                        let _ = si_clock_tx.send(r);
+                                    }
+                                    None => {
+                                        if settime_tx.send(()).is_err() {
+                                            let _ = si_clock_tx.send(SiClockResult::NoMaster);
+                                        }
                                     }
                                 }
                             }
@@ -935,7 +1066,9 @@ fn main() -> anyhow::Result<()> {
             last_battery_pct = battery_reading.map(|(pct, _)| pct);
             let si = si_present.load(Ordering::SeqCst);
             let chip_temp_c = chip_temp.as_ref().and_then(|t| t.read_c());
-            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, battery_temp_c, None);
+            let hb_payload = protocol::encode_heartbeat(
+                battery_reading, Some(si), chip_temp_c, battery_temp_c, si_clock_offset_s.map(si_clock::clamp_i16),
+            );
             hb_attempt += 1;
             match radio.send(current.dest, &hb_payload) {
                 Ok(()) => {

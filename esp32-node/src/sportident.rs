@@ -233,6 +233,8 @@ pub struct SiReader<T: Read + Write> {
     /// Packets that arrived while waiting for a GET/SET TIME reply; handled
     /// by the next read_event calls so no punch is lost.
     deferred: std::collections::VecDeque<ParsedPacket>,
+    /// The 12-hour time (s) of the last autosend punch, for the SI clock check.
+    last_autosend_12h: Option<u32>,
 }
 
 impl<T: Read + Write> SiReader<T> {
@@ -248,6 +250,7 @@ impl<T: Read + Write> SiReader<T> {
             port, buf: Vec::new(), pending: None,
             next_backup_offset: None, recovery_pending: false,
             deferred: std::collections::VecDeque::new(),
+            last_autosend_12h: None,
         };
         reader.log_protocol_config();
         reader
@@ -277,6 +280,13 @@ impl<T: Read + Write> SiReader<T> {
                 anyhow::bail!("no response from SI station");
             }
         }
+    }
+
+    /// The 12-hour time of day (s) of the autosend punch read last — a punch
+    /// is stamped by the master's clock just now, so it shows how far that
+    /// clock is off. Once per punch.
+    pub fn take_autosend_time_12h(&mut self) -> Option<u32> {
+        self.last_autosend_12h.take()
     }
 
     /// Reads the master's clock (GET TIME): the 7 bytes as si_clock reads them.
@@ -455,6 +465,9 @@ impl<T: Read + Write> SiReader<T> {
                 }
                 ParsedPacket::Punch { control, data } => {
                     self.track_backup_offset(&data);
+                    if let Some(t) = data.get(PUNCH_TIME_OFFSET..PUNCH_TIME_OFFSET + 2) {
+                        self.last_autosend_12h = Some(u16::from_be_bytes([t[0], t[1]]) as u32 % 43_200);
+                    }
                     if let Some(readout) = parse_punch(control, &data, now_seconds_of_day()) {
                         return Ok(Some(SiEvent::CardReadout(readout)));
                     }
@@ -611,12 +624,14 @@ fn resolve_autosend_time(raw_time_s: u32, now_s: u32) -> u32 {
     }
 }
 
-/// Current local wall-clock time as seconds since midnight. NOTE: without an
-/// SNTP client running (not set up in this firmware yet), the ESP32's clock
-/// is whatever it booted with — this can misresolve the AM/PM ambiguity in
-/// `resolve_autosend_time` until NTP sync is added. Not a blocker for
-/// building/testing the USB link itself, but a known follow-up.
+/// Current local wall-clock time as seconds since midnight, from the
+/// beacon-synced clock (crate::clock). Before the first beacon it falls back
+/// to the unsynced system clock, which can misresolve AM/PM in
+/// `resolve_autosend_time`.
 fn now_seconds_of_day() -> u32 {
+    if let Some(s) = crate::clock::local_seconds_of_day() {
+        return s;
+    }
     unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
@@ -724,6 +739,16 @@ mod tests {
         assert!(r.get_time().is_err());
         assert!(r.set_time(&MIDNIGHT).is_err());
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn autosend_punch_time_is_kept_for_the_clock_check() {
+        let mut r = SiReader::new(FakeMaster::new(&[]));
+        // card 0x010203, 12-hour time 0x7F85 (9:04:05), backup offset 0.
+        r.port.pending.extend(frame(C_TRANS_REC, 31, &[0, 1, 2, 3, 0x01, 0x7F, 0x85, 0, 0, 0, 0]));
+        assert!(matches!(r.read_event().unwrap(), Some(SiEvent::CardReadout(_))));
+        assert_eq!(r.take_autosend_time_12h(), Some(0x7F85));
+        assert_eq!(r.take_autosend_time_12h(), None, "taken once");
     }
 
     #[test]
