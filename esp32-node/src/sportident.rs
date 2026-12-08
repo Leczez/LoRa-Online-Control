@@ -90,6 +90,12 @@ const O_PROTO: u8 = 0x74;
 const M_CONTROL: u8 = 0x02;
 
 const C_GET_BACKUP: u8 = 0x81;
+// Extended protocol: SET TIME (7 bytes, see si_clock::si_time_bytes) and GET
+// TIME (no data); both answer with the station code + the 7 time bytes.
+const C_SET_TIME: u8 = 0xF6;
+const C_GET_TIME: u8 = 0xF7;
+const TIME_LEN: usize = 7;
+const TIME_TIMEOUT: Duration = Duration::from_secs(1);
 const BACKUP_REC_LEN: u8 = 8;
 
 // ─── Public types ────────────────────────────────────────────────────────────
@@ -164,6 +170,8 @@ enum ParsedPacket {
     Punch { control: u16, data: Vec<u8> },
     BackupRecord { control: u16, data: Vec<u8> },
     SysVal { data: Vec<u8> },
+    /// Reply to GET/SET TIME: the 7 time bytes (station code stripped).
+    Time { data: Vec<u8> },
 }
 
 // ─── CRC-16 (SportIdent's own algorithm) — see lora-server/src/sportident.rs
@@ -222,6 +230,9 @@ pub struct SiReader<T: Read + Write> {
     pending: Option<(CardType, u8, u32)>,
     next_backup_offset: Option<u32>,
     recovery_pending: bool,
+    /// Packets that arrived while waiting for a GET/SET TIME reply; handled
+    /// by the next read_event calls so no punch is lost.
+    deferred: std::collections::VecDeque<ParsedPacket>,
 }
 
 impl<T: Read + Write> SiReader<T> {
@@ -236,6 +247,7 @@ impl<T: Read + Write> SiReader<T> {
         let mut reader = Self {
             port, buf: Vec::new(), pending: None,
             next_backup_offset: None, recovery_pending: false,
+            deferred: std::collections::VecDeque::new(),
         };
         reader.log_protocol_config();
         reader
@@ -263,6 +275,45 @@ impl<T: Read + Write> SiReader<T> {
             }
             if std::time::Instant::now() >= deadline {
                 anyhow::bail!("no response from SI station");
+            }
+        }
+    }
+
+    /// Reads the master's clock (GET TIME): the 7 bytes as si_clock reads them.
+    pub fn get_time(&mut self) -> anyhow::Result<[u8; TIME_LEN]> {
+        self.time_exchange(C_GET_TIME, &[])
+    }
+
+    /// Sets the master's clock (SET TIME) to `t` (si_clock::si_time_bytes).
+    pub fn set_time(&mut self, t: &[u8; TIME_LEN]) -> anyhow::Result<()> {
+        self.time_exchange(C_SET_TIME, t).map(|_| ())
+    }
+
+    /// Sends a time command and waits for the time reply; anything else that
+    /// arrives meanwhile (a punch, a card) is kept for read_event.
+    fn time_exchange(&mut self, cmd: u8, data: &[u8]) -> anyhow::Result<[u8; TIME_LEN]> {
+        self.send(cmd, data)?;
+        let deadline = std::time::Instant::now() + TIME_TIMEOUT;
+        loop {
+            while let Some(pkt) = self.try_parse_packet() {
+                match pkt {
+                    ParsedPacket::Time { data } => {
+                        return data.get(..TIME_LEN)
+                            .and_then(|d| d.try_into().ok())
+                            .ok_or_else(|| anyhow::anyhow!("short time reply ({} bytes)", data.len()));
+                    }
+                    other => self.deferred.push_back(other),
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("no time reply from SI master");
+            }
+            let mut tmp = [0u8; 256];
+            match self.port.read(&mut tmp) {
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -363,6 +414,7 @@ impl<T: Read + Write> SiReader<T> {
                 C_GET_SI5 | C_GET_SI6 | C_GET_SI9 => return Some(ParsedPacket::CardData { data }),
                 C_GET_SYS_VAL => return Some(ParsedPacket::SysVal { data }),
                 C_GET_BACKUP => return Some(ParsedPacket::BackupRecord { control: station, data }),
+                C_GET_TIME | C_SET_TIME => return Some(ParsedPacket::Time { data }),
                 _ => continue,
             }
         }
@@ -379,7 +431,7 @@ impl<T: Read + Write> SiReader<T> {
             Err(e) => return Err(e.into()),
         }
 
-        while let Some(pkt) = self.try_parse_packet() {
+        while let Some(pkt) = self.deferred.pop_front().or_else(|| self.try_parse_packet()) {
             match pkt {
                 ParsedPacket::CardInserted { card_type, series, card_id } => {
                     self.pending = Some((card_type, series, card_id));
@@ -416,7 +468,7 @@ impl<T: Read + Write> SiReader<T> {
                         return Ok(Some(SiEvent::CardReadout(readout)));
                     }
                 }
-                ParsedPacket::SysVal { .. } => {}
+                ParsedPacket::SysVal { .. } | ParsedPacket::Time { .. } => {}
             }
         }
 
@@ -576,6 +628,112 @@ fn now_seconds_of_day() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake SI master: answers each command it is sent with the frames
+    /// scripted for that command byte (none = silent).
+    struct FakeMaster {
+        written: Vec<u8>,
+        replies: std::collections::HashMap<u8, Vec<u8>>,
+        pending: Vec<u8>,
+    }
+
+    impl FakeMaster {
+        fn new(replies: &[(u8, Vec<u8>)]) -> Self {
+            Self { written: Vec::new(), replies: replies.iter().cloned().collect(), pending: Vec::new() }
+        }
+    }
+
+    impl Read for FakeMaster {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let n = out.len().min(self.pending.len());
+            out[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            Ok(n)
+        }
+    }
+
+    impl Write for FakeMaster {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(b);
+            if b.len() > 2 {
+                if let Some(r) = self.replies.get(&b[2]) {
+                    self.pending.extend_from_slice(r);
+                }
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A frame as a station sends it: STX cmd len station(2) data CRC ETX.
+    fn frame(cmd: u8, station: u16, data: &[u8]) -> Vec<u8> {
+        let mut body = vec![cmd, (data.len() + 2) as u8];
+        body.extend_from_slice(&station.to_be_bytes());
+        body.extend_from_slice(data);
+        let crc = crc16(&body).to_be_bytes();
+        let mut f = vec![STX];
+        f.extend_from_slice(&body);
+        f.extend_from_slice(&[crc[0], crc[1], ETX]);
+        f
+    }
+
+    const MIDNIGHT: [u8; 7] = [0x00, 0x01, 0x01, 0x0C, 0x00, 0x00, 0x00];
+
+    #[test]
+    fn get_time_sends_f7_and_skips_the_station_code() {
+        let t = [26, 12, 8, 0x05, 0x7F, 0x85, 0];
+        let mut r = SiReader::new(FakeMaster::new(&[(C_GET_TIME, frame(C_GET_TIME, 10, &t))]));
+        let sent_before = r.transport().written.len();
+        assert_eq!(r.get_time().unwrap(), t);
+        let req = &r.transport().written[sent_before..];
+        let crc = crc16(&[C_GET_TIME, 0]).to_be_bytes();
+        assert_eq!(req, [WAKEUP, STX, 0xF7, 0x00, crc[0], crc[1], ETX]);
+    }
+
+    #[test]
+    fn set_time_sends_f6_with_the_seven_bytes() {
+        let mut r = SiReader::new(FakeMaster::new(&[(C_SET_TIME, frame(C_SET_TIME, 10, &MIDNIGHT))]));
+        let sent_before = r.transport().written.len();
+        r.set_time(&MIDNIGHT).unwrap();
+        let req = &r.transport().written[sent_before..];
+        let mut body = vec![0xF6, 7];
+        body.extend_from_slice(&MIDNIGHT);
+        let crc = crc16(&body).to_be_bytes();
+        let mut want = vec![WAKEUP, STX];
+        want.extend_from_slice(&body);
+        want.extend_from_slice(&[crc[0], crc[1], ETX]);
+        assert_eq!(req, want.as_slice());
+    }
+
+    #[test]
+    fn short_time_reply_is_an_error() {
+        let mut r = SiReader::new(FakeMaster::new(&[(C_GET_TIME, frame(C_GET_TIME, 10, &[1, 2, 3]))]));
+        assert!(r.get_time().is_err());
+    }
+
+    #[test]
+    fn silent_master_times_out() {
+        let mut r = SiReader::new(FakeMaster::new(&[]));
+        let started = std::time::Instant::now();
+        assert!(r.get_time().is_err());
+        assert!(r.set_time(&MIDNIGHT).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn events_arriving_during_get_time_are_kept() {
+        let mut reply = frame(C_SI_REM, 10, &[]);
+        reply.extend(frame(C_GET_TIME, 10, &MIDNIGHT));
+        let mut r = SiReader::new(FakeMaster::new(&[(C_GET_TIME, reply)]));
+        assert_eq!(r.get_time().unwrap(), MIDNIGHT);
+        assert!(matches!(r.read_event().unwrap(), Some(SiEvent::CardRemoved)), "card-removed was lost");
+    }
 
     #[test]
     fn test_crc16_two_bytes_is_just_the_seed() {
