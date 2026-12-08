@@ -599,7 +599,7 @@ fn main() -> anyhow::Result<()> {
         match protocol::receive_raw(&mut radio) {
             Ok(Some((src_addr, rssi, bytes))) => {
                 let now_ms = boot_instant.elapsed().as_millis() as u64;
-                let is_beacon = core::str::from_utf8(&bytes).ok().and_then(protocol::parse_beacon).is_some();
+                let is_beacon = protocol::parse_beacon(&bytes).is_some();
                 if src_addr == current.dest || is_beacon {
                     base_link.heard(now_ms, rssi);
                 }
@@ -935,7 +935,7 @@ fn main() -> anyhow::Result<()> {
             last_battery_pct = battery_reading.map(|(pct, _)| pct);
             let si = si_present.load(Ordering::SeqCst);
             let chip_temp_c = chip_temp.as_ref().and_then(|t| t.read_c());
-            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, battery_temp_c);
+            let hb_payload = protocol::encode_heartbeat(battery_reading, Some(si), chip_temp_c, battery_temp_c, None);
             hb_attempt += 1;
             match radio.send(current.dest, &hb_payload) {
                 Ok(()) => {

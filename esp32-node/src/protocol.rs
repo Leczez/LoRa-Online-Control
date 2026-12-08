@@ -89,6 +89,9 @@ pub enum Setting {
     /// also when not newer), reporting `OTA` frames. See ota.rs and
     /// lora-server's protocol.rs.
     Update { force: bool },
+    /// Set the SI master's clock from this node's beacon-synced clock, then
+    /// report `SICLOCK`. Wire: `siclock=1`.
+    SetSiClock,
 }
 
 impl Setting {
@@ -107,6 +110,7 @@ impl Setting {
             Setting::TestPunch { card_id, station, time_s } => std::format!("testpunch={}/{}/{}", card_id, station, time_s),
             Setting::Reboot => "reboot=1".to_string(),
             Setting::Update { force } => std::format!("update={}", if *force { "force" } else { "1" }),
+            Setting::SetSiClock => "siclock=1".into(),
         }
     }
 
@@ -128,6 +132,7 @@ impl Setting {
             "bw_hz" => Some(Setting::BwHz(val.parse().ok()?)),
             "cr" => Some(Setting::Cr(val.parse().ok()?)),
             "reboot" => (val == "1").then_some(Setting::Reboot),
+            "siclock" => (val == "1").then_some(Setting::SetSiClock),
             "update" => match val {
                 "1" => Some(Setting::Update { force: false }),
                 "force" => Some(Setting::Update { force: true }),
@@ -151,11 +156,13 @@ impl Setting {
 /// Heartbeat: 5 base bytes `[tag 0x03][flags][battery %][battery mV,
 /// big-endian]` (flags: 0x01 battery valid, 0x02 SI status known, 0x04 SI
 /// connected), then one field per known value, `[type << 4 | length]
-/// [value]`: type 1 = chip °C, type 2 = battery °C (each one signed byte).
+/// [value]`: type 1 = chip °C, type 2 = battery °C (each one signed byte),
+/// type 3 = SI master clock offset (i16 s, big-endian).
 /// Must match lora-server's parse_heartbeat, which skips field types it
 /// doesn't know by their length — so new fields can be added here freely.
 pub fn encode_heartbeat(
     battery: Option<(u8, u16)>, si_present: Option<bool>, chip_temp_c: Option<i8>, battery_temp_c: Option<i8>,
+    si_clock_offset_s: Option<i16>,
 ) -> Vec<u8> {
     let mut flags = 0u8;
     let (pct, mv) = battery.map_or((0, 0), |b| {
@@ -174,6 +181,10 @@ pub fn encode_heartbeat(
         if let Some(v) = value {
             hb.extend_from_slice(&[field << 4 | 1, v as u8]);
         }
+    }
+    if let Some(o) = si_clock_offset_s {
+        let o = o.to_be_bytes();
+        hb.extend_from_slice(&[3 << 4 | 2, o[0], o[1]]);
     }
     hb
 }
@@ -336,13 +347,35 @@ pub fn encode_ack(origin: u16, commander: u16, setting: Setting) -> String {
 /// the chip even demodulates a mismatched packet — see
 /// docs/protocols/lora_online_control_protocol.md, "Network Identification"
 /// and NodeConfig::sync_word).
-/// `BEACON <origin>` — lora-server's periodic "I'm here" (see node_status::BaseLink).
-pub fn parse_beacon(s: &str) -> Option<u16> {
-    let rest = s.strip_prefix("BEACON ")?;
-    if rest.contains(' ') {
-        return None;
+/// The base's beacon `[0x04][unix_s: u32 BE][utc_offset: i8, 15-min
+/// units]` — "I'm here" (node_status::BaseLink) and the time for this
+/// node's clock. Must match lora-server's encode_beacon.
+pub fn parse_beacon(bytes: &[u8]) -> Option<(u32, i8)> {
+    match bytes {
+        [0x04, a, b, c, d, offset] => Some((u32::from_be_bytes([*a, *b, *c, *d]), *offset as i8)),
+        _ => None,
     }
-    rest.parse().ok()
+}
+
+/// What setting the SI master's clock came to — matches lora-server's
+/// `SiClockResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiClockResult {
+    /// Set and verified; the master's remaining offset (s).
+    Ok(i32),
+    NotSynced,
+    NoMaster,
+    Failed,
+}
+
+/// `SICLOCK <origin> ok <offset_s>` / `notsynced` / `nomaster` / `failed`.
+pub fn encode_si_clock_report(origin: u16, result: &SiClockResult) -> String {
+    match result {
+        SiClockResult::Ok(o) => std::format!("SICLOCK {} ok {}", origin, o),
+        SiClockResult::NotSynced => std::format!("SICLOCK {} notsynced", origin),
+        SiClockResult::NoMaster => std::format!("SICLOCK {} nomaster", origin),
+        SiClockResult::Failed => std::format!("SICLOCK {} failed", origin),
+    }
 }
 
 /// How a firmware update is going — sent to the base as `OTA <origin>
@@ -381,10 +414,23 @@ mod tests {
 
     #[test]
     fn beacon_parse() {
-        assert_eq!(parse_beacon("BEACON 1"), Some(1));
-        for bad in ["BEACON", "BEACON x", "BEACON 1 2", "BEACON "] {
-            assert_eq!(parse_beacon(bad), None, "{bad}");
-        }
+        // Same bytes as lora-server's beacon_binary_roundtrip.
+        assert_eq!(parse_beacon(&[0x04, 0x69, 0x37, 0x1C, 0x75, 0x04]), Some((1_765_219_445, 4)));
+        assert_eq!(parse_beacon(&[0x04, 0, 0, 0, 0, 0xEC]), Some((0, -20)));
+        assert_eq!(parse_beacon(&[0x04, 0x69, 0x37, 0x1C, 0x75]), None);
+        assert_eq!(parse_beacon(&[0x03, 0x69, 0x37, 0x1C, 0x75, 0x04]), None);
+        assert_eq!(parse_beacon(b"BEACON 1"), None, "the text beacon is gone");
+    }
+
+    #[test]
+    fn siclock_setting_and_reports() {
+        assert_eq!(Setting::parse("siclock=1"), Some(Setting::SetSiClock));
+        assert_eq!(Setting::SetSiClock.encode(), "siclock=1");
+        assert_eq!(Setting::parse("siclock=0"), None);
+        assert_eq!(encode_si_clock_report(10, &SiClockResult::Ok(-3)), "SICLOCK 10 ok -3");
+        assert_eq!(encode_si_clock_report(10, &SiClockResult::NotSynced), "SICLOCK 10 notsynced");
+        assert_eq!(encode_si_clock_report(10, &SiClockResult::NoMaster), "SICLOCK 10 nomaster");
+        assert_eq!(encode_si_clock_report(10, &SiClockResult::Failed), "SICLOCK 10 failed");
     }
 
     #[test]
@@ -409,11 +455,13 @@ mod tests {
         // 5 base bytes, then fields [type<<4 | len][value]: chip 0x11, battery
         // 0x21 — the same bytes lora-server's parse_heartbeat tests expect.
         assert_eq!(
-            encode_heartbeat(Some((82, 3950)), Some(true), Some(41), Some(-5)),
+            encode_heartbeat(Some((82, 3950)), Some(true), Some(41), Some(-5), None),
             vec![0x03, 0x07, 82, 0x0F, 0x6E, 0x11, 41, 0x21, 0xFB]
         );
-        assert_eq!(encode_heartbeat(None, None, None, Some(-5)), vec![0x03, 0x00, 0, 0, 0, 0x21, 0xFB]);
-        assert_eq!(encode_heartbeat(None, Some(false), None, None), vec![0x03, 0x02, 0, 0, 0]);
+        assert_eq!(encode_heartbeat(None, None, None, Some(-5), None), vec![0x03, 0x00, 0, 0, 0, 0x21, 0xFB]);
+        assert_eq!(encode_heartbeat(None, Some(false), None, None, None), vec![0x03, 0x02, 0, 0, 0]);
+        // Field 3 = SI clock offset, i16 BE — lora-server's heartbeat_field3_si_offset reads -200.
+        assert_eq!(encode_heartbeat(None, Some(true), None, None, Some(-200)), vec![0x03, 0x06, 0, 0, 0, 0x32, 0xFF, 0x38]);
     }
 
     #[test]
