@@ -49,7 +49,8 @@ Two encodings coexist on this protocol, split by traffic volume:
   |---|---|---|
   | PUNCH | `[tag:1][origin:u16][dest:u16][card_id:u32][count:u8]{[station:u8][time_s:u32]}×count` | 10 + 5×count bytes |
   | PACK | `[tag:1][node:u16][card_id:u32]` | 7 bytes, fixed |
-  | HB | `[tag:1][flags:1][battery_pct:u8][battery_mv:u16]` | 5 bytes, fixed |
+  | HB | `[tag:1][flags:1][battery_pct:u8][battery_mv:u16]` + fields (see Heartbeats) | 5 bytes + fields |
+  | BEACON | `[tag:1][unix_s:u32][utc_offset:i8, 15-minute units]` (tag `0x04`) | 6 bytes, fixed |
 
   HB's `flags` byte: bit 0 = battery fields are meaningful (both zeroed
   otherwise), bit 1 = the sender said anything at all about SI-master
@@ -265,7 +266,8 @@ check of roc-server, so a roc-server outage can't make lora-server look down), t
 `lora`, `radio`, `roc`, `push`, `meos:poll`, `meos:rejected`,
 `meos:unfetched`. Thresholds come from `DASHBOARD_*_SECS` env vars.
 `POST /api/nodes/<addr>/testpunch` (optional form `station`) forwards to
-lora-server's `/nodetestpunch`.
+lora-server's `/nodetestpunch`; `POST /api/settime` (form `addr` = node or
+`all`) to lora-server's `/settime`.
 
 `POST /api/competition` (form `competition_id`) sets the competition ID on
 both services and answers `{lora, roc}` (null = saved, else the error), 502
@@ -301,8 +303,11 @@ status known, `0x04` SI master connected), then any number of **fields**,
 each `[type << 4 | length][value…]` — the header byte carries the field's
 type (top 4 bits) and its value's length in bytes (bottom 4, 0–15). Type 15
 is an escape: the real type is the next byte. Defined types: `1` chip
-temperature, `2` battery temperature (each one signed byte, °C). A field
-whose value is unknown is simply not sent.
+temperature, `2` battery temperature (each one signed byte, °C), `3` SI
+master clock offset (i16 seconds, big-endian, clamped to ±32767: how far the
+connected master's clock is ahead of the node's beacon-synced clock; sent
+only while measured — see "SI Master Clock"). A field whose value is unknown
+is simply not sent.
 
 A receiver skips any field type it doesn't know by its length, ignores a
 known type with an unexpected length, and drops a field cut off by the end of
@@ -506,16 +511,66 @@ image, and erases the spare slot before it starts the download.
 
 ## Base Station Beacon
 
-lora-server broadcasts `BEACON <origin>` every `LORA_BEACON_INTERVAL` seconds
-(default 60, 0 = off; ≈1 s on air at SF12, under 2 % of the base's
-airtime). Nodes treat the base as reachable when they heard a `BEACON` — or
+lora-server broadcasts a binary beacon `[0x04][unix_s: u32][utc_offset: i8
+in 15-minute units]` (see "Wire Format") every `LORA_BEACON_INTERVAL` seconds
+(default 60, 0 = off; 0.99 s on air at SF12 — the same as the text `BEACON
+<origin>` it replaced — under 2 % of the base's airtime). It carries the
+base's clock and time zone: nodes set their own clock from it (plus its time
+on air) and use it for the SI master clock (next section) and to resolve
+AM/PM of autosend punches. Logged as `TX 65535 BEACON 2026-12-08 21:04:05
++01:00`. Nodes treat the base as reachable when they heard a beacon — or
 any frame from their `dest` — within the last 3 minutes, and record its
 RSSI; the pcb-v1 board shows both on its OLED ("Base OK 12s" / "Base lost
 5m" / "Base not heard", "Sig -85 dBm"). It is one-way: it tells a node it
 *hears* the base, which almost always also means the base hears it.
 Answering every node's heartbeat instead would exceed the 10 % duty cycle
-with about five nodes at SF12. Older nodes ignore `BEACON`; a base ignores
-another base's beacon. Not relayed.
+with about five nodes at SF12. Older nodes ignore the beacon; a base logs
+another base's beacon and otherwise ignores it. Not relayed.
+
+## SI Master Clock
+
+Design: `docs/superpowers/specs/2026-12-08-si-master-clock-sync-design.md`;
+how-to: `docs/devices/esp32-s3/si-master-clock.md`.
+
+A master with a weak backup battery comes up with a wrong clock and stamps
+wrong punch times. The node **never** changes the master's clock on its own:
+it warns, and the operator sets it with a command.
+
+| Direction | Frame |
+|---|---|
+| base → node | `CMD <target> <commander> siclock=1` (apply-immediately, normal retries) |
+| node → base | `ACK …`, then `SICLOCK <origin> ok <offset_s>` / `notsynced` / `nomaster` / `failed` |
+| node → base | heartbeat field 3: the master's clock offset (s) |
+
+After acking `siclock=1` the node answers `notsynced` if it hasn't heard a
+beacon since boot (it never writes a guess), `nomaster` without a master,
+else it sends SI **SET TIME** (`0xF6`, 7 bytes: year % 100, month, day,
+`(day_of_week << 1) | pm` with 0 = Sunday, seconds within the 12-hour half
+big-endian, 1/256 s) from its local time, reads it back with **GET TIME**
+(`0xF7`, reply = 2-byte station code + the 7 bytes) and reports `ok
+<offset>` when the master reads back within 2 s, else `failed`. Layout
+cross-checked against the `sportident` npm package; not against SportIdent's
+manual.
+
+The node measures the offset with GET TIME when a master connects and after
+`siclock`, and from every autosend punch (12-hour time, compared modulo 12
+h); it doesn't poll. lora-server keeps it per node as `si_clock_offset_s`
+and the shared problem rule warns above 120 s: "Node 10: SI master clock off
+by +3 h 12 min — send Set SI clock".
+
+lora-server: daemon command `SETTIME <addr|all>` (`all` goes one node at a
+time), `POST /settime` (`addr` = node or `all`; 400 for anything else or
+`all` with no known nodes), per node `si_clock_set {state, offset_s,
+secs_ago}` with `state` one of `requested acked ok notsynced nomaster failed
+no_answer`, and top-level `base_time {unix_s, utc_offset_s}` in
+`/status.json`. lora-tui: `/settime <addr|all>` and the `k` key (y/n
+confirm). Buttons "Set SI clock" / "Set SI clock on all nodes" on the
+lora-server page and the competition monitor (`POST /api/settime`, forwarded
+to `/settime`).
+
+**Deploy order:** none needed for the beacon or field 3 (older nodes ignore
+the binary beacon, older bases skip field 3 by its length). An older node
+doesn't know `siclock=` and doesn't ack it (`no_answer`).
 
 ## Version Reporting
 

@@ -62,13 +62,15 @@ second:
 ```
 Node 10
 Batt 83%            (Batt --  when unknown)
-SI   connected      (SI   not connected)
+SI   connected      (SI   not connected / SI   clock +3h12m)
 Base OK 12s         (Base lost 5m / Base not heard)
 Sig -85 dBm         (Sig --)
 ```
 
 "Base OK" = the base station's beacon (or any frame from it) heard within
-3 minutes; "Sig" is how strongly this node hears the base.
+3 minutes; "Sig" is how strongly this node hears the base. "SI   clock
++3h12m" = the SI master's clock is more than 2 minutes off (see
+`si-master-clock.md`).
 
 ## First power-up checklist
 
