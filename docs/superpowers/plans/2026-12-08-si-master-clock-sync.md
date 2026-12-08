@@ -44,7 +44,7 @@
 - `Heartbeat.si_clock_offset_s: Option<i16>`.
 - `Frame::Beacon` (text) removed.
 
-- [ ] Tests: `beacon_binary_roundtrip` (`encode_beacon(1_765_219_445, 4)` = `[0x04, 0x69, 0x37, 0x2B, 0x75, 0x04]`… compute the 4 bytes from the value; parse back; wrong tag/length → None); `beacon_described_with_local_time` (`describe_payload` of that frame contains `BEACON` and `+01:00`); `binary_beacon_is_not_a_text_frame` (`Frame::parse` of its bytes as lossy text → None); `siclock_setting_roundtrip`; `siclock_reports_roundtrip` (all four forms; `SICLOCK 10 ok x`, `SICLOCK 10 dancing` → None); `heartbeat_field3_si_offset` (field `0x32 0xFF 0x38` → Some(-200)); beacon test in backend: `beacon_sent_every_interval` now matches a log line starting `TX 65535 BEACON `.
+- [ ] Tests: `beacon_binary_roundtrip` (`encode_beacon(1_765_219_445, 4)` = `[0x04, 0x69, 0x37, 0x1C, 0x75, 0x04]`; parse back; wrong tag/length → None); `beacon_described_with_local_time` (`describe_payload` of that frame contains `BEACON` and `+01:00`); `binary_beacon_is_not_a_text_frame` (`Frame::parse` of its bytes as lossy text → None); `siclock_setting_roundtrip`; `siclock_reports_roundtrip` (all four forms; `SICLOCK 10 ok x`, `SICLOCK 10 dancing` → None); `heartbeat_field3_si_offset` (field `0x32 0xFF 0x38` → Some(-200)); beacon test in backend: `beacon_sent_every_interval` now matches a log line starting `TX 65535 BEACON `.
 - [ ] Run `cargo test -p lora-server` → new tests FAIL; implement (beacon from `chrono::Local::now()`: unix, offset/900); run → PASS; commit `feat(lora-server): binary beacon with time, siclock command and report, SI offset in heartbeats`.
 
 ### Task 2: lora-server state, command, UIs; rule; competition monitor
