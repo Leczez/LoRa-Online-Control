@@ -34,6 +34,7 @@ a { color: var(--course); }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; }
 .good { color: var(--ok); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
 .bad { color: var(--alarm); font-weight: 600; }
 .nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
 .node-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
@@ -111,6 +112,15 @@ summary { cursor: pointer; }
         <button type="submit">Save</button>
       </form>
       <p class="hint">Used for every test punch. Pick a number no runner has: test punches reach MeOS.</p>
+      <p class="msg" role="status"></p>
+    </div>
+    <div class="setting-block">
+      <form class="setting" data-action="/setbasepower">
+        <label>Base transmit power (dBm) <input class="narrow" name="tx_power_dbm" inputmode="numeric"></label>
+        <button type="submit">Apply</button>
+      </form>
+      <p class="hint">2–20 dBm, applied at once and kept after a restart. Over 10 dBm exceeds the 10 mW limit at
+        433 MHz unless cable loss makes up the difference — only helps nodes hear the base, not the other way round.</p>
       <p class="msg" role="status"></p>
     </div>
   </div>
@@ -281,6 +291,8 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
+    ...fact("Transmit power", v.base_tx_power_dbm == null ? "–" : v.base_tx_power_dbm + " dBm" +
+      (v.base_tx_power_dbm > 10 ? " (over the 10 mW limit)" : ""), v.base_tx_power_dbm > 10 ? "warn" : ""),
     ...Object.entries(v.firmware || {}).flatMap(([board, fw]) =>
       fact("Node firmware (" + board + ")", fw ? fw.version : "none published")),
     ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
@@ -332,6 +344,7 @@ function renderRest(v) {
   setIfIdle("competition_id", v.competition_id);
   setIfIdle("expected_nodes", (v.expected_nodes || []).join(", "));
   setIfIdle("test_card_id", v.test_card_id);
+  setIfIdle("tx_power_dbm", v.base_tx_power_dbm);
   setIfIdle("card_id", v.test_card_id);
   setIfIdle("station", "");
   const t = document.querySelector('input[name="time"]');

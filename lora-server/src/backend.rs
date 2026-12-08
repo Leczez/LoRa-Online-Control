@@ -90,6 +90,12 @@ pub trait Radio: Send {
         Ok(None)
     }
 
+    /// Changes the transmit power while running (the radio is reconfigured
+    /// with everything else unchanged). Default: not supported.
+    fn set_tx_power(&mut self, _dbm: i8) -> Result<()> {
+        Err(anyhow::anyhow!("this radio can't change its transmit power"))
+    }
+
     /// Sends a synthetic test punch through the real buffer/send/ack
     /// pipeline (see the TESTPUNCH command in run_daemon_loop, reachable via
     /// POST /testpunch — web.rs — and unsent_local's doc comment in
@@ -228,6 +234,10 @@ where
     /// re-runs configure()) fixed it at once — consistent with the module
     /// resetting to power-on defaults while receive() kept it in RX on the
     /// wrong settings. See Sx127xSpi::verify_config.
+    fn set_tx_power(&mut self, dbm: i8) -> Result<()> {
+        let config = sx127x::Config { tx_power_dbm: dbm, ..self.config().clone() };
+        sx127x::LoraRadio::configure(self, &config).map_err(|e| anyhow::anyhow!("{}", e))
+    }
     fn check_and_recover(&mut self) -> Result<Option<String>> {
         match self.verify_config().map_err(|e| anyhow::anyhow!("{}", e))? {
             None => Ok(None),
@@ -327,6 +337,9 @@ fn run_spi(args: Args) -> Result<()> {
     // doesn't need the radio.
     let push_stats: crate::pusher::SharedPushStats = Default::default();
     let punch_buffer = setup_punch_pipeline(&args, Arc::clone(&competition_id), Arc::clone(&push_stats))?;
+    let settings: crate::settings::SharedSettings = Arc::new(Mutex::new(crate::settings::load(
+        &punch_buffer, &args.expected_nodes, args.test_card_id, args.power,
+    )));
     crate::web::spawn_server(
         args.web_listen.clone(),
         crate::web::WebContext {
@@ -339,14 +352,14 @@ fn run_spi(args: Args) -> Result<()> {
             punch_buffer: Some(Arc::clone(&punch_buffer)),
             push_stats,
             heartbeat_interval_secs: args.heartbeat_interval,
-            settings: Arc::new(Mutex::new(crate::settings::load(&punch_buffer, &args.expected_nodes, args.test_card_id))),
+            settings: Arc::clone(&settings),
             dashboard_url: args.dashboard_url.clone(),
             thermal_path: Some(std::path::PathBuf::from("/sys/class/thermal/thermal_zone0/temp")),
             firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
     );
 
-    let radio: Box<dyn Radio> = loop {
+    let mut radio: Box<dyn Radio> = loop {
         match build_driver() {
             Ok(driver) => {
                 radio_ready.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -359,6 +372,16 @@ fn run_spi(args: Args) -> Result<()> {
             }
         }
     };
+
+    // A transmit power changed from the page or lora-tui (saved) wins over
+    // LORA_POWER, which the radio was configured with.
+    let power = settings.lock().unwrap().base_tx_power_dbm;
+    if power != args.power {
+        match radio.set_tx_power(power as i8) {
+            Ok(()) => log::info!("transmit power {power} dBm (saved setting)"),
+            Err(e) => log::error!("couldn't apply the saved transmit power {power} dBm: {e}"),
+        }
+    }
 
     run_daemon_loop(
         DaemonIdentity {
@@ -901,6 +924,21 @@ fn run_daemon_loop(
                         }
                     }
                     _ => log::error!("UPDATE expects <addr|all> [force]: {:?}", rest),
+                }
+            } else if let Some(rest) = cmd.strip_prefix("SETPOWER ") {
+                // This base station's transmit power, changed while running.
+                match crate::settings::parse_base_power(rest) {
+                    Ok(dbm) => match radio.set_tx_power(dbm as i8) {
+                        Ok(()) => {
+                            log::info!("transmit power set to {dbm} dBm");
+                            log_event(&state, format!("TXPOWER {dbm}"));
+                        }
+                        Err(e) => {
+                            log::error!("setting transmit power failed: {e}");
+                            log_event(&state, format!("ERR transmit power: {e}"));
+                        }
+                    },
+                    Err(e) => log::error!("SETPOWER: {e}"),
                 }
             } else if let Some(rest) = cmd.strip_prefix("QUERYVERSION ") {
                 if let Ok(target) = rest.trim().parse::<u16>() {
@@ -2550,6 +2588,18 @@ mod tests {
         fn receive(&mut self) -> Result<Option<ReceivedPacket>> {
             Ok(self.0.lock().unwrap().pop_front())
         }
+        fn set_tx_power(&mut self, _dbm: i8) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn setpower_reconfigures_the_radio() {
+        let (cmd_tx, state, _inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("SETPOWER 25".to_string()).unwrap();
+        cmd_tx.send("SETPOWER 14".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TXPOWER 14", "power applied");
+        assert!(!state.lock().unwrap().log.iter().any(|e| e.line == "TXPOWER 25"), "out of range refused");
     }
 
     /// Runs a real daemon loop whose radio first receives `incoming`; more

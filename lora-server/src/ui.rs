@@ -43,6 +43,7 @@ const HELP_TEXT: &[&str] = &[
     "  /ping <addr> [via <a,b,...>]         ping a node, optionally along a path",
     "  /reboot <addr>                       restart a node (asks y/n)",
     "  /update <addr|all> [force]           update node firmware over Wi-Fi (asks y/n)",
+    "  /basepower <dBm>                     this base station's transmit power, 2-20 (10 = legal max)",
     "  keys (attached, nothing typed): Tab or 1/2 switch views; in Nodes: ↑↓ select,",
     "    c ask config, s ask status, p ping, t test punch, r reboot, u update; q or Esc quits",
     "  /help                                show this text",

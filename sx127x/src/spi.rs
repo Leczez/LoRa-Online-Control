@@ -283,6 +283,11 @@ where
     /// reaching a real chip (wrong wiring, a dead/unpowered module, or a
     /// stuck MISO/MOSI line reads back as 0x00 or 0xFF instead) before
     /// trusting anything else this driver reports.
+    /// The configuration last applied with `configure`.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn chip_version(&mut self) -> Result<u8, Sx127xError<SPI::Error>> {
         self.read_register(REG_VERSION)
     }

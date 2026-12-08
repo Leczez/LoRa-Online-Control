@@ -159,6 +159,8 @@ struct StatusView {
     expected_nodes: Vec<u16>,
     /// Card number test punches use; null = test punches refused.
     test_card_id: Option<u32>,
+    /// This base station's transmit power in dBm.
+    base_tx_power_dbm: u8,
     /// The latest test punch commanded per node and how far it got.
     node_test_punches: Vec<NodeTestPunchView>,
     /// The competition monitor's address, if configured.
@@ -341,6 +343,7 @@ fn build_status(ctx: &WebContext) -> StatusView {
         push: build_push_view(ctx),
         expected_nodes: settings.expected_nodes,
         test_card_id: settings.test_card_id,
+        base_tx_power_dbm: settings.base_tx_power_dbm,
         node_test_punches,
         dashboard_url: ctx.dashboard_url.clone(),
         base_temp_c: ctx.thermal_path.as_deref().and_then(read_temp_c),
@@ -605,6 +608,22 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                             Err(e) => Response::from_string(e).with_status_code(400),
                         }
                     }
+                    // This base station's transmit power: applied right away
+                    // and saved, so it wins over LORA_POWER after a restart.
+                    (Method::Post, "/setbasepower") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        match crate::settings::parse_base_power(form.get("tx_power_dbm").copied().unwrap_or("")) {
+                            Ok(dbm) => match cmd_tx.send(format!("SETPOWER {dbm}")) {
+                                Ok(()) => save_setting(&ctx, crate::settings::KEY_BASE_TX_POWER, &dbm.to_string(), || {
+                                    ctx.settings.lock().unwrap().base_tx_power_dbm = dbm;
+                                }),
+                                Err(_) => command_channel_down(),
+                            },
+                            Err(e) => Response::from_string(e).with_status_code(400),
+                        }
+                    }
                     (Method::Post, "/settestcard") => {
                         let mut body = String::new();
                         let _ = request.as_reader().read_to_string(&mut body);
@@ -846,6 +865,29 @@ mod tests {
     fn test_ctx(state: SharedState, radio_ready: RadioReady, cmd_tx: mpsc::Sender<String>) -> WebContext {
         test_context(10, state, radio_ready, cmd_tx)
     }
+    #[test]
+    fn base_power_saved_applied_and_shown() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let buffer = Arc::new(PunchBuffer::open(":memory:").unwrap());
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx);
+        ctx.punch_buffer = Some(Arc::clone(&buffer));
+        let listen = free_listen_addr();
+        spawn_server(listen.clone(), ctx);
+        wait_up(&listen);
+        let base = format!("http://{listen}");
+        let no_redirect = ureq::AgentBuilder::new().redirects(0).build();
+        let ok = no_redirect.post(&format!("{base}/setbasepower")).send_form(&[("tx_power_dbm", "14")]).unwrap();
+        assert_eq!(ok.status(), 303);
+        assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "SETPOWER 14");
+        assert_eq!(buffer.get_setting(crate::settings::KEY_BASE_TX_POWER).unwrap().as_deref(), Some("14"));
+        let v: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["base_tx_power_dbm"], 14);
+        for bad in ["1", "21", "x"] {
+            assert!(matches!(no_redirect.post(&format!("{base}/setbasepower")).send_form(&[("tx_power_dbm", bad)]), Err(ureq::Error::Status(400, _))), "{bad}");
+        }
+        assert!(cmd_rx.try_recv().is_err(), "nothing sent for invalid values");
+    }
+
     #[test]
     fn test_set_expected_nodes_and_test_card_saved_and_shown() {
         let state = crate::daemon_state::new_shared();

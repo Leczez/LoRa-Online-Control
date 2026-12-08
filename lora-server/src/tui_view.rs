@@ -364,6 +364,8 @@ pub enum TuiCommand {
     AskStatus(u16),
     Ping { target: u16, via: Vec<u16> },
     Reboot(u16),
+    /// This base station's transmit power (dBm, 2-20).
+    BasePower(u8),
     /// Firmware update over Wi-Fi; `target: None` = every known node.
     Update { target: Option<u16>, force: bool },
 }
@@ -392,6 +394,7 @@ impl TuiCommand {
                 ("/ping", vec![("path", path.join(","))])
             }
             TuiCommand::Reboot(a) => ("/reboot", vec![("addr", a.to_string())]),
+            TuiCommand::BasePower(dbm) => ("/setbasepower", vec![("tx_power_dbm", dbm.to_string())]),
             TuiCommand::Update { target, force } => {
                 let mut f = vec![("addr", target.map_or("all".to_string(), |a| a.to_string()))];
                 if *force {
@@ -437,6 +440,7 @@ pub fn parse_command(line: &str) -> Option<Result<TuiCommand, String>> {
         "/askconfig" => addr(words.next(), "/askconfig").map(TuiCommand::AskConfig),
         "/askstatus" => addr(words.next(), "/askstatus").map(TuiCommand::AskStatus),
         "/reboot" => addr(words.next(), "/reboot").map(TuiCommand::Reboot),
+        "/basepower" => crate::settings::parse_base_power(words.next().unwrap_or("")).map(TuiCommand::BasePower),
         "/update" => (|| {
             let usage = "usage: /update <node|all> [force]";
             let target = match words.next() {
@@ -544,6 +548,16 @@ mod tests {
             "hb_interval": "60", "board": "2"}}, "status": null, "pings": [], "reboot": null, "update": null}]});
         let d = node_details(&v, 10);
         assert!(d.iter().any(|l| l.starts_with("config ") && l.ends_with(", board pcb-v1")), "{d:?}");
+    }
+
+    #[test]
+    fn parse_base_power_command() {
+        let p = |s: &str| parse_command(s).unwrap();
+        assert_eq!(p("/basepower 14"), Ok(TuiCommand::BasePower(14)));
+        assert_eq!(TuiCommand::BasePower(14).route_and_form(), ("/setbasepower", vec![("tx_power_dbm", "14".to_string())]));
+        for bad in ["/basepower", "/basepower 25", "/basepower x"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
