@@ -48,8 +48,13 @@ master's clock is out of sync** (also when setting it didn't work).
   `0xF7` GET TIME (reply: station code + 7 time bytes) and `0xF6` SET TIME
   (7 bytes: year−2000, month, day, TD = day of week in bits 3–1 + PM flag in
   bit 0, seconds within the 12-hour half as 2 bytes big-endian, 1/256 s).
-  **Byte layout to be confirmed against the guide before flashing**; tested
-  here only against a fake transport.
+  Cross-checked against the open-source `sportident` npm package 2.0.3
+  (`src/siProtocol.ts` `date2arr`/`arr2date`, `BaseSiStation.setTime`/
+  `getTime`): same layout, day of week 0 = Sunday, and its test vectors
+  (2000-01-01 00:00:00 → `00 01 01 0C 00 00 00`; 12:00:00 → `… 0D 00 00 00`;
+  11:59:59.250 → `… 0C A8 BF 40`) become host tests here. The GET TIME reply
+  carries 2 bytes before the time (the station code, as in every extended
+  reply). Not yet checked against SportIdent's own manual or a real master.
 - No SI master is available to test against here: the user tests on the
   bench first.
 - At SF12 a 25-byte beacon takes ≈1.3 s on air (≈2 % of the base's airtime
