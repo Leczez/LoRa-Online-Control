@@ -798,6 +798,8 @@ fn run_daemon_loop(
     // next once the previous one answered or gave up), so their acks and
     // first OTA reports don't collide on air.
     let mut update_queue: std::collections::VecDeque<(u16, bool)> = std::collections::VecDeque::new();
+    // Nodes waiting for `siclock=1`, sent one at a time like updates.
+    let mut settime_queue: std::collections::VecDeque<u16> = std::collections::VecDeque::new();
     // Sequence number for pings this daemon originates.
     let mut ping_seq: u16 = 0;
     let mut pending_punch: Option<PendingPunch> = None;
@@ -913,6 +915,25 @@ fn run_daemon_loop(
                         pending_commands.push(PendingCommand { target, setting: Setting::Reboot, sent_at: Instant::now(), attempts: 1 });
                     }
                     Err(_) => log::error!("REBOOT needs a node address: {:?}", rest),
+                }
+            } else if let Some(rest) = cmd.strip_prefix("SETTIME ") {
+                // `SETTIME <addr|all>` — the node sets its SI master's clock.
+                let who = rest.trim();
+                let targets: Option<Vec<u16>> = if who == "all" {
+                    let mut all: Vec<u16> = state.lock().unwrap().nodes.keys().copied().collect();
+                    all.sort_unstable();
+                    Some(all)
+                } else {
+                    who.parse::<u16>().ok().map(|a| vec![a])
+                };
+                match targets {
+                    Some(targets) => {
+                        for target in targets {
+                            state.lock().unwrap().set_si_clock(target, crate::daemon_state::SiClockState::Requested);
+                            settime_queue.push_back(target);
+                        }
+                    }
+                    None => log::error!("SETTIME expects <addr|all>: {:?}", rest),
                 }
             } else if let Some(rest) = cmd.strip_prefix("UPDATE ") {
                 // `UPDATE <addr|all> [force]` — see Setting::Update.
@@ -1052,6 +1073,9 @@ fn run_daemon_loop(
                 if matches!(cmd.setting, Setting::Update { .. }) {
                     state.lock().unwrap().update_no_answer(cmd.target);
                 }
+                if cmd.setting == Setting::SetSiClock {
+                    state.lock().unwrap().si_clock_no_answer(cmd.target);
+                }
                 return false;
             }
             cmd.attempts += 1;
@@ -1059,6 +1083,12 @@ fn run_daemon_loop(
             send_command_frame(radio.as_mut(), &state, dest, cmd.target, own_addr, cmd.setting);
             true
         });
+        if !pending_commands.iter().any(|p| p.setting == Setting::SetSiClock) {
+            if let Some(target) = settime_queue.pop_front() {
+                send_command_frame(radio.as_mut(), &state, dest, target, own_addr, Setting::SetSiClock);
+                pending_commands.push(PendingCommand { target, setting: Setting::SetSiClock, sent_at: Instant::now(), attempts: 1 });
+            }
+        }
         if !pending_commands.iter().any(|p| matches!(p.setting, Setting::Update { .. })) {
             if let Some((target, force)) = update_queue.pop_front() {
                 let setting = Setting::Update { force };
@@ -1279,6 +1309,7 @@ fn run_daemon_loop(
                     log_event(&state, format!("RX {} {}", pkt.src_addr, payload_display));
                 } else if let Some(hb) = parse_heartbeat(&pkt.payload) {
                     state.lock().unwrap().record_temps(pkt.src_addr, hb.chip_temp_c, hb.battery_temp_c);
+                    state.lock().unwrap().record_si_clock_offset(pkt.src_addr, hb.si_clock_offset_s);
                     payload_display = describe_payload(&pkt.payload);
                     log::info!("RX from {}: {}{}", pkt.src_addr, payload_display, rssi_suffix);
                     // Heartbeats don't carry an origin field yet (they can't
@@ -1311,8 +1342,13 @@ fn run_daemon_loop(
                     match frame {
                         // Only nodes answer config/status queries.
                         Frame::ConfigQuery { .. } | Frame::StatusQuery { .. } => {}
-                        // SI clock results — tracked from the next commit.
-                        Frame::SiClockReport { .. } => {}
+                        // Result of "set SI clock"; also proves the command
+                        // arrived, so its retries stop.
+                        Frame::SiClockReport { origin, result } => {
+                            pending_commands.retain(|p| !(p.target == origin && p.setting == Setting::SetSiClock));
+                            state.lock().unwrap().record_si_clock_report(origin, &result);
+                            log_event(&state, format!("SICLOCKRX {}", payload.strip_prefix("SICLOCK ").unwrap_or(&payload)));
+                        }
                         // Firmware update progress. Recorded from whoever
                         // overheard it and not relayed — same accepted
                         // limitation as VERSION/HB.
@@ -1401,6 +1437,9 @@ fn run_daemon_loop(
                                 }
                                 if matches!(setting, Setting::Update { .. }) {
                                     state.lock().unwrap().update_acked(origin);
+                                }
+                                if setting == Setting::SetSiClock {
+                                    state.lock().unwrap().si_clock_acked(origin);
                                 }
                             }
                         }
@@ -2810,6 +2849,47 @@ mod tests {
         std::thread::sleep(CMD_RETRY_INTERVAL + Duration::from_millis(300));
         let sends = state.lock().unwrap().log.iter().filter(|e| e.line == "TX 1 CMD 10 2 update=1").count();
         assert_eq!(sends, 1, "an acked update must not be re-sent");
+    }
+
+    #[test]
+    fn settime_command_sends_and_tracks() {
+        use crate::daemon_state::SiClockState;
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        cmd_tx.send("SETTIME 10".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "siclock command sent");
+        inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
+        inbox.lock().unwrap().push_back(packet(10, "SICLOCK 10 ok 0"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.lock().unwrap().nodes.get(&10).and_then(|n| n.si_clock_set.as_ref()).map(|c| c.state) != Some(SiClockState::Ok) {
+            assert!(Instant::now() < deadline, "SICLOCK never recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_for_log(&state, |l| l == "SICLOCKRX 10 ok 0", "report logged");
+    }
+
+    #[test]
+    fn settime_all_one_at_a_time() {
+        let (cmd_tx, state, inbox) = run_loop_with(2, vec![]);
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        state.lock().unwrap().record_heartbeat(11, None, None, None);
+        cmd_tx.send("SETTIME all".to_string()).unwrap();
+        wait_for_log(&state, |l| l == "TX 1 CMD 10 2 siclock=1", "sent to 10");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!state.lock().unwrap().log.iter().any(|e| e.line == "TX 1 CMD 11 2 siclock=1"), "11 waits for 10");
+        inbox.lock().unwrap().push_back(packet(10, "ACK 10 2 siclock=1"));
+        wait_for_log(&state, |l| l == "TX 1 CMD 11 2 siclock=1", "sent to 11 after 10 acked");
+    }
+
+    #[test]
+    fn heartbeat_si_offset_is_recorded() {
+        let mut hb = encode_heartbeat(None, Some(true));
+        hb.extend_from_slice(&[0x32, 0x2D, 0x00]); // +11520 s
+        let (_cmd_tx, state, _inbox) = run_loop_with(2, vec![packet(10, &hb)]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.lock().unwrap().nodes.get(&10).and_then(|n| n.si_clock_offset_s) != Some(11520) {
+            assert!(Instant::now() < deadline, "offset never recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

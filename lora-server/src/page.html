@@ -79,6 +79,7 @@ summary { cursor: pointer; }
   <div class="nodes" id="nodes"></div>
   <div class="row center">
     <button type="button" id="update-all">Update all nodes</button>
+    <button type="button" id="siclock-all">Set SI clock on all nodes</button>
     <label class="check"><input type="checkbox" id="update-force"> Reinstall even if not newer</label>
   </div>
   <p class="hint">Updates go over the nodes' home Wi-Fi: each node fetches the firmware published on this base station.</p>
@@ -201,6 +202,14 @@ function updateNodes(addr) {
 }
 $("update-all").addEventListener("click", () => updateNodes("all"));
 
+// The node sets its SI master's clock from its own beacon-synced time.
+function setSiClock(addr) {
+  const who = addr === "all" ? "all nodes" : "node " + addr;
+  if (!confirm("Set the SI master's clock on " + who + " from the node's synced time?")) return;
+  nodeAction("/settime", { addr }, "Set SI clock requested for " + who + ".");
+}
+$("siclock-all").addEventListener("click", () => setSiClock("all"));
+
 const hms = (s) => s < 3600 ? Math.floor(s / 60) + " min" : Math.floor(s / 3600) + " h " + Math.floor(s / 60) % 60 + " min";
 
 // Answers to the node queries, one line each.
@@ -230,6 +239,18 @@ function nodeResults(ownAddr, n) {
   if (n.reboot) {
     const label = { requested: "requested", acked: "acknowledged, restarting", rebooted: "done, node is back", no_answer: "no answer" }[n.reboot.state];
     out.push(el("p", { class: "hint" + (n.reboot.state === "no_answer" ? " bad" : "") }, "Reboot " + ago(n.reboot.secs_ago) + ": " + label));
+  }
+  if (n.si_clock_offset_s != null) {
+    const o = n.si_clock_offset_s, off = Math.abs(o) > 120;
+    const txt = (o < 0 ? "-" : "+") + (Math.abs(o) < 60 ? Math.abs(o) + " s" : Math.abs(o) < 3600 ? Math.round(Math.abs(o) / 60) + " min"
+      : Math.floor(Math.abs(o) / 3600) + " h " + Math.floor(Math.abs(o) / 60) % 60 + " min");
+    out.push(el("p", { class: "hint" + (off ? " bad" : "") }, off ? "SI master clock off by " + txt + " — use Set SI clock" : "SI master clock in sync (" + txt + ")"));
+  }
+  if (n.si_clock_set) {
+    const c = n.si_clock_set;
+    const label = { requested: "requested", acked: "acknowledged, setting", ok: "ok", notsynced: "node clock not synced yet",
+      nomaster: "no SI master connected", failed: "failed", no_answer: "no answer" }[c.state];
+    out.push(el("p", { class: "hint" + (["failed", "no_answer"].includes(c.state) ? " bad" : "") }, "Set SI clock " + ago(c.secs_ago) + ": " + label));
   }
   if (n.update) {
     const u = n.update, t = u.target_version || "?", d = u.detail || "?";
@@ -291,6 +312,7 @@ function render(v) {
     ...fact("roc-server", v.roc_reachable == null ? "Not checked" : v.roc_reachable ? "Reachable" : "Unreachable",
       v.roc_reachable === false ? "bad" : v.roc_reachable ? "good" : ""),
     ...fact("Competition", v.competition_id),
+    ...fact("Clock", v.base_time ? new Date(v.base_time.unix_s * 1000).toLocaleString() : "–"),
     ...fact("Transmit power", v.base_tx_power_dbm == null ? "–" : v.base_tx_power_dbm + " dBm" +
       (v.base_tx_power_dbm > 10 ? " (over the 10 mW limit)" : ""), v.base_tx_power_dbm > 10 ? "warn" : ""),
     ...Object.entries(v.firmware || {}).flatMap(([board, fw]) =>
@@ -326,7 +348,8 @@ function render(v) {
       el("button", { onclick: () => {
         if (confirm("Reboot node " + n.addr + "? It drops out for about 30 s.")) nodeAction("/reboot", { addr: n.addr }, "Reboot requested for node " + n.addr + ".");
       } }, "Reboot"),
-      el("button", { onclick: () => updateNodes(n.addr) }, "Update")),
+      el("button", { onclick: () => updateNodes(n.addr) }, "Update"),
+      el("button", { onclick: () => setSiClock(n.addr) }, "Set SI clock")),
     el("div", { class: "row" },
       el("label", {}, "Ping via (optional)",
         el("input", { class: "narrow via", "data-addr": n.addr, value: viaValues[n.addr] || "", placeholder: "10,11", inputmode: "numeric",

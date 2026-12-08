@@ -155,6 +155,10 @@ footer { margin-top: 28px; color: var(--muted); font-size: .9rem; display: flex;
 
   <h2>Nodes</h2>
   <div class="nodes" id="nodes"></div>
+  <div class="tp-form">
+    <button type="button" id="siclock-all">Set SI clock on all nodes</button>
+  </div>
+  <p class="note" id="siclock-msg" role="status"></p>
 
   <h2>Punches on their way to MeOS</h2>
   <div class="course" id="course"></div>
@@ -339,8 +343,38 @@ function nodeCard(addr, n, isExpected) {
       el("span", { class: "node-state" }, stateText)),
     facts,
     !isExpected && (last.lora.expected_nodes || []).length ? el("p", { class: "note" }, "Not in the expected list") : null,
-    testPunchBlock(addr));
+    testPunchBlock(addr),
+    siClockBlock(addr));
 }
+
+// The SI master's clock on a node: its offset (when known) and a button to
+// set it from the node's beacon-synced time.
+function siClockBlock(addr) {
+  const n = (last.lora && last.lora.nodes || []).find((x) => x.addr === addr) || {};
+  const box = el("div", { class: "tp" });
+  if (n.si_clock_offset_s != null && Math.abs(n.si_clock_offset_s) > 120)
+    box.append(el("p", { class: "note err" }, "SI master clock is off — set it:"));
+  const s = n.si_clock_set;
+  const label = s && { requested: "requested", acked: "acknowledged, setting", ok: "set ✓", notsynced: "node clock not synced yet",
+    nomaster: "no SI master connected", failed: "failed", no_answer: "no answer" }[s.state];
+  box.append(el("button", { onclick: () => setSiClock(addr) }, "Set SI clock"), label ? el("p", { class: "note" }, "Set SI clock: " + label) : null);
+  return box;
+}
+
+async function setSiClock(addr) {
+  const who = addr === "all" ? "all nodes" : "node " + addr;
+  if (!confirm("Set the SI master's clock on " + who + " from the node's synced time?")) return;
+  const msg = $("siclock-msg");
+  try {
+    const r = await fetch("/api/settime", { method: "POST", body: new URLSearchParams({ addr }) });
+    msg.className = "note " + (r.ok ? "ok" : "err");
+    msg.textContent = r.ok ? "Set SI clock requested for " + who + "." : await r.text();
+  } catch (e) {
+    msg.className = "note err"; msg.textContent = "Dashboard not answering";
+  }
+  poll();
+}
+$("siclock-all").addEventListener("click", () => setSiClock("all"));
 
 function testPunchBlock(addr) {
   const card = last.lora && last.lora.test_card_id;

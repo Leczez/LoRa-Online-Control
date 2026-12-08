@@ -241,6 +241,15 @@ fn temp_tone(text: &str) -> Tone {
 
 /// The tone of one details line.
 pub fn detail_tone(line: &str) -> Tone {
+    if line.starts_with("SI clock") {
+        return if line.starts_with("SI clock: off") || line.contains(": failed") || line.contains("no answer") {
+            Tone::Bad
+        } else if line.contains("not synced") || line.contains("no SI master") || line.contains("requested") {
+            Tone::Warn
+        } else {
+            Tone::Good
+        };
+    }
     if line.starts_with("update ") {
         return if line.contains("failed") || line.contains("rolled back") || line.contains("no answer") {
             Tone::Bad
@@ -331,6 +340,25 @@ pub fn node_details(v: &Value, addr: u16) -> Vec<String> {
         };
         out.push(format!("reboot {}: {}", ago(r["secs_ago"].as_u64().unwrap_or(0)), label));
     }
+    if let Some(o) = n["si_clock_offset_s"].as_i64() {
+        out.push(if o.abs() > 120 {
+            format!("SI clock: off by {}", monitor_rules::rules::offset_text(o))
+        } else {
+            format!("SI clock: in sync ({})", monitor_rules::rules::offset_text(o))
+        });
+    }
+    if let Some(c) = n["si_clock_set"].as_object() {
+        let label = match c["state"].as_str() {
+            Some("requested") => "requested".to_string(),
+            Some("acked") => "acknowledged, setting".to_string(),
+            Some("ok") => "ok".to_string(),
+            Some("notsynced") => "node clock not synced yet".to_string(),
+            Some("nomaster") => "no SI master connected".to_string(),
+            Some("failed") => "failed".to_string(),
+            _ => "no answer".to_string(),
+        };
+        out.push(format!("SI clock set {}: {}", ago(c["secs_ago"].as_u64().unwrap_or(0)), label));
+    }
     if let Some(u) = n["update"].as_object() {
         let target = u["target_version"].as_str().unwrap_or("?");
         let detail = u["detail"].as_str().unwrap_or("?");
@@ -366,6 +394,8 @@ pub enum TuiCommand {
     Reboot(u16),
     /// This base station's transmit power (dBm, 2-20).
     BasePower(u8),
+    /// Set the SI master's clock on a node (`None` = every known node).
+    SetTime(Option<u16>),
     /// Firmware update over Wi-Fi; `target: None` = every known node.
     Update { target: Option<u16>, force: bool },
 }
@@ -395,6 +425,7 @@ impl TuiCommand {
             }
             TuiCommand::Reboot(a) => ("/reboot", vec![("addr", a.to_string())]),
             TuiCommand::BasePower(dbm) => ("/setbasepower", vec![("tx_power_dbm", dbm.to_string())]),
+            TuiCommand::SetTime(target) => ("/settime", vec![("addr", target.map_or("all".to_string(), |a| a.to_string()))]),
             TuiCommand::Update { target, force } => {
                 let mut f = vec![("addr", target.map_or("all".to_string(), |a| a.to_string()))];
                 if *force {
@@ -440,6 +471,10 @@ pub fn parse_command(line: &str) -> Option<Result<TuiCommand, String>> {
         "/askconfig" => addr(words.next(), "/askconfig").map(TuiCommand::AskConfig),
         "/askstatus" => addr(words.next(), "/askstatus").map(TuiCommand::AskStatus),
         "/reboot" => addr(words.next(), "/reboot").map(TuiCommand::Reboot),
+        "/settime" => match words.next() {
+            Some("all") => Ok(TuiCommand::SetTime(None)),
+            other => addr(other, "/settime").map(|a| TuiCommand::SetTime(Some(a))),
+        },
         "/basepower" => crate::settings::parse_base_power(words.next().unwrap_or("")).map(TuiCommand::BasePower),
         "/update" => (|| {
             let usage = "usage: /update <node|all> [force]";
@@ -548,6 +583,22 @@ mod tests {
             "hb_interval": "60", "board": "2"}}, "status": null, "pings": [], "reboot": null, "update": null}]});
         let d = node_details(&v, 10);
         assert!(d.iter().any(|l| l.starts_with("config ") && l.ends_with(", board pcb-v1")), "{d:?}");
+    }
+
+    #[test]
+    fn parse_settime_and_show_si_clock() {
+        let p = |s: &str| parse_command(s).unwrap();
+        assert_eq!(p("/settime 10"), Ok(TuiCommand::SetTime(Some(10))));
+        assert_eq!(p("/settime all"), Ok(TuiCommand::SetTime(None)));
+        assert!(p("/settime").is_err() && p("/settime x").is_err());
+        assert_eq!(TuiCommand::SetTime(None).route_and_form(), ("/settime", vec![("addr", "all".to_string())]));
+        let v = serde_json::json!({"nodes": [{"addr": 10, "config": null, "status": null, "pings": [], "reboot": null,
+            "update": null, "si_clock_offset_s": 11520, "si_clock_set": {"state": "ok", "offset_s": 0, "secs_ago": 5}}]});
+        let d = node_details(&v, 10);
+        let off = d.iter().find(|l| l.starts_with("SI clock:")).expect("offset line");
+        assert_eq!(off, "SI clock: off by +3 h 12 min");
+        assert_eq!(detail_tone(off), Tone::Bad);
+        assert!(d.iter().any(|l| l == "SI clock set 5 s ago: ok"), "{d:?}");
     }
 
     #[test]

@@ -69,6 +69,45 @@ pub struct NodeStatus {
     pub reboot: Option<(SystemTime, RebootState)>,
     /// The last firmware update requested for this node and how far it got.
     pub update: Option<UpdateStatus>,
+    /// How far the node's SI master clock is off (s), from its last heartbeat;
+    /// None = unknown (no master, node not synced, or older firmware).
+    pub si_clock_offset_s: Option<i16>,
+    /// The last "set SI clock" command for this node and its result.
+    pub si_clock_set: Option<SiClockSet>,
+}
+
+/// How far a "set SI clock" command (`siclock=1`) has got on a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiClockState {
+    Requested,
+    Acked,
+    Ok,
+    NotSynced,
+    NoMaster,
+    Failed,
+    NoAnswer,
+}
+
+impl SiClockState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SiClockState::Requested => "requested",
+            SiClockState::Acked => "acked",
+            SiClockState::Ok => "ok",
+            SiClockState::NotSynced => "notsynced",
+            SiClockState::NoMaster => "nomaster",
+            SiClockState::Failed => "failed",
+            SiClockState::NoAnswer => "no_answer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiClockSet {
+    pub state: SiClockState,
+    /// The master's offset after setting (only with Ok).
+    pub offset_s: Option<i32>,
+    pub at: SystemTime,
 }
 
 /// How far a firmware update (`Setting::Update`) has got on a node.
@@ -374,6 +413,44 @@ impl DaemonState {
         self.nodes.values().filter_map(|n| n.update.as_ref()).any(|u| ACTIVE.contains(&u.state) && fresh(u.at))
     }
 
+    pub fn set_si_clock(&mut self, node: u16, state: SiClockState) {
+        self.nodes.entry(node).or_default().si_clock_set = Some(SiClockSet { state, offset_s: None, at: SystemTime::now() });
+    }
+
+    fn si_clock_state_is(&self, node: u16, states: &[SiClockState]) -> bool {
+        self.nodes.get(&node).and_then(|n| n.si_clock_set.as_ref()).is_some_and(|c| states.contains(&c.state))
+    }
+
+    /// Only moves a request forward (a late ack can't hide a result).
+    pub fn si_clock_acked(&mut self, node: u16) {
+        if self.si_clock_state_is(node, &[SiClockState::Requested, SiClockState::NoAnswer]) {
+            self.set_si_clock(node, SiClockState::Acked);
+        }
+    }
+
+    pub fn si_clock_no_answer(&mut self, node: u16) {
+        if self.si_clock_state_is(node, &[SiClockState::Requested]) {
+            self.set_si_clock(node, SiClockState::NoAnswer);
+        }
+    }
+
+    /// Records a node's `SICLOCK` report.
+    pub fn record_si_clock_report(&mut self, node: u16, result: &crate::protocol::SiClockResult) {
+        use crate::protocol::SiClockResult;
+        let (state, offset_s) = match result {
+            SiClockResult::Ok(o) => (SiClockState::Ok, Some(*o)),
+            SiClockResult::NotSynced => (SiClockState::NotSynced, None),
+            SiClockResult::NoMaster => (SiClockState::NoMaster, None),
+            SiClockResult::Failed => (SiClockState::Failed, None),
+        };
+        self.nodes.entry(node).or_default().si_clock_set = Some(SiClockSet { state, offset_s, at: SystemTime::now() });
+    }
+
+    /// The SI master offset from a node's heartbeat (None = not reported).
+    pub fn record_si_clock_offset(&mut self, node: u16, offset_s: Option<i16>) {
+        self.nodes.entry(node).or_default().si_clock_offset_s = offset_s;
+    }
+
     /// Records an `OTA` progress frame from a node.
     pub fn record_ota(&mut self, node: u16, progress: &OtaProgress) {
         match progress {
@@ -428,6 +505,31 @@ mod tests {
 
     fn update_state(s: &DaemonState, node: u16) -> Option<(UpdateState, Option<String>, Option<String>)> {
         s.nodes.get(&node)?.update.as_ref().map(|u| (u.state, u.detail.clone(), u.target_version.clone()))
+    }
+
+    #[test]
+    fn si_clock_states() {
+        use crate::protocol::SiClockResult;
+        let state_of = |s: &DaemonState, n: u16| s.nodes.get(&n).and_then(|n| n.si_clock_set.as_ref()).map(|c| (c.state, c.offset_s));
+        let mut s = DaemonState::default();
+        s.set_si_clock(10, SiClockState::Requested);
+        s.si_clock_acked(10);
+        assert_eq!(state_of(&s, 10), Some((SiClockState::Acked, None)));
+        s.record_si_clock_report(10, &SiClockResult::Ok(-1));
+        assert_eq!(state_of(&s, 10), Some((SiClockState::Ok, Some(-1))));
+        s.si_clock_acked(10);
+        s.si_clock_no_answer(10);
+        assert_eq!(state_of(&s, 10).unwrap().0, SiClockState::Ok, "late ack / give-up don't regress");
+        s.set_si_clock(11, SiClockState::Requested);
+        s.si_clock_no_answer(11);
+        assert_eq!(state_of(&s, 11).unwrap().0, SiClockState::NoAnswer);
+        s.record_si_clock_report(12, &SiClockResult::NotSynced);
+        assert_eq!(SiClockState::NotSynced.as_str(), "notsynced");
+        assert_eq!(state_of(&s, 12).unwrap().0, SiClockState::NotSynced);
+        s.record_si_clock_offset(10, Some(11520));
+        assert_eq!(s.nodes[&10].si_clock_offset_s, Some(11520));
+        s.record_si_clock_offset(10, None);
+        assert_eq!(s.nodes[&10].si_clock_offset_s, None, "a heartbeat without the field = unknown");
     }
 
     #[test]

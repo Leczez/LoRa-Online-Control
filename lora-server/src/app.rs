@@ -117,6 +117,8 @@ pub struct App {
     pub confirm_reboot: Option<u16>,
     /// A firmware update waiting for y/n: (node, None = all) and force.
     pub confirm_update: Option<(Option<u16>, bool)>,
+    /// A "set SI clock" waiting for y/n: the node, None = all.
+    pub confirm_settime: Option<Option<u16>>,
     /// The last command's outcome, shown in the Send line's title.
     pub flash: Option<(String, bool)>,
 }
@@ -143,6 +145,7 @@ impl App {
             selected: None,
             confirm_reboot: None,
             confirm_update: None,
+            confirm_settime: None,
             flash: None,
         }
     }

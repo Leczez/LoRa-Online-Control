@@ -93,6 +93,7 @@ fn main() -> Result<()> {
         chip_temp_alarm: a.chip_temp_alarm_c,
         battery_temp_warn: a.battery_temp_warn_c,
         battery_temp_alarm: a.battery_temp_alarm_c,
+        ..Default::default()
     };
     run_server(&a.listen, Config { lora_url: trim_slash(a.lora_url), roc_url: trim_slash(a.roc_url), thresholds })
 }
@@ -192,6 +193,23 @@ struct CompetitionResult {
     /// null = saved on that service, else what went wrong.
     lora: Option<String>,
     roc: Option<String>,
+}
+
+/// POST /api/settime (form `addr` = node or `all`) → lora-server's POST
+/// /settime: the node sets its SI master's clock; status and body as-is.
+fn forward_settime(cfg: &Config, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let result = ureq::post(&format!("{}/settime", cfg.lora_url))
+        .timeout(UPSTREAM_TIMEOUT)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(body);
+    match result {
+        Ok(r) => {
+            let status = r.status();
+            Response::from_string(r.into_string().unwrap_or_default()).with_status_code(status)
+        }
+        Err(ureq::Error::Status(code, r)) => Response::from_string(r.into_string().unwrap_or_default()).with_status_code(code),
+        Err(e) => Response::from_string(format!("lora-server not answering: {e}")).with_status_code(502),
+    }
 }
 
 /// POST /api/competitions/clear (form `competition_id`, `confirm`) →
@@ -297,6 +315,11 @@ fn run_server(listen: &str, cfg: Config) -> Result<()> {
                 let _ = request.as_reader().read_to_string(&mut body);
                 set_competition(&cfg, &body)
             }
+            (Method::Post, ["api", "settime"]) => {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                forward_settime(&cfg, &body)
+            }
             (Method::Post, ["api", "competitions", "clear"]) => {
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
@@ -346,6 +369,8 @@ mod tests {
                     let _ = req.as_reader().read_to_string(&mut body);
                     let resp = if url == "/nodetestpunch" {
                         tiny_http::Response::from_string("set a test card number first").with_status_code(400)
+                    } else if url == "/settime" {
+                        tiny_http::Response::from_string("ok")
                     } else if url == "/clearcompetition" {
                         tiny_http::Response::from_string("{\"deleted\": 3}")
                     } else {
@@ -469,6 +494,16 @@ mod tests {
             ureq::post(&format!("{base}/api/competition")).send_form(&[("competition_id", "  ")]),
             Err(ureq::Error::Status(400, _))
         ));
+    }
+
+    #[test]
+    fn settime_is_forwarded() {
+        let (lora_url, posts) = fake_upstream(LORA);
+        let (roc_url, _) = fake_upstream(ROC);
+        let base = start(lora_url, roc_url);
+        let resp = ureq::post(&format!("{base}/api/settime")).send_string("addr=all").unwrap();
+        assert_eq!(resp.into_string().unwrap(), "ok");
+        assert_eq!(posts.lock().unwrap().as_slice(), [("/settime".to_string(), "addr=all".to_string())]);
     }
 
     #[test]

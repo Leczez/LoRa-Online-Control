@@ -52,6 +52,10 @@ struct NodeView {
     reboot: Option<RebootView>,
     /// The last firmware update requested and how far it got.
     update: Option<UpdateView>,
+    /// How far the node's SI master clock is off (s), when the node knows.
+    si_clock_offset_s: Option<i16>,
+    /// The last "set SI clock" command and its result.
+    si_clock_set: Option<SiClockView>,
     /// See daemon_state::NodeStatus::version — null until this node has
     /// reported at least once (boot announcement or a /queryversion reply).
     version: Option<String>,
@@ -93,6 +97,21 @@ struct UpdateView {
     /// The version the node said it was downloading.
     target_version: Option<String>,
     secs_ago: u64,
+}
+
+#[derive(Serialize)]
+struct SiClockView {
+    /// See daemon_state::SiClockState::as_str.
+    state: &'static str,
+    offset_s: Option<i32>,
+    secs_ago: u64,
+}
+
+#[derive(Serialize)]
+struct BaseTimeView {
+    /// This base station's clock (what its beacon sends to the nodes).
+    unix_s: i64,
+    utc_offset_s: i32,
 }
 
 #[derive(Serialize)]
@@ -161,6 +180,8 @@ struct StatusView {
     test_card_id: Option<u32>,
     /// This base station's transmit power in dBm.
     base_tx_power_dbm: u8,
+    /// This base station's own clock, as sent to the nodes.
+    base_time: BaseTimeView,
     /// The latest test punch commanded per node and how far it got.
     node_test_punches: Vec<NodeTestPunchView>,
     /// The competition monitor's address, if configured.
@@ -303,6 +324,12 @@ fn build_status(ctx: &WebContext) -> StatusView {
             status: s.status.map(|(at, queue, uptime_s)| NodeStatusView { secs_ago: secs_ago(at), queue, uptime_s }),
             pings: s.pings.iter().map(ping_view).collect(),
             reboot: s.reboot.map(|(at, r)| RebootView { state: r.as_str(), secs_ago: secs_ago(at) }),
+            si_clock_offset_s: s.si_clock_offset_s,
+            si_clock_set: s.si_clock_set.as_ref().map(|c| SiClockView {
+                state: c.state.as_str(),
+                offset_s: c.offset_s,
+                secs_ago: secs_ago(c.at),
+            }),
             update: s.update.as_ref().map(|u| UpdateView {
                 state: u.state.as_str(),
                 detail: u.detail.clone(),
@@ -344,6 +371,10 @@ fn build_status(ctx: &WebContext) -> StatusView {
         expected_nodes: settings.expected_nodes,
         test_card_id: settings.test_card_id,
         base_tx_power_dbm: settings.base_tx_power_dbm,
+        base_time: {
+            let now = chrono::Local::now();
+            BaseTimeView { unix_s: now.timestamp(), utc_offset_s: now.offset().local_minus_utc() }
+        },
         node_test_punches,
         dashboard_url: ctx.dashboard_url.clone(),
         base_temp_c: ctx.thermal_path.as_deref().and_then(read_temp_c),
@@ -549,6 +580,24 @@ pub fn spawn_server(listen: String, ctx: WebContext) {
                                 Err(_) => Response::from_string("no firmware published").with_status_code(404),
                             },
                             None => Response::from_string("no firmware for that board, or no update in progress").with_status_code(404),
+                        }
+                    }
+                    // The node sets its SI master's clock (`SETTIME`).
+                    (Method::Post, "/settime") => {
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let form = parse_form(&body);
+                        let cmd = match form.get("addr").map(|a| a.trim()) {
+                            Some("all") if ctx.state.lock().unwrap().nodes.is_empty() => Err("no known nodes".to_string()),
+                            Some("all") => Ok("SETTIME all".to_string()),
+                            _ => addr_command(&form, "SETTIME"),
+                        };
+                        match cmd {
+                            Ok(cmd) => match cmd_tx.send(cmd) {
+                                Ok(()) => Response::from_string("ok"),
+                                Err(_) => command_channel_down(),
+                            },
+                            Err(e) => Response::from_string(e).with_status_code(400),
                         }
                     }
                     (Method::Post, "/update") => {
@@ -865,6 +914,34 @@ mod tests {
     fn test_ctx(state: SharedState, radio_ready: RadioReady, cmd_tx: mpsc::Sender<String>) -> WebContext {
         test_context(10, state, radio_ready, cmd_tx)
     }
+    #[test]
+    fn settime_route_and_status_fields() {
+        let state = crate::daemon_state::new_shared();
+        state.lock().unwrap().record_heartbeat(10, None, None, None);
+        state.lock().unwrap().record_si_clock_offset(10, Some(-200));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let base = serve(test_ctx(Arc::clone(&state), Arc::new(AtomicBool::new(true)), cmd_tx));
+        for (body, want) in [("addr=10", "SETTIME 10"), ("addr=all", "SETTIME all")] {
+            ureq::post(&format!("{base}/settime")).send_string(body).unwrap();
+            assert_eq!(cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(), want);
+        }
+        assert!(matches!(ureq::post(&format!("{base}/settime")).send_string("addr=x"), Err(ureq::Error::Status(400, _))));
+        state.lock().unwrap().set_si_clock(10, crate::daemon_state::SiClockState::Requested);
+        let v: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/status.json")).call().unwrap().into_string().unwrap()).unwrap();
+        assert_eq!(v["nodes"][0]["si_clock_offset_s"], -200);
+        assert_eq!(v["nodes"][0]["si_clock_set"]["state"], "requested");
+        assert!(v["base_time"]["unix_s"].as_u64().unwrap() > 1_700_000_000);
+        assert!(v["base_time"]["utc_offset_s"].is_i64());
+    }
+
+    #[test]
+    fn settime_all_without_nodes_is_refused() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let base = serve(test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(true)), cmd_tx));
+        assert!(matches!(ureq::post(&format!("{base}/settime")).send_string("addr=all"), Err(ureq::Error::Status(400, _))));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
     #[test]
     fn base_power_saved_applied_and_shown() {
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();

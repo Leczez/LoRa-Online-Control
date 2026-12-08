@@ -48,6 +48,8 @@ pub struct Thresholds {
     /// °C. Li-ion cells are rated for discharge up to about 60.
     pub battery_temp_warn: i64,
     pub battery_temp_alarm: i64,
+    /// Seconds an SI master's clock may be off before it's a warning.
+    pub si_clock_warn_s: i64,
 }
 
 impl Default for Thresholds {
@@ -69,6 +71,7 @@ impl Default for Thresholds {
             chip_temp_alarm: 80,
             battery_temp_warn: 45,
             battery_temp_alarm: 55,
+            si_clock_warn_s: 120,
         }
     }
 }
@@ -108,6 +111,21 @@ fn level_for_i64(value: i64, warn: i64, alarm: i64) -> Option<Level> {
 /// `roc` is `None` where no roc-server data is available at all (lora-tui):
 /// the MeOS and competition-mismatch rules are skipped, and roc-server
 /// reachability comes only from lora-server's own check.
+/// A clock offset for people: "+45 s", "+2 min", "-1 h", "+3 h 12 min".
+pub fn offset_text(seconds: i64) -> String {
+    let sign = if seconds < 0 { "-" } else { "+" };
+    let s = seconds.unsigned_abs();
+    if s < 60 {
+        format!("{sign}{s} s")
+    } else if s < 3600 {
+        format!("{sign}{} min", (s + 30) / 60)
+    } else if (s / 60).is_multiple_of(60) {
+        format!("{sign}{} h", s / 3600)
+    } else {
+        format!("{sign}{} h {} min", s / 3600, (s / 60) % 60)
+    }
+}
+
 pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, &str>>, t: &Thresholds) -> Vec<Problem> {
     let mut out = Vec::new();
     let mut add = |level: Level, key: String, message: String| out.push(Problem { level, key, message });
@@ -158,6 +176,13 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
                     if let Some(level) = level_for_i64(b, t.battery_temp_warn, t.battery_temp_alarm) {
                         add(level, format!("node:{}", n.addr), format!("Node {} battery is hot: {b} °C", n.addr));
                     }
+                }
+                if let Some(o) = n.si_clock_offset_s.filter(|o| o.abs() > t.si_clock_warn_s) {
+                    add(
+                        Level::Warn,
+                        format!("node:{}", n.addr),
+                        format!("Node {}: SI master clock off by {} — send Set SI clock", n.addr, offset_text(o)),
+                    );
                 }
             }
             let started = lora.started_secs_ago.unwrap_or(0);
@@ -288,6 +313,28 @@ mod tests {
         let p = problems(Ok(&lora), None, &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "base-temp".into())]);
         assert_eq!(p[0].message, "Base station is hot: 83 °C");
+    }
+
+    #[test]
+    fn offset_text_formats() {
+        assert_eq!(offset_text(45), "+45 s");
+        assert_eq!(offset_text(-3600), "-1 h");
+        assert_eq!(offset_text(11520), "+3 h 12 min");
+        assert_eq!(offset_text(121), "+2 min");
+    }
+
+    #[test]
+    fn rules_si_clock_offset() {
+        let mut lora = lora_ok();
+        let mut n = node(10, 5);
+        n.si_clock_offset_s = Some(121);
+        lora.nodes = vec![n.clone()];
+        let p = problems(Ok(&lora), None, &t());
+        assert_eq!(keys(&p), vec![(Level::Warn, "node:10".into())]);
+        assert_eq!(p[0].message, "Node 10: SI master clock off by +2 min — send Set SI clock");
+        n.si_clock_offset_s = Some(-120);
+        lora.nodes = vec![n];
+        assert!(problems(Ok(&lora), None, &t()).is_empty());
     }
 
     #[test]

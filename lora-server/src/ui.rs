@@ -43,9 +43,10 @@ const HELP_TEXT: &[&str] = &[
     "  /ping <addr> [via <a,b,...>]         ping a node, optionally along a path",
     "  /reboot <addr>                       restart a node (asks y/n)",
     "  /update <addr|all> [force]           update node firmware over Wi-Fi (asks y/n)",
+    "  /settime <addr|all>                  set the SI master's clock from the node's synced time (asks y/n)",
     "  /basepower <dBm>                     this base station's transmit power, 2-20 (10 = legal max)",
     "  keys (attached, nothing typed): Tab or 1/2 switch views; in Nodes: ↑↓ select,",
-    "    c ask config, s ask status, p ping, t test punch, r reboot, u update; q or Esc quits",
+    "    c ask config, s ask status, p ping, t test punch, r reboot, u update, k set SI clock; q or Esc quits",
     "  /help                                show this text",
     "  anything else is sent as a raw payload to the current /dest",
 ];
@@ -184,7 +185,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         }
     };
     let hint = match app.view {
-        View::Nodes => "  ↑↓ select  c config  s status  p ping  t test  r reboot  u update  Tab /help",
+        View::Nodes => "  ↑↓ select  c config  s status  p ping  t test  r reboot  u update  k SI clock  Tab /help",
         View::Traffic => "  ↑↓ scroll  Tab /help",
     };
     let line = Line::from(vec![
@@ -404,7 +405,7 @@ fn render_log(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let confirming = app.confirm_reboot.is_some() || app.confirm_update.is_some();
+    let confirming = app.confirm_reboot.is_some() || app.confirm_update.is_some() || app.confirm_settime.is_some();
     let (title, color) = match (confirming, &app.flash) {
         (true, _) => (" Confirm ".to_string(), Color::Yellow),
         (false, Some((msg, ok))) => (format!(" {msg} "), if *ok { Color::Green } else { Color::Red }),
@@ -421,7 +422,11 @@ fn render_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         (Some(a), _) => format!("Reboot node {a}? It drops out for about 30 s. y/n"),
         (None, Some((Some(a), f))) => format!("Update node {a} over Wi-Fi{}? y/n", force(f)),
         (None, Some((None, f))) => format!("Update all nodes over Wi-Fi{}? y/n", force(f)),
-        (None, None) => format!("> {}_", app.input),
+        (None, None) => match app.confirm_settime {
+            Some(Some(a)) => format!("Set the SI master's clock on node {a} from its synced time? y/n"),
+            Some(None) => "Set the SI master's clock on all nodes from their synced time? y/n".to_string(),
+            None => format!("> {}_", app.input),
+        },
     };
     let para = Paragraph::new(text).block(block);
     frame.render_widget(para, area);
@@ -623,7 +628,14 @@ pub fn run_app(
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.confirm_update.is_some() {
+                if key.kind == KeyEventKind::Press && app.confirm_settime.is_some() {
+                    let target = app.confirm_settime.take().unwrap();
+                    if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                        run_tui_command(&mut app, radio.as_ref(), &tui_view::TuiCommand::SetTime(target));
+                    } else {
+                        app.flash = Some(("SI clock not changed".to_string(), true));
+                    }
+                } else if key.kind == KeyEventKind::Press && app.confirm_update.is_some() {
                     // Waiting for y/n on an update: anything but y cancels.
                     let (target, force) = app.confirm_update.take().unwrap();
                     if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -642,7 +654,7 @@ pub fn run_app(
                 } else if key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && matches!(
                     key.code,
                     KeyCode::Tab | KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('c') | KeyCode::Char('s')
-                        | KeyCode::Char('p') | KeyCode::Char('t') | KeyCode::Char('r') | KeyCode::Char('u')
+                        | KeyCode::Char('p') | KeyCode::Char('t') | KeyCode::Char('r') | KeyCode::Char('u') | KeyCode::Char('k')
                 ) || (key.kind == KeyEventKind::Press && app.input.is_empty() && app.snapshot.is_some() && app.view == View::Nodes
                     && matches!(key.code, KeyCode::Up | KeyCode::Down))
                 {
@@ -664,6 +676,7 @@ pub fn run_app(
                                     ),
                                     KeyCode::Char('r') => app.confirm_reboot = Some(a),
                                     KeyCode::Char('u') => app.confirm_update = Some((Some(a), false)),
+                                    KeyCode::Char('k') => app.confirm_settime = Some(Some(a)),
                                     _ => {}
                                 }
                             }
@@ -692,6 +705,7 @@ pub fn run_app(
                                 if let Some(parsed) = tui_view::parse_command(&msg) {
                                     match parsed {
                                         Ok(tui_view::TuiCommand::Reboot(a)) => app.confirm_reboot = Some(a),
+                                        Ok(tui_view::TuiCommand::SetTime(target)) => app.confirm_settime = Some(target),
                                         Ok(tui_view::TuiCommand::Update { target, force }) => {
                                             app.confirm_update = Some((target, force))
                                         }

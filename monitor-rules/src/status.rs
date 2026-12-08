@@ -30,6 +30,8 @@ pub struct LoraNode {
     pub last_punch_secs_ago: Option<u64>,
     pub chip_temp_c: Option<i64>,
     pub battery_temp_c: Option<i64>,
+    /// How far the node's SI master clock is off (s), when the node knows.
+    pub si_clock_offset_s: Option<i64>,
 }
 
 impl LoraNode {
