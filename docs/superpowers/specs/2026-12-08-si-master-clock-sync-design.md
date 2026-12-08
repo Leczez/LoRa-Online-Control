@@ -1,153 +1,156 @@
-# SI master clock sync from the base station — design
+# SI master clock: set by command, warn when out of sync — design
 
-Date: 2026-12-08. Status: draft for approval.
+Date: 2026-12-08. Status: approved in conversation ("Sounds good", after
+choosing option B and a binary beacon).
 
 ## Intent
 
 SportIdent master stations with a weak or dead backup battery lose their
 clock when unpowered; connected to a node they start with a wrong time, so
-every punch they stamp is wrong. The operator wants nodes to **set the SI
-master's clock** to the correct time automatically, and a **warning when a
-master's clock is out of sync** (also when setting it didn't work).
+every punch they stamp is wrong. The operator wants to **set a master's
+clock with a command** from the base station, and to be **warned when a
+node notices its master's clock is out of sync**. The node never changes the
+master's clock on its own.
 
 ## Goals
 
-1. Nodes keep a correct local clock, synced from the base station over LoRa
-   (they have no battery-backed clock).
-2. A node sets its SI master's clock when the master connects (and whenever
-   the master turns out to be off), using the SI protocol.
-3. A node detects a master clock that is off and reports it; lora-server,
-   lora-tui, the page, the competition monitor and the OLED show a warning.
+1. Nodes keep a correct local clock, synced in the background from the base
+   station's beacon (they have no battery-backed clock).
+2. `/settime <node|all>` (lora-tui), and buttons on the lora-server page and
+   the competition monitor, make a node set its SI master's clock from that
+   synced clock; the result comes back to the base.
+3. A node that notices its master is out of sync warns the base; lora-server,
+   lora-tui, the page, the competition monitor and the OLED show it.
 
 ## Non-goals
 
-- Replacing punch times on the node (rejected option 1/2) — punches stay as
-  the master stamps them; fixing the master's clock fixes them at the source.
-- Setting SI *control* stations in the forest (only the master attached to a
-  node).
-- Making the base station's own clock correct (NTP / the Pi 5 RTC); the page
-  shows the base's time so the operator can check it.
+- Automatic correction of the master (user's choice: only by command).
+- Replacing punch times on the node.
+- Setting SI control stations in the forest.
+- Making the base's own clock correct (NTP / the Pi 5 RTC); the page shows
+  the base's time so the operator can check it.
 
 ## Anti-goals
 
-- Writing a nonsense time into an SI master (a node that hasn't synced its
-  own clock never sets the master).
-- A warning that cries wolf (seconds-level jitter is not "out of sync").
-- Breaking deployed nodes or older lora-servers (the BEACON stays parseable
-  both ways; the new heartbeat field is skipped by older parsers by its
-  length, as designed).
+- Writing a wrong time into a master (a node without a synced clock refuses
+  `settime`).
+- A warning that cries wolf (seconds-level jitter isn't "out of sync").
+- Extra airtime: the beacon with time must not take longer on air than
+  today's beacon.
+- Breaking older lora-servers or nodes (they ignore the new binary beacon
+  and skip the new heartbeat field by its length).
 
 ## Constraints
 
-- ESP32 has no RTC battery: time is lost at every reboot; the node must
-  resync from the base after boot (the beacon arrives at least every minute).
+- ESP32 has no RTC battery: time is lost at every reboot; the beacon (every
+  `LORA_BEACON_INTERVAL`, default 60 s) brings it back within a minute.
 - SI autosend punches carry a 12-hour time; `sportident.rs` resolves AM/PM
-  from the node's own clock (`now_seconds_of_day`, currently never set —
-  documented as a known gap). A synced clock fixes that as a side effect.
-- SI extended protocol commands (SPORTident PC Programmer's Guide):
-  `0xF7` GET TIME (reply: station code + 7 time bytes) and `0xF6` SET TIME
-  (7 bytes: year−2000, month, day, TD = day of week in bits 3–1 + PM flag in
-  bit 0, seconds within the 12-hour half as 2 bytes big-endian, 1/256 s).
-  Cross-checked against the open-source `sportident` npm package 2.0.3
-  (`src/siProtocol.ts` `date2arr`/`arr2date`, `BaseSiStation.setTime`/
-  `getTime`): same layout, day of week 0 = Sunday, and its test vectors
-  (2000-01-01 00:00:00 → `00 01 01 0C 00 00 00`; 12:00:00 → `… 0D 00 00 00`;
-  11:59:59.250 → `… 0C A8 BF 40`) become host tests here. The GET TIME reply
-  carries 2 bytes before the time (the station code, as in every extended
-  reply). Not yet checked against SportIdent's own manual or a real master.
-- No SI master is available to test against here: the user tests on the
-  bench first.
-- At SF12 a 25-byte beacon takes ≈1.3 s on air (≈2 % of the base's airtime
-  at 60 s).
+  from the node's clock (`now_seconds_of_day`, today never set). A synced
+  clock fixes that too.
+- SI extended protocol: `0xF7` GET TIME (no data; reply = 2-byte station
+  code + 7 time bytes) and `0xF6` SET TIME (7 bytes: year % 100, month, day,
+  `(day_of_week << 1) | pm` with 0 = Sunday, seconds within the 12-hour half
+  big-endian (2 bytes), 1/256 s). Cross-checked against the open-source
+  `sportident` npm package 2.0.3 (`src/siProtocol.ts` `date2arr`/`arr2date`,
+  `BaseSiStation.setTime`/`getTime`); its vectors 2000-01-01 00:00:00 →
+  `00 01 01 0C 00 00 00`, 12:00:00 → `00 01 01 0D 00 00 00`, 11:59:59.250 →
+  `00 01 01 0C A8 BF 40` become host tests. Not checked against SportIdent's
+  manual or a real master: the user tests on the bench first.
+- At SF12 a 6-byte binary beacon (plus the 2-byte sender prefix) takes the
+  same 0.99 s on air as today's text `BEACON <origin>` (1.65 % of the base's
+  airtime at 60 s); a text beacon with time would take 1.65 s.
+- 0.4.0 isn't deployed yet, so the (unreleased) text BEACON can be replaced.
 
 ## Approaches considered
 
 1. Manual per-node switch to override punch times with node time.
-2. Switch plus a warning when the master's time differs.
-3. **Set the master's clock from the node's synced clock, plus a warning
-   (chosen by the user).** Fixes punches at the source, also any card data
-   the master writes; costs implementing two SI commands untested here.
+2. Switch plus a warning.
+3. Node sets the master automatically, plus a warning.
+4. **The master is set by the operator's command; the node only warns
+   (chosen).** Node clock: (A) only from the command — no warnings after a
+   reboot until the next command; **(B) from the beacon in the background
+   (chosen)** — warnings work at any time; the master still only changes on
+   command.
 
 ## Design
 
-### 1. Time in the beacon (lora-server → nodes)
+### 1. Binary beacon with time (lora-server → nodes)
 
-- `BEACON <origin> <unix_s> <utc_offset_s>`: the base's Unix time and its
-  local UTC offset (e.g. 3600 for CET, 7200 for CEST) when it sends.
-  `BEACON <origin>` alone stays valid (time unknown). lora-server uses the
-  system clock and its local zone (chrono `Local`).
-- The page and lora-tui show the base station's own time and offset, so a
-  wrong base clock is visible.
+- Frame `[0x04][unix_s: u32 BE][utc_offset: i8, in 15-minute units]`
+  (tag 0x04 next to PUNCH 0x01, PACK 0x02, HB 0x03), sent every
+  `LORA_BEACON_INTERVAL` s from the base's system clock and local zone
+  (chrono `Local`; 3600 s = 4). Replaces the text `BEACON <origin>`; the
+  sender's address is the radio prefix as for every frame. Logged as
+  `TX 65535 BEACON 2026-12-08 21:04:05 +01:00`.
+- The page and lora-tui status line show the base's own time.
 
-### 2. Node clock (esp32-node)
+### 2. Node clock
 
-- On a BEACON with time: set the system clock to `unix_s` + the beacon's
-  time on air (`Config::tx_airtime_us(len)`, i.e. end-of-packet), and keep
-  `utc_offset_s` for local time; `synced = true`. Each later beacon re-sets
-  it (keeps drift at bay).
-- `now_seconds_of_day()` uses the synced local time — also fixing AM/PM
-  resolution for autosend punches.
-- Pure helpers (host-tested): beacon parse with/without time; local seconds
-  of day from (unix, offset); SI date/time bytes from local time and back;
-  offset between two times of day across midnight and the 12-hour wrap.
+- On a beacon: set the system clock to `unix_s` + its time on air
+  (`Config::tx_airtime_us(len)`); keep the offset for local time; mark the
+  clock synced. Every beacon counts as hearing the base (`BaseLink`) as now.
+- `now_seconds_of_day()` uses the synced local time (fixes AM/PM).
 
-### 3. Setting the SI master's clock
+### 3. Setting the master by command
 
-- When the master connects (and the node is synced — otherwise wait until
-  it is): `GET TIME` → offset to node local time. If |offset| > 2 s →
-  `SET TIME` with the node's local time (rounded to 1/256 s), then
-  `GET TIME` again to verify.
-- When the node first becomes synced while a master is already connected:
-  the same.
-- After every autosend punch: offset between the punch's 12-hour time and
-  the node's local time (mod 12 h). If > 120 s (master reset mid-event,
-  power glitch): set the clock again as above (at most once a minute).
-- All SI command failures are logged (persistent log too) and never stop
-  punch reading.
+- New `Setting::SetSiClock`, wire `siclock=1`, apply-immediately: the node
+  acks, then (SI thread) — not synced → result `notsynced`; no master →
+  `nomaster`; else `SET TIME` from the node's local time, then `GET TIME`
+  to verify → `ok <offset_s>` or `failed`.
+- Result frame (node → base, text): `SICLOCK <origin> ok <offset_s>`,
+  `SICLOCK <origin> notsynced|nomaster|failed`.
+- lora-server: daemon command `SETTIME <addr|all>` (`all` one node at a
+  time like UPDATE), route `POST /settime` (`addr` = node or `all`),
+  lora-tui `/settime <node|all>` and key `k` on the selected node (y/n
+  confirm), a "Set SI clock" button on node cards and "Set SI clock on all
+  nodes" on the page and the competition monitor (forwarded like the test
+  punch). Per-node state `si_clock_set {state: requested|acked|ok|
+  notsynced|nomaster|failed|no_answer, offset_s, secs_ago}` in `/status.json`.
 
 ### 4. Warning
 
-- New heartbeat field **type 3 = SI master clock offset**, i16 seconds
-  (clamped to ±32767), sent while the offset is known: after the last
-  `GET TIME` verify or punch check. Absent = unknown (no master, node not
-  synced). Old lora-servers skip it by its length.
-- lora-server stores it per node, `/status.json` node `si_clock_offset_s`
-  (additive). Shared problem rule (monitor-rules): |offset| > 120 s →
-  warning "Node 10: SI master clock off by +3 h 12 min" (competition monitor,
-  lora-tui status line); the node card / details pane show the offset.
-- OLED (pcb-v1): the SI line reads `SI   clock +3h12m` instead of
-  `SI   connected` while the offset is over 120 s.
+- The node measures the master's offset (vs its synced local time): with
+  `GET TIME` when a master connects and again after a `settime`, and from
+  every autosend punch (12-hour time, compared mod 12 h). It never sets the
+  master on its own.
+- Heartbeat field **type 3 = SI master clock offset**, i16 seconds (clamped
+  ±32767), sent while known (synced node, master connected, measured).
+- lora-server: per node `si_clock_offset_s` in `/status.json` (additive);
+  shared problem rule: |offset| > 120 s → warning "Node 10: SI master clock
+  off by +3 h 12 min — send Set SI clock" (competition monitor, lora-tui).
+  Node card / details show the offset.
+- OLED (pcb-v1): the SI line reads `SI   clock +3h12m` while over 120 s.
 
 ### 5. Docs and version
 
-Protocol doc: BEACON time, heartbeat field 3, the SI commands used. Node
-docs: what the node does with the master's clock, how to check it on the
-bench. Version stays 0.4.0 (not deployed yet).
+Protocol doc: binary beacon, `siclock=1`, `SICLOCK` frame, heartbeat field
+3, the SI commands used. Node docs: the warning and how to set a master on
+the bench. Version stays 0.4.0 (not deployed).
 
 ## Testing
 
-- Host tests: beacon parse (both forms), local-time conversion incl. DST
-  offsets and midnight, SI time byte encoding/decoding (round trip, PM flag,
-  day of week), offset across 12 h / midnight wrap, the "set if > 2 s" and
-  "warn if > 120 s" decisions; `SiReader` sending GET/SET TIME against a
-  fake transport (exact bytes incl. CRC) and parsing replies.
-- lora-server: BEACON with time (format, offset), heartbeat field 3 parse,
-  `si_clock_offset_s` in status, the problem rule threshold.
+- Host (node): binary beacon parse; local time from (unix, offset) incl.
+  midnight; SI time bytes (the three vectors above, round trip); offset
+  across midnight and the 12-hour wrap; the 120 s warning rule; `SiReader`
+  GET/SET TIME against a fake transport (exact bytes incl. CRC, reply with
+  station code); `siclock=1` parse; `SICLOCK` encode.
+- lora-server: beacon encoding and its log line; `SICLOCK` parse;
+  `SETTIME` command/route/state; heartbeat field 3; the problem rule;
+  lora-tui command parse.
 - Builds for both boards.
-- Live (user, bench first): a master with a wrong clock → node sets it
-  (check with SI Config+), warning appears then clears; pull the master's
-  power mid-run → warning, then corrected.
+- Live (user, bench first): master with a wrong clock → warning appears;
+  `/settime` → `ok`, warning clears, SI Config+ shows the right time.
 
 ## Left to the builder
 
-- Exact retry/timeout for the SI commands; where in the SI reader thread
-  the clock logic lives.
-- How the synced time and offset are shared with the SI thread (atomics).
+- SI command timeouts/retries; where the clock logic sits in the SI thread
+  and how it shares the synced time (atomics).
+- Exact wording on the page / lora-tui.
 
 ## Calls I made (for the user to check)
 
-- Thresholds: set the master when off by > 2 s; warn when > 120 s.
-- The master's clock is set automatically whenever the node is synced — no
-  per-node off switch (can be added).
-- Base time comes from the Pi's system clock; correctness of that clock is
-  the operator's (shown on the page).
+- Warning threshold 120 s; offsets are always reported, the warning only
+  above it.
+- `settime` is refused without a synced node clock (never writes a guess).
+- The node measures with GET TIME on connect and from punches; it does not
+  poll the master periodically.
