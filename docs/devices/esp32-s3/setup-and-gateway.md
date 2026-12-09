@@ -44,8 +44,14 @@ the Pi), the server's address and its gateway key (shown in
 `/etc/loc-server/env` as `LOC_GATEWAY_KEY` on the Pi), and the Wi-Fi it
 can use. It then:
 
-- acks its nodes' punches and keeps them (about 1000, across power cuts)
-  until the server has them;
+- acks its nodes' punches and keeps them in PSRAM (up to 2000) until the
+  server has them. **PSRAM is lost when the power drops**: punches it has
+  acked but the server hasn't confirmed yet are gone after a power cut,
+  brownout, crash or restart (an update, a settings change) — the nodes
+  already deleted theirs when the ack arrived. Normally the server confirms
+  within a second, so only what arrived while Wi-Fi or the server was down
+  is at risk. Keep the gateway on stable power and check the server's
+  gateway card ("punches waiting") before cutting its power;
 - syncs with the server once a second over Wi-Fi;
 - sends the beacon (nodes' clocks and "Base OK");
 - shows `GW 1`, battery, `WiFi ok`, `Srv ok` and `Queue 3` on the OLED.
@@ -56,17 +62,6 @@ It appears on the server's Radio page as a gateway card (Update, Restart).
 (`sudo podman stop loc-gateway`) before an ESP32 gateway takes over, or
 give one of them another number and point its nodes there.
 
-### Flashing a gateway the first time
-
-A gateway keeps its punch queue in its own flash area (`punchlog` in
-`esp32-node/partitions.csv`), one small record per punch. The partition
-table is only written when flashing over USB, never by a firmware update,
-so **every unit that becomes a gateway must be flashed over USB once** with
-this firmware, using the command in `ota-updates.md` (it passes
-`--partition-table partitions.csv`). A gateway without the area refuses to
-ack any punch (the nodes keep theirs) and logs "no punchlog partition".
-Settings and Wi-Fi survive the flash.
-
 ## Bench test
 
 1. The Pi gateway first: deploy (`scripts/deploy.py all lora-base-station`),
@@ -75,7 +70,7 @@ Settings and Wi-Fi survive the flash.
 2. Pull the network cable/Wi-Fi of the server for a minute while punching:
    the punches arrive when it's back (the card shows them waiting).
 3. A prototype unit as gateway: set it up from the phone, stop the Pi
-   gateway, repeat 1–2; cut its power with punches waiting — they arrive
-   after it restarts.
+   gateway, repeat 1–2. (Punches waiting in it when its power is cut are
+   lost; the Pi gateway keeps its queue on disk.)
 4. Setup from the phone on a node: change its number, check it reports with
    the new one.

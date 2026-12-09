@@ -3,7 +3,7 @@
 //! so the tests drive it with a fake radio, server and clock.
 
 use crate::frames::{beacon, classify, config_ack, punch_ack, FrameBuffer, Incoming};
-use crate::queue::{PunchQueue, Push, QueueStore};
+use crate::queue::{PunchList, PunchQueue, Push, QueueStore, StoredPunch};
 use crate::sync::{from_hex, GatewayCommand, RelayedFrame, SyncReply, SyncRequest};
 
 /// A frame heard: (sender, RSSI, payload).
@@ -55,9 +55,9 @@ const PUNCHES_PER_SYNC: usize = 50;
 const MAX_FRAMES: usize = 200;
 const MAX_FRAME_AGE_MS: u64 = 600_000;
 
-pub struct Gateway<S: QueueStore> {
+pub struct Gateway<S: QueueStore, L: PunchList = Vec<StoredPunch>> {
     cfg: GatewayConfig,
-    queue: PunchQueue<S>,
+    queue: PunchQueue<S, L>,
     frames: FrameBuffer,
     /// Drained from `frames` but not yet accepted by the server.
     unsent: Vec<RelayedFrame>,
@@ -77,9 +77,16 @@ pub struct Gateway<S: QueueStore> {
 
 impl<S: QueueStore> Gateway<S> {
     pub fn new(cfg: GatewayConfig, store: S, capacity: usize) -> Self {
+        Self::with_list(cfg, store, Vec::new(), capacity)
+    }
+}
+
+impl<S: QueueStore, L: PunchList> Gateway<S, L> {
+    /// A gateway whose queued punches live in `list` (see `PunchList`).
+    pub fn with_list(cfg: GatewayConfig, store: S, list: L, capacity: usize) -> Self {
         Self {
             cfg,
-            queue: PunchQueue::new(store, capacity),
+            queue: PunchQueue::with_list(store, list, capacity),
             frames: FrameBuffer::new(MAX_FRAMES, MAX_FRAME_AGE_MS),
             unsent: Vec::new(),
             last_command: 0,

@@ -74,11 +74,12 @@ pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
         ServerMode::Vps => (settings.vps_url.clone(), settings.vps_key.clone()),
     };
     let mut radio = BoardRadio { radio, config: radio_config, nvs: Arc::clone(&nvs) };
-    let store = crate::flash_queue::PunchStore::open();
-    let mut gateway = Gateway::new(
+    // The queue of acked-but-unconfirmed punches is kept in PSRAM (psram_queue.rs).
+    let mut gateway = Gateway::with_list(
         GatewayConfig { addr: settings.addr, beacon_interval_ms: 60_000, version: version.into() },
-        store,
-        crate::flash_queue::CAPACITY,
+        crate::psram_queue::NoStore,
+        crate::psram_queue::PsramPunches::new(),
+        crate::psram_queue::CAPACITY,
     );
     // The running image works (radio and Wi-Fi are up): keep it. Without
     // this the bootloader rolls an updated gateway back at its next reset,

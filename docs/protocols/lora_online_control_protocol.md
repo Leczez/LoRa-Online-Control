@@ -314,9 +314,9 @@ nodes already send to (`dest`). In 0.6.0 run **one gateway per address**
 several gateways at once come later.
 
 **What a gateway does on air.** A PUNCH addressed to it is put in its
-persistent queue (an append-only log in a 56 KB flash area on the ESP32,
-about 1000 punches, one record of 12 bytes plus the frame each, confirmed by clearing a
-flag so flash wears slowly; one SQLite row per punch on the Pi), then
+queue (in PSRAM on the ESP32, up to 2000 punches, **lost if the gateway
+loses power before the server confirms them**; one SQLite row per punch on
+the Pi, which survives a power cut), then
 **acked by the gateway** (PACK) — a resend after a lost ack is acked again
 and kept once. When its queue is full it doesn't ack (the node keeps the
 punch and resends). A node's boot report `VERSION` is answered with `CACK`
@@ -348,7 +348,7 @@ to, so node health, replies and the Monitor work as before; it waits up to
 it already stored is confirmed again without storing it twice; an
 unreadable punch is confirmed and dropped (logged). The server sends no
 PACK/CACK on air; its commands go to every gateway synced in the last 30 s.
-While the server is unreachable a gateway keeps punches (never dropped) and
+While the server is unreachable a gateway keeps punches (never dropped; an ESP32 loses them only if it loses power) and
 other frames (bounded: 200 / 10 min), and backs off (1, 5, 10, 30 s) since a
 failed sync blocks its radio loop for its timeout.
 

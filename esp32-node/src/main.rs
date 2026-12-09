@@ -78,7 +78,7 @@ mod ble_chunks;
 mod ble_setup;
 mod gateway;
 mod net;
-mod flash_queue;
+mod psram_queue;
 mod settings;
 mod settings_store;
 mod sportident;

@@ -4,7 +4,6 @@
 //! gateway's own frame decisions (ack punches, answer boot reports, beacon).
 //! See docs/superpowers/specs/2026-12-09-esp32-lora-gateway-design.md.
 
-pub mod flashlog;
 pub mod frames;
 pub mod gateway;
 pub mod queue;

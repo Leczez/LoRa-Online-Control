@@ -94,36 +94,75 @@ pub enum Push {
 
 const RECENT: usize = 64;
 
-pub struct PunchQueue<S: QueueStore> {
+/// Where the queue keeps its unconfirmed punches in memory. A plain `Vec`
+/// by default; the ESP32 gateway passes one allocated in PSRAM, so a backlog
+/// doesn't eat its scarce internal RAM.
+pub trait PunchList {
+    fn as_slice(&self) -> &[StoredPunch];
+    fn push(&mut self, punch: StoredPunch);
+    fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool);
+}
+
+impl PunchList for Vec<StoredPunch> {
+    fn as_slice(&self) -> &[StoredPunch] {
+        self
+    }
+    fn push(&mut self, punch: StoredPunch) {
+        Vec::push(self, punch);
+    }
+    fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool) {
+        Vec::retain(self, |p| keep(p));
+    }
+}
+
+pub struct PunchQueue<S: QueueStore, L: PunchList = Vec<StoredPunch>> {
     store: S,
-    saved: Saved,
+    punches: L,
+    next_seq: u64,
+    /// Payloads of the last confirmed punches.
+    recent: Vec<Vec<u8>>,
     capacity: usize,
 }
 
 impl<S: QueueStore> PunchQueue<S> {
-    pub fn new(mut store: S, capacity: usize) -> Self {
-        let mut saved = store.load();
+    pub fn new(store: S, capacity: usize) -> Self {
+        Self::with_list(store, Vec::new(), capacity)
+    }
+}
+
+impl<S: QueueStore, L: PunchList> PunchQueue<S, L> {
+    /// A queue whose unconfirmed punches live in `list` (empty), loaded from
+    /// what the store kept.
+    pub fn with_list(mut store: S, mut list: L, capacity: usize) -> Self {
+        let saved = store.load();
         let max = saved.punches.iter().map(|p| p.seq).max().unwrap_or(0);
-        saved.next_seq = saved.next_seq.max(max + 1).max(1);
-        Self { store, saved, capacity }
+        let next_seq = saved.next_seq.max(max + 1).max(1);
+        for p in saved.punches {
+            list.push(p);
+        }
+        Self { store, punches: list, next_seq, recent: saved.recent, capacity }
+    }
+
+    pub fn list(&self) -> &L {
+        &self.punches
     }
 
     pub fn len(&self) -> usize {
-        self.saved.punches.len()
+        self.punches.as_slice().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.saved.punches.is_empty()
+        self.punches.as_slice().is_empty()
     }
 
     pub fn push(&mut self, src: u16, rssi: Option<i16>, payload: &[u8], now_ms: u64) -> Push {
-        if self.saved.punches.iter().any(|p| p.payload == payload) || self.saved.recent.iter().any(|r| r == payload) {
+        if self.punches.as_slice().iter().any(|p| p.payload == payload) || self.recent.iter().any(|r| r == payload) {
             return Push::Duplicate;
         }
-        if self.saved.punches.len() >= self.capacity {
+        if self.punches.as_slice().len() >= self.capacity {
             return Push::Full;
         }
-        let seq = self.saved.next_seq;
+        let seq = self.next_seq;
         let punch = StoredPunch { seq, src, rssi, at_ms: now_ms, payload: payload.to_vec() };
         match self.store.append(&punch) {
             Ok(()) => {}
@@ -133,15 +172,15 @@ impl<S: QueueStore> PunchQueue<S> {
                 return Push::StoreError;
             }
         }
-        self.saved.next_seq += 1;
-        self.saved.punches.push(punch);
+        self.next_seq += 1;
+        self.punches.push(punch);
         Push::Queued(seq)
     }
 
     /// The oldest `max` unconfirmed punches, for the next sync.
     pub fn pending(&self, max: usize, now_ms: u64) -> Vec<QueuedPunch> {
-        self.saved
-            .punches
+        self.punches
+            .as_slice()
             .iter()
             .take(max)
             .map(|p| QueuedPunch { seq: p.seq, src: p.src, rssi: p.rssi, age_ms: now_ms.saturating_sub(p.at_ms), hex: to_hex(&p.payload) })
@@ -150,15 +189,15 @@ impl<S: QueueStore> PunchQueue<S> {
 
     /// The server stored these: delete them (remembering their payloads).
     pub fn confirm(&mut self, seqs: &[u64]) {
-        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.saved.punches).into_iter().partition(|p| seqs.contains(&p.seq));
-        self.saved.punches = keep;
+        let done: Vec<&StoredPunch> = self.punches.as_slice().iter().filter(|p| seqs.contains(&p.seq)).collect();
         if done.is_empty() {
             return;
         }
         let done_seqs: Vec<u64> = done.iter().map(|p| p.seq).collect();
-        self.saved.recent.extend(done.into_iter().map(|p| p.payload));
-        let excess = self.saved.recent.len().saturating_sub(RECENT);
-        self.saved.recent.drain(..excess);
+        self.recent.extend(done.into_iter().map(|p| p.payload.clone()));
+        self.punches.retain(&mut |p| !done_seqs.contains(&p.seq));
+        let excess = self.recent.len().saturating_sub(RECENT);
+        self.recent.drain(..excess);
         // Forgotten in memory even if the store fails: the server has them,
         // and a reload at worst sends them again (stored once by seq).
         if let Err(e) = self.store.confirm(&done_seqs) {
@@ -247,6 +286,43 @@ mod tests {
     fn a_store_without_room_means_full_not_an_error() {
         let mut q = PunchQueue::new(NoRoomStore, 10);
         assert_eq!(q.push(10, None, &[1, 1], 0), Push::Full);
+    }
+
+    /// A list that records what the queue does to it (the ESP32 passes a Vec
+    /// allocated in PSRAM).
+    #[derive(Default)]
+    struct SpyList {
+        inner: Vec<StoredPunch>,
+        pushed: usize,
+        retains: usize,
+    }
+    impl PunchList for SpyList {
+        fn as_slice(&self) -> &[StoredPunch] {
+            &self.inner
+        }
+        fn push(&mut self, p: StoredPunch) {
+            self.pushed += 1;
+            self.inner.push(p);
+        }
+        fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool) {
+            self.retains += 1;
+            self.inner.retain(|p| keep(p));
+        }
+    }
+
+    #[test]
+    fn the_queue_keeps_its_punches_in_the_list_it_is_given() {
+        let store = MemStore::default();
+        let mut q = PunchQueue::with_list(store.clone(), SpyList::default(), 10);
+        q.push(10, None, &[1, 1], 0);
+        q.push(10, None, &[1, 2], 0);
+        q.confirm(&[1]);
+        assert_eq!((q.list().pushed, q.list().retains, q.list().inner.len()), (2, 1, 1));
+        assert_eq!(q.pending(10, 0)[0].seq, 2);
+        // A restart reloads what the store kept into the new list.
+        drop(q);
+        let q = PunchQueue::with_list(store, SpyList::default(), 10);
+        assert_eq!((q.len(), q.list().pushed), (1, 1));
     }
 
     struct FailingStore;
