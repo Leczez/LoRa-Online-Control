@@ -26,3 +26,11 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # lwIP answers `lora-base-station.local` itself with a one-shot mDNS query
 # (ESP-IDF default, set explicitly because OTA_BASE_URL relies on it).
 CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES=y
+
+# Bluetooth LE (NimBLE) for the setup window (ble_setup.rs).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=7000

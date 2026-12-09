@@ -1,5 +1,5 @@
-//! Small ring-buffer log persisted to NVS, readable from the Wi-Fi config
-//! portal's `/log` page (wifi_config.rs) even though the live serial console
+//! Small ring-buffer log persisted to NVS, relayed over LoRa by a
+//! debug-console build (main.rs) even though the live serial console
 //! is unreachable for the rest of a normal boot once `cp210x::install()`
 //! switches the native USB port into host mode for the SI master (see
 //! main.rs's doc comments). The portal runs fresh at the very start of every
@@ -51,12 +51,12 @@ pub fn append(nvs: &mut EspNvs<NvsDefault>, line: &str) {
     }
 }
 
-/// Reads back the persisted lines, oldest first — what wifi_config.rs's
-/// `/log` page renders. Empty if nothing has been checkpointed yet (first
+/// Reads back the persisted lines, oldest first — what a debug-console
+/// build relays over LoRa. Empty if nothing has been checkpointed yet (first
 /// boot ever, or NVS was erased).
 pub fn read_lines(nvs: &EspNvs<NvsDefault>) -> Vec<String> {
-    // Heap-allocated, not a stack array — this is called from main() before
-    // wifi_config::run() ever starts Wi-Fi (see append's call sites), and
+    // Heap-allocated, not a stack array — this is called early in main()
+    // (see append's call sites), and
     // the main task's stack doesn't necessarily have READ_BUF_LEN bytes of
     // headroom to spare at that point in the boot sequence. A stack
     // overflow here would crash/reset the board silently, before Wi-Fi ever

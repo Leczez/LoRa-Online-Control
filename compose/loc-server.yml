@@ -1,13 +1,14 @@
-# LoRa Online Control server (loc-server): the base station's one program — the LoRa radio, the
-# punches MeOS reads (/roc, /mip) and the Radio, MeOS and Monitor pages. For
-# the Raspberry Pi whose SPI/GPIO pins the radio module is wired to.
+# LoRa Online Control server (loc-server): the punches MeOS reads (/roc, /mip),
+# the Radio, MeOS and Monitor pages, and the LoRa gateways' sync. It has no
+# radio of its own (gateways do), so it needs no hardware access and can run
+# on any machine — the Pi, a laptop, a mini PC.
 #
 # Deployed by scripts/deploy.py, which cross-compiles the binaries into
 # loc-server/container/ and validates /etc/loc-server/env
 # first. By hand, on the Pi from /opt/lora-online-control:
 #   sudo podman-compose -f compose/loc-server.yml up -d --build
 #
-# Rootful on purpose (sudo): the hardware access below needs root.
+# Rootful (sudo), like the gateway next to it, so deploy.py manages both alike.
 name: lora-online-control
 
 # A plain container rather than a podman-compose pod.
@@ -35,15 +36,7 @@ services:
     # reachable as without a container, lora-tui on the host attaches to it,
     # and udev's hot-plug notifications reach the container.
     network_mode: host
-    # SPI (/dev/spidev0.0), GPIO (/dev/gpiochip*, /dev/gpiomem*) and the SI
-    # reader's USB serial port. The reader is hot-plugged, so a fixed device
-    # list can't work: /dev is bind-mounted so new device nodes appear, and
-    # privileged lets them be opened. /run/udev is the device database the
-    # serialport/udev crates read to recognize the reader.
-    privileged: true
     volumes:
-      - /dev:/dev
-      - /run/udev:/run/udev:ro
       # The database (LOC_DB) and published node firmware (LOC_FIRMWARE_DIR).
       - /var/lib/loc-server:/var/lib/loc-server
       # The host's time zone: the beacon sends the base's UTC offset to the

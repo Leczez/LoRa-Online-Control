@@ -18,6 +18,7 @@
 - A gateway answers a node's `VERSION <origin> <v>` with `CACK <origin>` itself, at once; it skips the node's 30 s radio-settings check.
 - The server sends no PACK/CACK over the air for relayed frames, no beacon (gateways beacon, every 60 s, offset from the sync reply), and has no wired radio, SI reader or `LOC_RESET_PIN`/`LOC_DIO0_PIN`/radio settings.
 - Server → gateway commands in the sync reply: `update {force}`, `reboot`, `tx_power {dbm}`; other gateway settings only over Bluetooth.
+- Bluetooth UUIDs: service `6e1a0001-5d2b-4c8e-9b3a-7f4e2c1d0a00`, characteristic `settings` `6e1a0001-5d2b-4c8e-9b3a-7f4e2c1d0a01` (read JSON; write JSON chunks of ≤ 180 bytes, then `{"save":true}` commits), characteristic `result` `6e1a0001-5d2b-4c8e-9b3a-7f4e2c1d0a02` (notify: `ok` or a JSON array of error strings).
 - Bluetooth LE setup: open for **120 s after every start**, while the device works normally; name `LOC <role> <number>`; no PIN; one JSON settings document read/written; save → validate → NVS → restart. Replaces `wifi_config.rs` (removed).
 - Settings (NVS, defaults from the build): `role` (node|gateway), `addr`, `dest` (node), `server_mode` (local|vps), `local_url`, `vps_url`, `vps_key`, `gateway_key`, `wifi` (up to 2 SSID/password), radio (`freq_hz`, `sf`, `bw_hz`, `cr`, `sync_word`, `tx_power_dbm`).
 - Pi gateway: `loc-gateway` binary/container, `/etc/loc-gateway/env` (`LOC_GW_*`), queue `/var/lib/loc-gateway/queue.db`.
@@ -97,7 +98,7 @@
 
 **Files:** Create `esp32-node/src/ble_setup.rs`; delete `wifi_config.rs` and the `wifi-config-portal` feature; `Cargo.toml` (+ `esp32-nimble`, the version matching esp-idf-svc 0.51); `sdkconfig.defaults` (NimBLE enabled, BT controller in BLE-only mode).
 
-**Interfaces — Consumes:** Task 5. **Produces:** `ble_setup::start(settings: &Settings, on_save: impl Fn(Settings) + Send + 'static)` — advertises `LOC <role> <addr>` for 120 s from boot then deinitializes BT; one service `6e1a0000-…` (UUIDs fixed in the file) with characteristics `settings` (read: `to_json(true)`; write: JSON, chunked writes accepted up to 2 KB, committed on a final write of `{"save":true}`) and `result` (notify: `ok` or the validation errors). On a valid save → `settings_store::save` → restart after 1 s.
+**Interfaces — Consumes:** Task 5. **Produces:** `ble_setup::start(settings: &Settings, on_save: impl Fn(Settings) + Send + 'static)` — advertises `LOC <role> <addr>` for 120 s from boot then deinitializes BT; the service and characteristics from Global Constraints (`settings` read: `to_json(true)`; writes assembled up to 2 KB; `result` notifies `ok` or the errors). On a valid save → `settings_store::save` → restart after 1 s.
 
 - [ ] Test (host): `chunk_assembly` (pure: chunks joined, oversize rejected, `{"save":true}` commits); builds both boards, image size within the slot; runs alongside the node/gateway loop (separate thread, no blocking at boot).
 - [ ] Commit `feat(esp32-node): Bluetooth setup for the first two minutes`.

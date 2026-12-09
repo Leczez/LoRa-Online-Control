@@ -51,6 +51,7 @@ pub struct Display;
 
 impl Display {
     pub fn show(&mut self, _status: &StatusView) {}
+    pub fn show_lines(&mut self, _lines: [String; 5]) {}
 }
 
 pub struct Hardware {

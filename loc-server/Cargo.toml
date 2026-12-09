@@ -9,6 +9,7 @@ edition = "2021"
 [dependencies]
 sx127x = { path = "../sx127x" }
 monitor-rules = { path = "../monitor-rules" }
+loc-gateway-core = { path = "../loc-gateway-core" }
 anyhow = "1"
 heapless = "0.8"
 # lora-tui's displayed log timestamps (ui.rs::timestamp) — std deliberately
@@ -21,7 +22,6 @@ env_logger = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
 ratatui = "0.28"
 crossterm = "0.28"
-serialport = "4"
 embedded-hal = "1.0"
 rusqlite = { version = "0.31", features = ["bundled"] }
 ureq = { version = "2", features = ["json"] }
@@ -33,6 +33,4 @@ tiny_http = "0.12"
 # (E22/UART support dropped), which means lora-server needs Pi GPIO access
 # unconditionally rather than as an opt-in "rpi" feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-rppal = { version = "0.19", features = ["embedded-hal"] }
-udev = { version = "0.9", features = ["send"] }
 libc = "0.2"

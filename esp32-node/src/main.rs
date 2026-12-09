@@ -9,10 +9,9 @@
 //! mode *for the rest of this boot only* — NVS is untouched, so a power
 //! cycle tries the original saved value again from scratch, rather than the
 //! node quietly getting stuck on "standard" forever after one bad reading
-//! (e.g. a stretch of interference right at boot). The old Wi-Fi config
-//! portal (wifi_config.rs) that used to be the only way to change these
-//! still exists, just disabled by default — see Cargo.toml's
-//! `wifi-config-portal` feature — superseded by a LoRa-triggered settings
+//! (e.g. a stretch of interference right at boot). These are changed from a
+//! phone over Bluetooth in the first two minutes after a start
+//! (ble_setup.rs), or by a LoRa-triggered settings
 //! mode (`Setting::SettingsMode` in protocol.rs, and this file's Command
 //! dispatch in the main loop below): the base station puts a node into
 //! settings mode, stages any number of field changes, then exits — which
@@ -53,8 +52,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_hal::peripherals::Peripherals;
-#[cfg(feature = "wifi-config-portal")]
-use esp_idf_svc::eventloop::EspSystemEventLoop;
 
 use sx127x::{Bandwidth, CodingRate, Config as RadioConfig, LoraRadio};
 
@@ -77,11 +74,14 @@ mod persistent_log;
 mod protocol;
 mod psram;
 mod si_clock;
+mod ble_chunks;
+mod ble_setup;
+mod gateway;
+mod net;
+mod psram_queue;
+mod settings;
+mod settings_store;
 mod sportident;
-// Disabled by default — see its own doc comment and Cargo.toml's
-// wifi-config-portal feature.
-#[cfg(feature = "wifi-config-portal")]
-mod wifi_config;
 
 use config::NodeConfig;
 use psram::PsramAllocator;
@@ -373,37 +373,31 @@ fn main() -> anyhow::Result<()> {
     // Mutable: the ack-based verification below can revert this to
     // `standard_rf()` mid-boot if the value loaded here goes unacknowledged
     // (see CONFIG_VERIFY_WINDOW).
-    let mut current = {
-        let guard = nvs.lock().unwrap();
-        NodeConfig::load(&guard, default_config())
-    };
+    // Everything the device is set up with (settings_store.rs); the LoRa
+    // part goes on as `current`, which settings mode can change live.
+    let settings = settings_store::load(&nvs.lock().unwrap(), default_config(), DEFAULT_TX_POWER_DBM);
+    log::info!("role {:?}, number {}, sends to {}", settings.role, settings.addr, settings.dest);
+    let mut current = NodeConfig::from_settings(&settings);
 
     // First persistent-log checkpoint of this boot — see persistent_log.rs's
     // doc comment for why this exists at all: a crash later in this same
     // boot (brownout, panic, watchdog) means the live serial console is
     // long gone by the time it happens (cp210x::install(), below, steals
-    // it), but this survives in NVS for the *next* boot's Wi-Fi portal
-    // (/log, when the wifi-config-portal feature is enabled) to show —
-    // telling you how far this boot actually got.
+    // it), but this survives in NVS and is relayed over LoRa by a
+    // debug-console build — telling you how far this boot actually got.
     persistent_log::append(&mut nvs.lock().unwrap(), &format!("boot: {:?}", reset_reason));
 
-    #[cfg(feature = "wifi-config-portal")]
-    {
-        let sysloop = EspSystemEventLoop::take()?;
-        // Either returns after the window closes with `current` still
-        // accurate (nothing saved), or a save inside the portal calls
-        // esp_restart() directly and this call never returns at all.
-        // NodeConfig is Copy, so passing it here doesn't consume the
-        // binding `current` is still needed below.
-        wifi_config::run(peripherals.modem, sysloop, Arc::clone(&nvs), current)?;
-    }
+    // Bluetooth setup for the first two minutes, alongside everything else
+    // (ble_setup.rs).
+    ble_setup::start(settings.clone(), Arc::clone(&nvs), VERSION);
 
-    // Firmware updates over Wi-Fi (ota.rs). Not available in a
-    // wifi-config-portal build, which has already used the modem above.
-    #[cfg(not(feature = "wifi-config-portal"))]
-    let updater = Some(ota::Updater::new(peripherals.modem, esp_idf_svc::eventloop::EspSystemEventLoop::take()?, VERSION));
-    #[cfg(feature = "wifi-config-portal")]
-    let updater: Option<ota::Updater> = None;
+    // Firmware updates over Wi-Fi (ota.rs). A gateway keeps Wi-Fi up itself
+    // (gateway.rs), so it gets the modem.
+    let (updater, mut gateway_modem) = if settings.role == settings::Role::Gateway {
+        (None, Some(peripherals.modem))
+    } else {
+        (Some(ota::Updater::new(peripherals.modem, esp_idf_svc::eventloop::EspSystemEventLoop::take()?, VERSION)), None)
+    };
     let (ota_tx, ota_rx) = mpsc::channel::<ota::OtaEvent>();
 
     // Everything that differs between node boards (radio, battery, USB
@@ -414,7 +408,7 @@ fn main() -> anyhow::Result<()> {
 
     // Live-changeable via Setting::TxPowerDbm (see main loop's Command
     // dispatch), saved to NVS on change, restored here on boot.
-    let mut tx_power_dbm: i8 = config::load_tx_power(&nvs.lock().unwrap(), DEFAULT_TX_POWER_DBM);
+    let mut tx_power_dbm: i8 = settings.radio.tx_power_dbm;
     log::info!("TX power {}dBm", tx_power_dbm);
 
     // current.bw_hz/cr fall back to the same 125kHz/4:5 defaults on an
@@ -447,6 +441,25 @@ fn main() -> anyhow::Result<()> {
     // MISO/MOSI line — which would make every other radio.* result
     // meaningless regardless of DIO0 strategy or timeout tuning.
     board::radio_identify(&mut radio);
+
+    // The gateway role takes over from here (gateway.rs): no SI reader, no
+    // node loop.
+    if let Some(modem) = gateway_modem.take() {
+        gateway::run(
+            settings.clone(),
+            gateway::Hardware {
+                radio,
+                radio_config,
+                battery,
+                display,
+                modem,
+                sysloop: esp_idf_svc::eventloop::EspSystemEventLoop::take()?,
+                nvs: Arc::clone(&nvs),
+                boot: boot_instant,
+            },
+            VERSION,
+        );
+    }
 
     log::info!(
         "esp32-node up: addr={} dest={} freq={}Hz sf={} bw={}Hz cr=4/{} sync_word={:#04x}",
@@ -693,6 +706,7 @@ fn main() -> anyhow::Result<()> {
                 base: base_link.clone(),
                 now_ms: boot_instant.elapsed().as_millis() as u64,
                 si_clock_offset_s,
+                bt_left_s: ble_setup::WINDOW.checked_sub(boot_instant.elapsed()).map(|d| d.as_secs()),
             });
         }
         if usb.overcurrent() {

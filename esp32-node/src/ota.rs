@@ -61,8 +61,6 @@ pub struct Updater {
 }
 
 impl Updater {
-    // Unused in a wifi-config-portal build (the portal has the modem).
-    #[cfg_attr(feature = "wifi-config-portal", allow(dead_code))]
     pub fn new(modem: Modem, sysloop: EspSystemEventLoop, running_version: &'static str) -> Self {
         Self { modem: Arc::new(Mutex::new(modem)), sysloop, running: Arc::new(AtomicBool::new(false)), running_version }
     }
@@ -118,16 +116,40 @@ enum Outcome {
     UpToDate(String),
 }
 
-type Reason = &'static str;
+pub type Reason = &'static str;
 
 fn run(
     modem: &mut Modem, sysloop: EspSystemEventLoop, force: bool, running_version: &str, deadline: Instant,
     events: &mpsc::Sender<OtaEvent>,
 ) -> Result<Outcome, Reason> {
     let mut wifi = join_wifi(modem, sysloop)?;
-    let result = (|| {
+    let result = check_and_install(BASE_URL, force, running_version, deadline, events);
+    if let Err(e) = wifi.stop() {
+        log::warn!("Wi-Fi stop failed: {:?}", e);
+    }
+    result
+}
+
+/// A gateway's update, over the Wi-Fi it already has: `Ok(true)` = a new
+/// image is installed (restart into it), `Ok(false)` = already up to date.
+pub fn install_connected(base_url: &str, force: bool, running_version: &str) -> Result<bool, Reason> {
+    let (tx, _rx) = mpsc::channel();
+    let deadline = Instant::now() + ATTEMPT_LIMIT;
+    match check_and_install(base_url, force, running_version, deadline, &tx)? {
+        Outcome::Installed => Ok(true),
+        Outcome::UpToDate(v) => {
+            log::info!("OTA: {v} is already running");
+            Ok(false)
+        }
+    }
+}
+
+fn check_and_install(
+    base_url: &str, force: bool, running_version: &str, deadline: Instant, events: &mpsc::Sender<OtaEvent>,
+) -> Result<Outcome, Reason> {
+    {
         let _ = events.send(OtaEvent::Progress(OtaProgress::Checking));
-        let line = http_get_text(&format!("{BASE_URL}/firmware/esp32-node-{}", crate::board::NAME)).ok_or("server")?;
+        let line = http_get_text(&format!("{base_url}/firmware/esp32-node-{}", crate::board::NAME)).ok_or("server")?;
         let meta = ota_meta::parse_version_line(&line).ok_or("server")?;
         if meta.board != crate::board::NAME {
             log::warn!("OTA: server offers a {} image, this is a {} board", meta.board, crate::board::NAME);
@@ -138,13 +160,9 @@ fn run(
             return Ok(Outcome::UpToDate(meta.version));
         }
         let _ = events.send(OtaEvent::Progress(OtaProgress::Downloading(meta.version.clone())));
-        download(&meta, deadline)?;
+        download(base_url, &meta, deadline)?;
         Ok(Outcome::Installed)
-    })();
-    if let Err(e) = wifi.stop() {
-        log::warn!("Wi-Fi stop failed: {:?}", e);
     }
-    result
 }
 
 /// Joins network 1, then network 2; each try is bounded by BlockingWifi's
@@ -214,13 +232,13 @@ fn http_get_text(url: &str) -> Option<String> {
 
 /// Streams the image into the spare slot, checking size and SHA-256; on
 /// any error the partial update is dropped (= aborted).
-fn download(meta: &ota_meta::VersionLine, deadline: Instant) -> Result<(), Reason> {
+fn download(base_url: &str, meta: &ota_meta::VersionLine, deadline: Instant) -> Result<(), Reason> {
     // Erase the spare slot first (it takes seconds): starting the request
     // only afterwards keeps the server from waiting on an idle connection.
     let mut ota = EspOta::new().map_err(|_| "download")?;
     let mut update = ota.initiate_update().map_err(|_| "download")?;
     let mut client = http_client().ok_or("server")?;
-    let url = format!("{BASE_URL}/firmware/esp32-node-{}.bin", crate::board::NAME);
+    let url = format!("{base_url}/firmware/esp32-node-{}.bin", crate::board::NAME);
     let mut resp = client.get(&url).map_err(|_| "download")?.submit().map_err(|_| "download")?;
     if resp.status() != 200 {
         log::warn!("OTA: {} answered {}", url, resp.status());

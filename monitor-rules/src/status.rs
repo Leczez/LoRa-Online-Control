@@ -19,6 +19,15 @@ pub struct LoraStatus {
     pub expected_nodes: Vec<u16>,
     /// The base station's CPU temperature, °C.
     pub base_temp_c: Option<f64>,
+    /// The LoRa gateways the server hears through.
+    pub gateways: Vec<Gateway>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Gateway {
+    pub id: u16,
+    pub last_sync_secs_ago: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -3,69 +3,9 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "loc-server", about = "LoRa Online Control server: the radio, the punches MeOS reads, and the pages")]
 pub struct Args {
-    /// RESET GPIO pin for the SPI radio (BCM, Raspberry Pi only)
-    #[arg(long, env = "LOC_RESET_PIN", default_value_t = 25)]
-    pub reset_pin: u8,
-
-    /// Optional DIO0 GPIO pin (BCM, Raspberry Pi only). When set, TX/CAD
-    /// completion is detected by polling this pin directly instead of
-    /// IRQ_FLAGS over SPI — cheaper per check, since it's a plain GPIO read
-    /// rather than an SPI transaction. Requires physically wiring the
-    /// module's DIO0 pin to this GPIO; omit to keep polling over SPI as
-    /// before (no extra wiring needed).
-    #[arg(long, env = "LOC_DIO0_PIN")]
-    pub dio0_pin: Option<u8>,
-
-    /// LoRa spreading factor for the SPI radio (7-12). Defaults to 11 — see
-    /// docs/protocols/lora_online_control_protocol.md's "RF Parameters"
-    /// section for the range-vs-airtime tradeoff behind this choice
-    /// (SF11@125kHz over the extreme SF12/7.8kHz, and well past SF7's short
-    /// range). LowDataRateOptimize is computed automatically from SF+BW, no
-    /// separate setting needed. Commissioning-time only, like sync word and
-    /// frequency — not remotely changeable, since a bad value here can leave
-    /// a node unable to hear its own "undo" command.
-    #[arg(long, env = "LOC_SF", default_value_t = 12)]
-    pub sf: u8,
-
-    /// LoRa bandwidth in Hz for the SPI radio (e.g. 125000)
-    #[arg(long, env = "LOC_BW_HZ", default_value_t = 125_000)]
-    pub bw_hz: u32,
-
-    /// LoRa coding rate denominator for the SPI radio (5-8, meaning 4/5..4/8)
-    #[arg(long, env = "LOC_CR", default_value_t = 5)]
-    pub cr: u8,
-
-    /// LoRa sync word for the SPI radio (decimal; default 18 = 0x12) — this
-    /// is now the *only* guard against accidental cross-talk with another
-    /// event running this same open-source firmware nearby (a plaintext
-    /// "network ID" prefix used to do this at the application layer, on
-    /// every single frame; removed since the sync word already does the
-    /// same job for free at the radio's own hardware level — a mismatched
-    /// sync word is rejected during preamble detection, before the chip
-    /// even demodulates the payload). Every node and base station in one
-    /// deployment must use the same value, and — since 0x12 is a very
-    /// commonly used default across LoRa projects generally, not unique to
-    /// this one — **change this to something else for a real deployment**,
-    /// not just when you happen to notice interference. Not a security
-    /// mechanism either way, just collision avoidance.
-    #[arg(long, env = "LOC_SYNC_WORD", default_value_t = 18)]
-    pub sync_word: u8,
-
-    /// Frequency in MHz, decimals allowed (410-493 or 850-930). Default
-    /// 433.92 sits mid-band in the EU 433.05-434.79MHz SRD band, so a
-    /// 125kHz-wide signal stays inside it (433.0 straddled the lower edge).
-    #[arg(long, env = "LOC_FREQ", default_value_t = 433.92)]
-    pub freq: f64,
-
     /// Node address (0-65535)
     #[arg(long, env = "LOC_ADDR", default_value_t = 0)]
     pub addr: u16,
-
-    /// TX power in dBm (2-20; the driver clamps to that range). Default 10
-    /// is the EU limit (10mW ERP) for the 433.05-434.79MHz band — with an
-    /// antenna gain above 0dBd, lower this to stay legal.
-    #[arg(long, env = "LOC_POWER", default_value_t = 10)]
-    pub power: u8,
 
     /// Heartbeat interval in seconds (0 to disable)
     #[arg(long, env = "LOC_HEARTBEAT_INTERVAL", default_value_t = 60)]
@@ -103,6 +43,11 @@ pub struct Args {
     #[arg(long, env = "LOC_COMPETITION_ID")]
     pub competition_id: String,
 
+    /// The key every LoRa gateway sends with its sync (`X-Gateway-Key`).
+    /// Mandatory: deploy.py generates it and gives the Pi gateway the same.
+    #[arg(long, env = "LOC_GATEWAY_KEY", default_value = "")]
+    pub gateway_key: String,
+
     /// Initial expected node addresses ("10,11,12") — only used until a
     /// list is saved from the web page, which then wins (see settings.rs).
     #[arg(long, env = "LOC_EXPECTED_NODES", default_value = "")]
@@ -112,11 +57,6 @@ pub struct Args {
     /// web page. Without one, test punches are refused.
     #[arg(long, env = "LOC_TEST_CARD_ID")]
     pub test_card_id: Option<u32>,
-
-    /// Seconds between BEACON broadcasts that let nodes see they reach this
-    /// base station (shown on a node's display); 0 = no beacon.
-    #[arg(long, env = "LOC_BEACON_INTERVAL", default_value_t = 60)]
-    pub beacon_interval: u64,
 
     /// Where the esp32-node firmware build for OTA updates is published
     /// (esp32-node.bin + esp32-node.version, put there by deploy.py).

@@ -1,0 +1,12 @@
+{
+  "name": "LoRa Online Control Setup",
+  "short_name": "LOC Setup",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f2f4ef",
+  "theme_color": "#a4168f",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

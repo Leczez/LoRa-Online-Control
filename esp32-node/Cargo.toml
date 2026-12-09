@@ -53,14 +53,6 @@ board-pcb-v1 = []
 # Never enable this for a real field deployment — a node built this way
 # can't read punches at all.
 debug-console = []
-# Brings back the boot-time Wi-Fi config portal (wifi_config.rs), disabled
-# by default in favor of main.rs's ack-based auto-revert-to-standard-config
-# logic — see wifi_config.rs's own doc comment. Useful for a deliberate
-# one-off reconfiguration session (e.g. setting a non-default addr/dest
-# before a "standard" LoRa mode boot would otherwise never get a chance to
-# apply it). Build with:
-#   cargo build --release --features wifi-config-portal
-wifi-config-portal = []
 
 [dependencies]
 log = { version = "0.4", default-features = false }
@@ -79,6 +71,10 @@ libc = "0.2"
 # over-the-air format by construction (see docs/superpowers/specs/2026-08-25-
 # esp32-si-punch-node-design.md, "Risk 1").
 sx127x = { path = "../sx127x" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+loc-gateway-core = { path = "../loc-gateway-core" }
+esp32-nimble = "=0.11.1"
 # SX1268 driver for the pcb-v1 board (same LoraRadio trait and on-air format).
 sx126x = { path = "../sx126x" }
 # pcb-v1: one I2C bus shared by the MAX17048 fuel gauge, TMP1075 and the

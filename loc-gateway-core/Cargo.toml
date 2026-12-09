@@ -1,0 +1,12 @@
+[package]
+name = "loc-gateway-core"
+version = "0.1.0"
+edition = "2021"
+description = "What every LoRa gateway shares: the sync messages, the punch queue, the gateway's frame decisions."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+log = "0.4"
+
+[dev-dependencies]
+serde_json = "1"

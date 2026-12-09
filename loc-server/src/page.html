@@ -77,6 +77,9 @@ nav.pages a { margin-right: .25rem; }
   <h2>Status</h2>
   <div class="panel"><dl class="facts" id="status"></dl></div>
 
+  <h2>Gateways</h2>
+  <div class="nodes" id="gateways"></div>
+
   <h2>Nodes</h2>
   <div class="nodes" id="nodes"></div>
   <div class="row center">
@@ -185,6 +188,30 @@ document.querySelectorAll("form[data-action]").forEach((form) => {
   });
 });
 
+// The LoRa gateways the server hears through (ESP32 or the Pi's loc-gateway).
+function renderGateways(gws) {
+  $("gateways").replaceChildren(...(gws.length ? gws.map((g) => {
+    const late = g.last_sync_secs_ago > 120 ? "bad" : g.last_sync_secs_ago > 30 ? "warn" : "good";
+    const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
+    return el("article", { class: "panel" },
+      el("h3", {}, "Gateway " + g.id),
+      el("dl", { class: "facts" },
+        ...fact("Last sync", ago(g.last_sync_secs_ago), late),
+        ...fact("Battery", g.battery_pct == null ? "–" : g.battery_pct + " %"),
+        ...fact("Punches waiting", String(g.queued), g.queued > 0 && late !== "good" ? "warn" : ""),
+        ...fact("Version", g.version)),
+      el("div", { class: "row" },
+        el("button", { onclick: () => {
+          if (confirm("Update gateway " + g.id + " to the published firmware?"))
+            nodeAction("/gatewayupdate", { id: g.id }, "Update requested for gateway " + g.id + ".");
+        } }, "Update"),
+        el("button", { onclick: () => {
+          if (confirm("Restart gateway " + g.id + "? Its nodes keep their punches until it's back."))
+            nodeAction("/gatewayreboot", { id: g.id }, "Restart requested for gateway " + g.id + ".");
+        } }, "Restart")));
+  }) : [el("p", { class: "empty" }, "No gateway has synced since the server started. Check that it is on, has network and uses this server's address and gateway key.")]));
+}
+
 async function nodeAction(action, body, text) {
   const msg = $("node-msg");
   let err;
@@ -289,7 +316,7 @@ function render(v) {
   $("ident").textContent = "Node " + v.own_addr + ", version " + v.version;
   const fact = (k, val, cls) => [el("dt", {}, k), el("dd", cls ? { class: cls } : {}, val)];
   $("status").replaceChildren(
-    ...fact("Radio", v.radio_ready ? "Ready" : "Not found", v.radio_ready ? "good" : "bad"),
+    ...fact("LoRa", v.radio_ready ? "Gateway connected" : "No gateway connected", v.radio_ready ? "good" : "bad"),
     ...fact("Competition", v.competition_id),
     ...fact("Clock", baseClock(v.base_time)),
     ...fact("Transmit power", v.base_tx_power_dbm == null ? "–" : v.base_tx_power_dbm + " dBm" +
@@ -299,6 +326,8 @@ function render(v) {
     ...fact("Temperature", v.base_temp_c == null ? "–" : v.base_temp_c.toFixed(1) + " °C",
       v.base_temp_c > 82 ? "bad" : ""),
   );
+
+  renderGateways(v.gateways || []);
 
   const nodes = v.nodes || [];
   // Don't rebuild the cards while a "ping via" field is being typed in.

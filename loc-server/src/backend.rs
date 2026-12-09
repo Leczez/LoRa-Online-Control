@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use sx127x::ReceivedPacket;
-use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,13 +17,6 @@ pub type SharedCompetitionId = Arc<Mutex<String>>;
 
 // ── Delay ─────────────────────────────────────────────────────────────────────
 
-struct StdDelay;
-
-impl embedded_hal::delay::DelayNs for StdDelay {
-    fn delay_ns(&mut self, ns: u32) {
-        std::thread::sleep(std::time::Duration::from_nanos(ns as u64));
-    }
-}
 
 // ── Radio trait ───────────────────────────────────────────────────────────────
 
@@ -82,6 +74,12 @@ pub trait Radio: Send {
     /// re-initialized; `problem` describes what was wrong.
     fn check_and_recover(&mut self) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether PUNCH frames addressed to `dest` are for this server — the
+    /// addresses of the gateways it hears through (besides its own).
+    fn accepts_punches_for(&self, _dest: u16) -> bool {
+        false
     }
 
     /// Changes the transmit power while running (the radio is reconfigured
@@ -160,171 +158,34 @@ pub trait Radio: Send {
     }
 }
 
-// ── Config builder ────────────────────────────────────────────────────────────
-
-/// `--freq` is decimal MHz (e.g. 433.92); rounded to the nearest Hz so
-/// float noise like 433.92 * 1e6 = 433919999.99… doesn't truncate.
-fn mhz_to_hz(mhz: f64) -> Result<u32> {
-    if !mhz.is_finite() || mhz <= 0.0 || mhz * 1e6 > u32::MAX as f64 {
-        anyhow::bail!("invalid frequency {}MHz", mhz);
-    }
-    Ok((mhz * 1e6).round() as u32)
-}
-
-fn build_sx127x_config(args: &Args) -> Result<sx127x::Config> {
-    use sx127x::{Bandwidth, CodingRate};
-
-    let bandwidth = Bandwidth::from_hz(args.bw_hz)
-        .ok_or_else(|| anyhow::anyhow!("unsupported bandwidth {}Hz", args.bw_hz))?;
-    let coding_rate = CodingRate::from_denominator(args.cr)
-        .ok_or_else(|| anyhow::anyhow!("unsupported coding rate 4/{} — use 5, 6, 7, or 8", args.cr))?;
-    if !(7..=12).contains(&args.sf) {
-        anyhow::bail!("unsupported spreading factor {} — use 7-12", args.sf);
-    }
-
-    Ok(sx127x::Config {
-        freq_hz: mhz_to_hz(args.freq)?,
-        addr: args.addr,
-        spreading_factor: args.sf,
-        bandwidth,
-        coding_rate,
-        sync_word: args.sync_word,
-        preamble_len: 8,
-        tx_power_dbm: args.power as i8,
-        crc_on: true,
-    })
-}
-
-// sx127x::Sx127xSpi is foreign but Radio is our own trait, so implementing
-// it directly is fine — no orphan-rule newtype wrapper needed (that was only
-// ever required to avoid overlapping with sx126x's now-removed blanket impl).
-impl<SPI, RESET, DELAY, DIO0> Radio for sx127x::Sx127xSpi<SPI, RESET, DELAY, DIO0>
-where
-    SPI: embedded_hal::spi::SpiDevice + Send,
-    RESET: embedded_hal::digital::OutputPin + Send,
-    DELAY: embedded_hal::delay::DelayNs + Send,
-    DIO0: embedded_hal::digital::InputPin + Send,
-{
-    fn send(&mut self, dest: u16, payload: &[u8]) -> Result<()> {
-        sx127x::LoraRadio::send(self, dest, payload).map_err(|e| anyhow::anyhow!("{}", e))
-    }
-    fn receive(&mut self) -> Result<Option<ReceivedPacket>> {
-        sx127x::LoraRadio::receive(self).map_err(|e| anyhow::anyhow!("{}", e))
-    }
-    /// Catches the silent failure seen 2026-11-19: reception stopped for
-    /// three hours with nothing logged, and a service restart (which
-    /// re-runs configure()) fixed it at once — consistent with the module
-    /// resetting to power-on defaults while receive() kept it in RX on the
-    /// wrong settings. See Sx127xSpi::verify_config.
-    fn set_tx_power(&mut self, dbm: i8) -> Result<()> {
-        let config = sx127x::Config { tx_power_dbm: dbm, ..self.config().clone() };
-        sx127x::LoraRadio::configure(self, &config).map_err(|e| anyhow::anyhow!("{}", e))
-    }
-    fn check_and_recover(&mut self) -> Result<Option<String>> {
-        match self.verify_config().map_err(|e| anyhow::anyhow!("{}", e))? {
-            None => Ok(None),
-            Some(mismatch) => {
-                self.reconfigure().map_err(|e| anyhow::anyhow!("re-init after {} failed: {}", mismatch, e))?;
-                Ok(Some(mismatch.to_string()))
-            }
-        }
-    }
-}
-
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+/// The server: no radio of its own since 0.6.0 — LoRa arrives through the
+/// gateways (gateways.rs), which sync over the web server.
 pub fn run(args: Args) -> Result<()> {
-    run_spi(args)
-}
-
-struct RppalPin(rppal::gpio::OutputPin);
-
-impl embedded_hal::digital::ErrorType for RppalPin {
-    type Error = std::convert::Infallible;
-}
-impl embedded_hal::digital::OutputPin for RppalPin {
-    fn set_high(&mut self) -> Result<(), Self::Error> { self.0.set_high(); Ok(()) }
-    fn set_low(&mut self) -> Result<(), Self::Error> { self.0.set_low(); Ok(()) }
-}
-
-/// Wraps the module's DIO0 pin for --dio0-pin: sx127x polls this directly
-/// (a plain GPIO read) instead of IRQ_FLAGS over SPI when waiting for
-/// TX/CAD completion — see sx127x::Sx127xSpi::new_with_dio0.
-struct RppalInputPin(rppal::gpio::InputPin);
-
-impl embedded_hal::digital::ErrorType for RppalInputPin {
-    type Error = std::convert::Infallible;
-}
-impl embedded_hal::digital::InputPin for RppalInputPin {
-    fn is_high(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_high()) }
-    fn is_low(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_low()) }
-}
-
-fn run_spi(args: Args) -> Result<()> {
-    use rppal::gpio::Gpio;
-    use rppal::spi::{Bus, Mode, SimpleHalSpiDevice, SlaveSelect, Spi};
-
-    // Spawned before any radio hardware is touched, not after — a daemon
-    // stuck retrying "SPI module not responding" forever used to be
-    // indistinguishable from outside from the process not running at all,
-    // since /health wasn't even listening yet during that window.
-    let radio_ready: crate::web::RadioReady = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    let config = build_sx127x_config(&args)?;
-    let si_rx = crate::sportident::spawn_si_worker();
-
-    // Boxed to Box<dyn Radio> right here: the DIO0 and no-DIO0 paths build
-    // genuinely different concrete Sx127xSpi<..., DIO0> types, which can't
-    // both be the return type of one closure without unifying them behind
-    // a trait object.
-    let build_driver = || -> Result<Box<dyn Radio>> {
-        let spi = Spi::new(Bus::Spi0, SlaveSelect::Ss0, 1_000_000, Mode::Mode0)
-            .map_err(|e| anyhow::anyhow!("SPI open failed: {}", e))?;
-        let spi_device = SimpleHalSpiDevice::new(spi);
-        let gpio = Gpio::new()?;
-        let reset = RppalPin(gpio.get(args.reset_pin)?.into_output_high());
-
-        if let Some(dio0_pin) = args.dio0_pin {
-            let dio0 = RppalInputPin(gpio.get(dio0_pin)?.into_input());
-            let mut driver = sx127x::Sx127xSpi::new_with_dio0(spi_device, reset, StdDelay, dio0);
-            sx127x::LoraRadio::configure(&mut driver, &config).map_err(|e| anyhow::anyhow!("{}", e))?;
-            Ok(Box::new(driver))
-        } else {
-            let mut driver = sx127x::Sx127xSpi::new(spi_device, reset, StdDelay);
-            sx127x::LoraRadio::configure(&mut driver, &config).map_err(|e| anyhow::anyhow!("{}", e))?;
-            Ok(Box::new(driver))
-        }
-    };
-
-    if std::io::stdout().is_terminal() {
-        let driver = build_driver()?;
-        radio_ready.store(true, std::sync::atomic::Ordering::SeqCst);
-        let port_info = format!(
-            "SPI0 CE0  freq: {}Hz  sf: {}  bw: {}Hz{}",
-            config.freq_hz, config.spreading_factor, config.bandwidth.hz(),
-            if args.dio0_pin.is_some() { "  dio0: wired" } else { "" }
-        );
-        return crate::ui::run_app(port_info, args.addr, 0xFFFF, driver, args.heartbeat_interval, si_rx);
-    }
-
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     let state = crate::daemon_state::new_shared();
     let competition_id: SharedCompetitionId = Arc::new(Mutex::new(args.competition_id.clone()));
     let store = open_store(&args, &competition_id)?;
     let settings: crate::settings::SharedSettings = Arc::new(Mutex::new(crate::settings::load(
-        &store, &args.expected_nodes, args.test_card_id, args.power,
+        &store, &args.expected_nodes, args.test_card_id, 10,
     )));
+    if args.gateway_key.trim().is_empty() {
+        anyhow::bail!("LOC_GATEWAY_KEY is empty: gateways couldn't sync");
+    }
+    let hub = crate::gateways::GatewayHub::new(args.gateway_key.clone());
     crate::web::spawn_servers(
         args.listen.clone(),
         Some(args.legacy_listen.clone()).filter(|l| !l.trim().is_empty()),
         crate::web::WebContext {
             own_addr: args.addr,
             state: Arc::clone(&state),
-            radio_ready: Arc::clone(&radio_ready),
+            radio_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cmd_tx,
             competition_id: Arc::clone(&competition_id),
             store: Some(Arc::clone(&store)),
             activity: crate::meos::activity::new_shared(),
+            gateways: Some(Arc::clone(&hub)),
             thresholds: args.monitor.thresholds(),
             heartbeat_interval_secs: args.heartbeat_interval,
             settings: Arc::clone(&settings),
@@ -332,34 +193,11 @@ fn run_spi(args: Args) -> Result<()> {
             firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
     )?;
-
-    let mut radio: Box<dyn Radio> = loop {
-        match build_driver() {
-            Ok(driver) => {
-                radio_ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                log::info!("SX1276 module ready on SPI0 CE0{}", if args.dio0_pin.is_some() { " (DIO0 wired)" } else { "" });
-                break driver;
-            }
-            Err(e) => {
-                log::warn!("SPI module not responding ({}), retrying in 5s", e);
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        }
-    };
-
-    // A transmit power changed from the page or lora-tui (saved) wins over
-    // LORA_POWER, which the radio was configured with.
-    let power = settings.lock().unwrap().base_tx_power_dbm;
-    if power != args.power {
-        match radio.set_tx_power(power as i8) {
-            Ok(()) => log::info!("transmit power {power} dBm (saved setting)"),
-            Err(e) => log::error!("couldn't apply the saved transmit power {power} dBm: {e}"),
-        }
-    }
-
+    // Local SI punches: none any more (the SI reader went with the radio).
+    let (_no_si, si_rx) = std::sync::mpsc::channel();
     run_daemon_loop(
-        DaemonIdentity { own_addr: args.addr, beacon_interval: args.beacon_interval },
-        cmd_rx, radio, si_rx, store, competition_id, state,
+        DaemonIdentity { own_addr: args.addr, beacon_interval: 0 },
+        cmd_rx, Box::new(crate::gateways::GatewayRadio::new(hub)), si_rx, store, competition_id, state,
     )
 }
 
@@ -1042,7 +880,7 @@ fn run_daemon_loop(
                     // an uninvolved node from also consuming/acking traffic
                     // meant for someone else. The RX log line above already
                     // gives full visibility into everything overheard.
-                    if punch_dest == own_addr {
+                    if punch_dest == own_addr || radio.accepts_punches_for(punch_dest) {
                         state.lock().unwrap().record_punch(origin, pkt.rssi);
                         log_event(&state, format!("PUNCHRX {} {}", origin, readout.card_id));
                         // Stored where MeOS reads it before the node is acked:
@@ -1603,15 +1441,6 @@ pub fn attach(server_url: &str, dest: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_mhz_to_hz_handles_decimal_mhz() {
-        assert_eq!(super::mhz_to_hz(433.92).unwrap(), 433_920_000);
-        assert_eq!(super::mhz_to_hz(433.0).unwrap(), 433_000_000);
-        assert_eq!(super::mhz_to_hz(869.525).unwrap(), 869_525_000);
-        assert!(super::mhz_to_hz(0.0).is_err());
-        assert!(super::mhz_to_hz(f64::NAN).is_err());
-        assert!(super::mhz_to_hz(5000.0).is_err());
-    }
 
     use super::*;
 

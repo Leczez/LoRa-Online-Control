@@ -150,8 +150,12 @@ pub struct Display {
 impl Display {
     /// Redraws only when a line changed.
     pub fn show(&mut self, status: &StatusView) {
+        self.show_lines(node_status::oled_lines(status));
+    }
+
+    /// Redraws only when a line changed.
+    pub fn show_lines(&mut self, lines: [String; 5]) {
         let Some(oled) = self.oled.as_mut() else { return };
-        let lines = node_status::oled_lines(status);
         if self.shown.as_ref() == Some(&lines) {
             return;
         }

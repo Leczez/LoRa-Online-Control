@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LOC Setup</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#a4168f">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+:root {
+  --paper: #ffffff; --ground: #f2f4ef; --ink: #15191a; --muted: #59625f; --rule: #d5dbd4;
+  --course: #a4168f; --ok: #1f7a3a; --ok-bg: #e3f3e6; --warn: #8a5a00; --warn-bg: #fff1c9;
+  --alarm: #b3141d; --alarm-bg: #fde3e2; color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b2020; --ground: #121616; --ink: #eef2ef; --muted: #a2aca8; --rule: #323a39;
+    --course: #e566d4; --ok: #63d083; --ok-bg: #173323; --warn: #f3c04d; --warn-bg: #3a2f10;
+    --alarm: #ff7a74; --alarm-bg: #45191b; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+main { max-width: 560px; margin: 0 auto; padding: 16px 16px 48px; }
+h1 { font-size: 1.15rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 0 0 10px; }
+.sub { color: var(--muted); font-size: .85rem; }
+a { color: var(--course); }
+:focus-visible { outline: 3px solid var(--course); outline-offset: 2px; }
+.panel { background: var(--paper); border: 1px solid var(--rule); border-radius: 10px; padding: 14px; margin-top: 14px; }
+label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); gap: 3px; margin-top: 12px; }
+h2 + label, h3 + label, .banner + label { margin-top: 0; }
+input, select { font: inherit; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px;
+  background: var(--paper); color: var(--ink); min-height: 48px; min-width: 0; width: 100%; }
+input.bad, select.bad { border-color: var(--alarm); }
+button { font: inherit; font-weight: 600; border-radius: 8px; padding: 10px 16px; border: 1.5px solid var(--course);
+  background: var(--paper); color: var(--course); cursor: pointer; min-height: 48px; }
+button.primary { background: var(--course); color: #fff; width: 100%; }
+button.big { min-height: 72px; font-size: 1.25rem; }
+button:disabled { border-color: var(--rule); background: var(--paper); color: var(--muted); cursor: not-allowed; }
+.hint { color: var(--muted); font-size: .88rem; margin: 8px 0 0; }
+.err { color: var(--alarm); font-size: .85rem; margin: 2px 0 0; }
+.banner { border-radius: 8px; padding: 10px 12px; margin-top: 12px; font-size: .95rem; }
+.banner.ok { background: var(--ok-bg); color: var(--ok); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); margin: 0 0 12px; }
+.banner.err { background: var(--alarm-bg); color: var(--alarm); }
+.banner ul { margin: 4px 0 0; padding-left: 20px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
+.facts dt { color: var(--muted); } .facts dd { margin: 0; word-break: break-all; }
+summary { cursor: pointer; font-weight: 600; min-height: 44px; display: list-item; padding: 10px 0; }
+details[open] > summary { margin-bottom: 8px; }
+.net { border-top: 1px solid var(--rule); margin-top: 12px; padding-top: 12px; }
+.net:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+.net h3 { font-size: .95rem; margin: 0 0 8px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LOC Setup</h1>
+  <div class="sub">LoRa Online Control &middot; configure a device over Bluetooth</div>
+
+  <section id="start" class="panel">
+    <button id="connect" class="primary big" type="button">Connect</button>
+    <p class="hint">The device must have been started in the last 2 minutes. It then shows up as <b>LOC &lt;role&gt; &lt;number&gt;</b>. Power-cycle it if it is not listed.</p>
+    <div id="nobt" class="banner err" hidden>Web Bluetooth is not available here. Use Chrome on Android or desktop, and open this page over HTTPS. iPhone Safari does not support it.</div>
+    <div id="conn-msg" class="banner err" hidden role="alert"></div>
+  </section>
+
+  <form id="form" hidden novalidate>
+    <section class="panel">
+      <dl class="facts">
+        <dt>Device</dt><dd id="f-name"></dd>
+        <dt>Version</dt><dd id="f-version"></dd>
+      </dl>
+    </section>
+
+    <section class="panel">
+      <h2>Device</h2>
+      <label>Role
+        <select id="role"><option value="node">Node (punch)</option><option value="gateway">Gateway</option></select>
+      </label>
+      <label>Node number (1-65534)
+        <input id="addr" type="number" inputmode="numeric" min="1" max="65534">
+      </label>
+      <div class="err" data-err="addr"></div>
+      <div id="node-fields">
+        <label>Target gateway number
+          <input id="dest" type="number" inputmode="numeric" min="1" max="65534">
+        </label>
+        <div class="err" data-err="dest"></div>
+      </div>
+      <div id="gw-fields">
+        <label>Server mode
+          <select id="server_mode"><option value="local">Local network</option><option value="vps">Internet</option></select>
+        </label>
+        <label>Local server URL
+          <input id="local_url" type="url" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="err" data-err="local_url"></div>
+        <label>Internet server URL
+          <input id="vps_url" type="url" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="err" data-err="vps_url"></div>
+        <label>Internet server key
+          <input id="vps_key" type="password" autocomplete="off">
+        </label>
+        <label>Gateway key
+          <input id="gateway_key" type="password" autocomplete="off">
+        </label>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Wi-Fi</h2>
+      <div id="wifi"></div>
+      <div class="err" data-err="wifi"></div>
+      <p class="hint">Up to two networks. Leave the SSID empty to skip one.</p>
+    </section>
+
+    <details class="panel" id="adv">
+      <summary>Advanced: radio</summary>
+      <div class="banner warn">These must be identical on every node and gateway, or devices stop hearing each other.</div>
+      <label>Frequency (MHz)
+        <input id="freq" type="number" inputmode="decimal" step="0.001">
+      </label>
+      <div class="err" data-err="freq"></div>
+      <label>Spreading factor (7-12)
+        <input id="sf" type="number" inputmode="numeric" min="7" max="12">
+      </label>
+      <div class="err" data-err="sf"></div>
+      <label>Bandwidth
+        <select id="bw"></select>
+      </label>
+      <label>Coding rate
+        <select id="cr"><option value="5">4/5</option><option value="6">4/6</option><option value="7">4/7</option><option value="8">4/8</option></select>
+      </label>
+      <label>Sync word (0-255)
+        <input id="sync" type="number" inputmode="numeric" min="0" max="255">
+      </label>
+      <div class="err" data-err="sync"></div>
+      <label>TX power (2-20 dBm)
+        <input id="txp" type="number" inputmode="numeric" min="2" max="20">
+      </label>
+      <div class="err" data-err="txp"></div>
+    </details>
+
+    <div id="result" class="banner" hidden role="status"></div>
+    <div style="margin-top:14px"><button id="save" class="primary" type="submit">Save to device</button></div>
+  </form>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

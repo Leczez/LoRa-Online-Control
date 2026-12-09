@@ -863,4 +863,15 @@ mod tests {
         assert_eq!(Frame::parse("CACK notanumber"), None);
         assert_eq!(Frame::parse("CACK"), None);
     }
+
+    #[test]
+    fn core_encodings_match_server() {
+        // The gateways send these instead of the server: same bytes on air.
+        use crate::sportident::{CardReadout, ControlPunch};
+        let punch = CardReadout { card_id: 1234, punches: vec![ControlPunch { station: 31, time_s: 36000 }] }.to_payload(10, 1);
+        assert_eq!(loc_gateway_core::frames::punch_ack(&punch), Some(encode_punch_ack(10, 1234)));
+        assert_eq!(loc_gateway_core::frames::classify(&punch), loc_gateway_core::frames::Incoming::Punch { origin: 10, dest: 1 });
+        assert_eq!(loc_gateway_core::frames::config_ack(10), Frame::ConfigAck { target: 10 }.encode());
+        assert_eq!(loc_gateway_core::frames::beacon(1_765_219_445, 4), encode_beacon(1_765_219_445, 4));
+    }
 }

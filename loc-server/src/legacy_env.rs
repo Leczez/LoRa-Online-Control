@@ -10,19 +10,10 @@
 /// the 0.4.x database paths (paths inside the old containers; the import
 /// reads the mounted volumes, LOC_ROC_IMPORT_DB/LOC_LORA_IMPORT_DB).
 pub const LEGACY_NAMES: &[(&str, &[&str])] = &[
-    ("LOC_RESET_PIN", &["LORA_RESET_PIN"]),
-    ("LOC_DIO0_PIN", &["LORA_DIO0_PIN"]),
-    ("LOC_SF", &["LORA_SF"]),
-    ("LOC_BW_HZ", &["LORA_BW_HZ"]),
-    ("LOC_CR", &["LORA_CR"]),
-    ("LOC_SYNC_WORD", &["LORA_SYNC_WORD"]),
-    ("LOC_FREQ", &["LORA_FREQ"]),
     ("LOC_ADDR", &["LORA_ADDR"]),
-    ("LOC_POWER", &["LORA_POWER"]),
     ("LOC_HEARTBEAT_INTERVAL", &["LORA_HEARTBEAT_INTERVAL"]),
     ("LOC_EXPECTED_NODES", &["LORA_EXPECTED_NODES"]),
     ("LOC_TEST_CARD_ID", &["LORA_TEST_CARD_ID"]),
-    ("LOC_BEACON_INTERVAL", &["LORA_BEACON_INTERVAL"]),
     ("LOC_FIRMWARE_DIR", &["LORA_FIRMWARE_DIR"]),
     // roc-server's ID is the one MeOS was using.
     ("LOC_COMPETITION_ID", &["ROC_SERVER_COMPETITION_ID", "LORA_COMPETITION_ID"]),
@@ -75,14 +66,14 @@ mod tests {
 
     #[test]
     fn old_name_used_when_new_unset() {
-        let (set, used) = run(&[("LORA_SF", "11")]);
-        assert_eq!(set, vec![("LOC_SF".to_string(), "11".to_string())]);
-        assert_eq!(used, vec!["LORA_SF".to_string()]);
+        let (set, used) = run(&[("LORA_EXPECTED_NODES", "10,11")]);
+        assert_eq!(set, vec![("LOC_EXPECTED_NODES".to_string(), "10,11".to_string())]);
+        assert_eq!(used, vec!["LORA_EXPECTED_NODES".to_string()]);
     }
 
     #[test]
     fn new_name_wins_over_old() {
-        let (set, used) = run(&[("LORA_SF", "11"), ("LOC_SF", "12")]);
+        let (set, used) = run(&[("LORA_EXPECTED_NODES", "1"), ("LOC_EXPECTED_NODES", "2")]);
         assert!(set.is_empty() && used.is_empty());
     }
 
@@ -110,6 +101,10 @@ mod tests {
     fn removed_settings_are_not_mapped() {
         // The 0.4.x database paths were paths inside the old containers
         // (roc-server's /data/punches.db): the import uses the mounts instead.
+        // The radio settings moved to the Pi gateway in 0.6.0 (deploy.py
+        // moves them there); the server has no radio.
+        let (set, used) = run(&[("LORA_SF", "11"), ("LORA_RESET_PIN", "25"), ("LORA_POWER", "10")]);
+        assert!(set.is_empty() && used.is_empty(), "{set:?}");
         let (set, used) = run(&[("LORA_PUSH_TO", "http://x"), ("LORA_RELAY", "true"), ("DASHBOARD_LORA_URL", "http://y"),
             ("ROC_SERVER_DB", "/data/punches.db"), ("LORA_PUNCH_DB", "/x.db")]);
         assert!(set.is_empty() && used.is_empty());

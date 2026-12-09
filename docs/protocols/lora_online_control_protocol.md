@@ -158,16 +158,17 @@ transmitted. Delivery over the radio link itself works as **stop-and-wait**:
 
 Since 0.5.0 one program, `loc-server` (one container,
 `compose/loc-server.yml`), does what lora-server, roc-server and
-the competition monitor (`dashboard`) did as three: it runs the radio, stores
-every punch where MeOS reads it, and serves the pages. Design:
+the competition monitor (`dashboard`) did as three: it stores every punch
+where MeOS reads it and serves the pages. Since 0.6.0 it has no radio of
+its own: LoRa reaches it through gateways (next section), so it runs on any
+machine. Design:
 `docs/superpowers/specs/2026-12-09-merge-into-lora-online-control-design.md`.
 It is a base station only — no field-node or relay role (see "Relay Nodes").
 
-**Punches.** A punch from a node, from an SI reader on the base, or a test
-punch is stored in the one SQLite database (`LOC_DB`, default
-`/var/lib/loc-server/loc.db`) under the current competition ID,
-and only then is the node acked — without the ack the node keeps the punch
-and resends it. There is no push queue any more, and no duplicate
+**Punches.** A punch relayed by a gateway, or a test punch, is stored in the
+one SQLite database (`LOC_DB`, default `/var/lib/loc-server/loc.db`) under
+the current competition ID, and only then confirmed to its gateway — which
+had already acked the node (see "LoRa Gateways"). There is no push queue any more, and no duplicate
 filtering (a punch resent after a lost ack reaches MeOS twice, as before).
 
 ### Web server
@@ -298,6 +299,106 @@ Nodes already in the field fetch firmware updates from `:8082`, which stays
 served; new node builds use `:8080`. Turn `LOC_LEGACY_LISTEN` off only once
 every node runs 0.5.x firmware. The pages move from :8082 (lora-server) and
 :8090 (monitor) to :8080.
+
+## LoRa Gateways
+
+Design: `docs/superpowers/specs/2026-12-09-esp32-lora-gateway-design.md`.
+Since 0.6.0 the server hears LoRa only through **gateways**: an ESP32
+device in the `gateway` role (same firmware as the nodes) or `loc-gateway`,
+a Raspberry Pi with its wired RFM96. Both run the same logic
+(`loc-gateway-core`).
+
+**Address.** A gateway has a LoRa address, default **1** — what deployed
+nodes already send to (`dest`). In 0.6.0 run **one gateway per address**
+(the Pi or an ESP32, not both: both would ack and relay the same frames);
+several gateways at once come later.
+
+**What a gateway does on air.** A PUNCH addressed to it is put in its
+queue (in PSRAM on the ESP32, up to 2000 punches, **lost if the gateway
+loses power before the server confirms them**; one SQLite row per punch on
+the Pi, which survives a power cut), then
+**acked by the gateway** (PACK) — a resend after a lost ack is acked again
+and kept once. When its queue is full it doesn't ack (the node keeps the
+punch and resends). A node's boot report `VERSION` is answered with `CACK`
+by the gateway itself (it skips the nodes' 30 s radio-settings check). It
+sends the beacon (next-but-one section) and transmits what the server asks.
+Everything else it hears (heartbeats, replies, other punches) is relayed.
+
+**Sync** (`loc_gateway_core::sync`): once a second the gateway sends
+`POST /gateway/sync` to the server (header `X-Gateway-Key` = the server's
+`LOC_GATEWAY_KEY`; 401 otherwise), JSON:
+
+- request: `gateway` (its address), `version`, `battery_pct`, `punches`
+  (unconfirmed, oldest first: `seq`, `src`, `rssi`, `age_ms`, `hex` of the
+  frame), `frames` (the rest: `src`, `rssi`, `age_ms`, `hex`), `last_command`;
+- reply: `stored` (punch seqs the server has stored — the gateway deletes
+  them), `commands` (`id`, `dest`, `hex`: transmit in order, once),
+  `gateway` (`{"cmd":"update","force":…}`, `{"cmd":"reboot"}`,
+  `{"cmd":"tx_power","dbm":…}`), `unix_ms`, `utc_offset_s` (beacon time
+  zone, and its clock when the gateway has none).
+  `epoch` identifies the server start (the gateway sends back the last one
+  it saw): command ids restart at 1 after a server restart, so a new epoch
+  makes the gateway forget its old `last_command`; a gateway that has just
+  started (no epoch yet) begins after `latest_command` instead of repeating
+  the last minute's commands. Both fields are optional on the wire.
+
+The server feeds relayed frames through the same handling its radio used
+to, so node health, replies and the Monitor work as before; it waits up to
+0.5 s for a sync's punches to be stored so the reply confirms them. A seq
+it already stored is confirmed again without storing it twice; an
+unreadable punch is confirmed and dropped (logged). The server sends no
+PACK/CACK on air; its commands go to every gateway synced in the last 30 s.
+While the server is unreachable a gateway keeps punches (never dropped; an ESP32 loses them only if it loses power) and
+other frames (bounded: 200 / 10 min), and backs off (1, 5, 10, 30 s) since a
+failed sync blocks its radio loop for its timeout.
+
+**On the server's pages**: a card per gateway (last sync, battery, punches
+waiting, version) with Update (ESP32: installs the published image over its
+Wi-Fi; the Pi is updated by deploy.py) and Restart (`POST /gatewayupdate`,
+`/gatewayreboot`, form `id`); `gateways` in `/status.json`; the Monitor
+warns when a gateway hasn't synced for 30 s (alarm at 120 s) and alarms
+"No LoRa gateway connected". `/setbasepower` sets the gateways' TX power.
+
+**Pi gateway** (`loc-gateway`, container `compose/loc-gateway.yml`):
+settings in `/etc/loc-gateway/env` — `LOC_GW_ADDR` (1),
+`LOC_GW_SERVER_URL` (`http://127.0.0.1:8080`), `LOC_GW_KEY`, and the radio:
+`LOC_GW_RESET_PIN`, `LOC_GW_DIO0_PIN`, `LOC_GW_FREQ`, `LOC_GW_SF`,
+`LOC_GW_BW_HZ`, `LOC_GW_CR`, `LOC_GW_SYNC_WORD`, `LOC_GW_POWER`,
+`LOC_GW_BEACON_INTERVAL`, `LOC_GW_QUEUE_CAPACITY`. Clock from the Pi's NTP.
+
+**ESP32 gateway**: set up over Bluetooth (below); keeps Wi-Fi up (its two
+networks), syncs with `local_url` + `gateway_key` or `vps_url` + `vps_key`
+(the VPS relay comes later), clock from SNTP (the server's until then).
+OLED: `GW 1`, battery, `WiFi ok`, `Srv ok`, `Queue 3`.
+
+### Bluetooth setup
+
+Every ESP32 device, node or gateway, opens Bluetooth LE for **120 s after
+every start**, while working normally, advertising `LOC <role> <number>`;
+no PIN; the OLED counts down (`BT setup 1:45`). Service
+`6e1a0001-5d2b-4c8e-9b3a-7f4e2c1d0a00`: characteristic `…0a01` — read the
+settings JSON (secrets as `•••`, plus `version`), write new settings as
+JSON in chunks of ≤ 180 bytes then `{"save":true}`; characteristic `…0a02`
+notifies `ok` (saved, the device restarts) or a JSON array of errors.
+Settings: `role` (node|gateway), `addr`, `dest`, `server_mode`
+(local|vps), `local_url`, `vps_url`, `vps_key`, `gateway_key`, `wifi` (≤ 2
+networks), `radio` (`freq_hz`, `sf`, `bw_hz`, `cr`, `sync_word`,
+`tx_power_dbm`). The page: `setup-page/` (Chrome on Android, served over
+HTTPS); how-to: `docs/devices/esp32-s3/setup-and-gateway.md`. Replaces the
+Wi-Fi setup portal.
+
+### Upgrading to 0.6.0
+
+`scripts/deploy.py all lora-base-station` deploys the server and the Pi
+gateway together: the radio settings in `/etc/loc-server/env` move to
+`/etc/loc-gateway/env` (`LOC_SF` → `LOC_GW_SF`, … — shown in the diff), a
+shared gateway key is generated into both, the server container loses its
+device access and the gateway's gets it. Nodes in the field need nothing:
+the gateway uses address 1 and speaks the same LoRa protocol. Removed from
+the server: its radio, SI reader and beacon, the radio settings
+(`LOC_RESET_PIN`, `LOC_DIO0_PIN`, `LOC_SF`, `LOC_BW_HZ`, `LOC_CR`,
+`LOC_SYNC_WORD`, `LOC_FREQ`, `LOC_POWER`, `LOC_BEACON_INTERVAL`) and
+lora-tui's direct-hardware mode.
 
 ## Heartbeats
 
@@ -515,8 +616,9 @@ image, and erases the spare slot before it starts the download.
 
 ## Base Station Beacon
 
-loc-server broadcasts a binary beacon `[0x04][unix_s: u32][utc_offset: i8
-in 15-minute units]` (see "Wire Format") every `LOC_BEACON_INTERVAL` seconds
+Each gateway broadcasts a binary beacon `[0x04][unix_s: u32][utc_offset: i8
+in 15-minute units]` (see "Wire Format") every 60 s (`LOC_GW_BEACON_INTERVAL`
+on the Pi), in the server's time zone (from the sync), once it has synced
 (default 60, 0 = off; 0.99 s on air at SF12 — the same as the text `BEACON
 <origin>` it replaced — under 2 % of the base's airtime). It carries the
 base's clock and time zone: nodes set their own clock from it (plus its time
