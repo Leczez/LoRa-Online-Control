@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use loc_gateway::gateway::{Gateway, GatewayConfig, SyncClient};
+use loc_gateway_core::gateway::{Gateway, GatewayConfig, SyncClient};
 use loc_gateway::radio::RadioSettings;
 use loc_gateway::store::SqliteStore;
 use loc_gateway_core::sync::{SyncReply, SyncRequest};
@@ -117,7 +117,11 @@ fn main() -> anyhow::Result<()> {
     let mut last_check = Instant::now();
     loop {
         let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let out = gateway.tick(start.elapsed().as_millis() as u64, unix_ms, radio.as_mut(), &mut client);
+        // The Pi's clock is NTP-synced.
+        let out = gateway.tick(start.elapsed().as_millis() as u64, Some(unix_ms), radio.as_mut(), &mut client);
+        if out.update.is_some() {
+            log::warn!("update requested: the Pi gateway is updated with scripts/deploy.py");
+        }
         if out.reboot {
             log::warn!("restart requested by the server");
             std::process::exit(0);

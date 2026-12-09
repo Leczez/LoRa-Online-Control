@@ -5,5 +5,6 @@
 //! See docs/superpowers/specs/2026-12-09-esp32-lora-gateway-design.md.
 
 pub mod frames;
+pub mod gateway;
 pub mod queue;
 pub mod sync;

@@ -1,9 +1,10 @@
-//! The gateway's loop, one `tick` at a time — hardware-free, so the tests
-//! drive it with a fake radio, server and clock.
+//! The gateway's loop, one `tick` at a time — the same for the Pi
+//! (loc-gateway) and the ESP32 (esp32-node's gateway role). Hardware-free,
+//! so the tests drive it with a fake radio, server and clock.
 
-use loc_gateway_core::frames::{beacon, classify, config_ack, punch_ack, FrameBuffer, Incoming};
-use loc_gateway_core::queue::{PunchQueue, Push, QueueStore};
-use loc_gateway_core::sync::{from_hex, GatewayCommand, RelayedFrame, SyncReply, SyncRequest};
+use crate::frames::{beacon, classify, config_ack, punch_ack, FrameBuffer, Incoming};
+use crate::queue::{PunchQueue, Push, QueueStore};
+use crate::sync::{from_hex, GatewayCommand, RelayedFrame, SyncReply, SyncRequest};
 
 /// A frame heard: (sender, RSSI, payload).
 pub type Heard = (u16, Option<i16>, Vec<u8>);
@@ -36,9 +37,16 @@ pub struct GatewayConfig {
 /// What the caller must do after a tick.
 #[derive(Debug, Default)]
 pub struct TickOutcome {
-    /// The server asked for a restart (the container restarts the program).
+    /// The server asked for a restart.
     pub reboot: bool,
+    /// The server asked for a firmware update (`Some(force)`); the ESP32
+    /// gateway installs it, the Pi is updated by deploy.py.
+    pub update: Option<bool>,
 }
+
+/// After 1, 2, 3, 4+ failed syncs in a row, wait this long before the
+/// next: a failed sync blocks the radio loop for its timeout.
+const BACKOFF_MS: [u64; 4] = [1_000, 5_000, 10_000, 30_000];
 
 const SYNC_INTERVAL_MS: u64 = 1_000;
 /// Punches per sync (the rest go in the next ones).
@@ -58,6 +66,11 @@ pub struct Gateway<S: QueueStore> {
     last_beacon_ms: Option<u64>,
     /// The server's UTC offset (the beacon's time zone), once synced.
     utc_offset_s: Option<i32>,
+    /// The server's clock at a local time: the beacon's time when the
+    /// gateway has no clock of its own (ESP32 without NTP yet).
+    server_clock: Option<(i64, u64)>,
+    failed_syncs: usize,
+    battery_pct: Option<u8>,
 }
 
 impl<S: QueueStore> Gateway<S> {
@@ -71,13 +84,32 @@ impl<S: QueueStore> Gateway<S> {
             last_sync_ms: None,
             last_beacon_ms: None,
             utc_offset_s: None,
+            server_clock: None,
+            failed_syncs: 0,
+            battery_pct: None,
         }
+    }
+
+    /// Reported to the server with every sync.
+    pub fn set_battery(&mut self, pct: Option<u8>) {
+        self.battery_pct = pct;
+    }
+
+    /// Punches waiting for the server (the ESP32's OLED shows it).
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the last sync succeeded.
+    pub fn connected(&self) -> bool {
+        self.failed_syncs == 0 && self.server_clock.is_some()
     }
 
     /// Handles what the radio heard, syncs once a second, transmits the
     /// server's commands and sends the beacon. `now_ms` is monotonic,
-    /// `unix_ms` the wall clock (NTP on the Pi).
-    pub fn tick(&mut self, now_ms: u64, unix_ms: i64, radio: &mut dyn GwRadio, client: &mut dyn SyncClient) -> TickOutcome {
+    /// `unix_ms` the wall clock when it's known (NTP), else the server's
+    /// clock from the last sync is used.
+    pub fn tick(&mut self, now_ms: u64, unix_ms: Option<i64>, radio: &mut dyn GwRadio, client: &mut dyn SyncClient) -> TickOutcome {
         let mut out = TickOutcome::default();
         loop {
             match radio.receive() {
@@ -89,10 +121,15 @@ impl<S: QueueStore> Gateway<S> {
                 }
             }
         }
-        if self.last_sync_ms.is_none_or(|t| now_ms.saturating_sub(t) >= SYNC_INTERVAL_MS) {
+        let wait = match self.failed_syncs {
+            0 => SYNC_INTERVAL_MS,
+            n => BACKOFF_MS[(n - 1).min(BACKOFF_MS.len() - 1)],
+        };
+        if self.last_sync_ms.is_none_or(|t| now_ms.saturating_sub(t) >= wait) {
             self.last_sync_ms = Some(now_ms);
             if let Some(reply) = self.sync(now_ms, client) {
                 self.utc_offset_s = Some(reply.utc_offset_s);
+                self.server_clock = Some((reply.unix_ms, now_ms));
                 for c in reply.commands {
                     if c.id <= self.last_command {
                         continue;
@@ -112,9 +149,7 @@ impl<S: QueueStore> Gateway<S> {
                             }
                         }
                         GatewayCommand::Reboot => out.reboot = true,
-                        GatewayCommand::Update { .. } => {
-                            log::warn!("update requested: the Pi gateway is updated with scripts/deploy.py");
-                        }
+                        GatewayCommand::Update { force } => out.update = Some(force),
                     }
                 }
             }
@@ -124,6 +159,9 @@ impl<S: QueueStore> Gateway<S> {
                 && self.last_beacon_ms.is_none_or(|t| now_ms.saturating_sub(t) >= self.cfg.beacon_interval_ms)
             {
                 self.last_beacon_ms = Some(now_ms);
+                let unix_ms = unix_ms
+                    .or(self.server_clock.map(|(server, at)| server + now_ms.saturating_sub(at) as i64))
+                    .unwrap_or(0);
                 let b = beacon((unix_ms / 1000).clamp(0, u32::MAX as i64) as u32, (offset / 900) as i8);
                 if let Err(e) = radio.send(0xFFFF, &b) {
                     log::warn!("beacon not sent: {e}");
@@ -165,18 +203,20 @@ impl<S: QueueStore> Gateway<S> {
         let req = SyncRequest {
             gateway: self.cfg.addr,
             version: self.cfg.version.clone(),
-            battery_pct: None,
+            battery_pct: self.battery_pct,
             punches: self.queue.pending(PUNCHES_PER_SYNC, now_ms),
             frames: self.unsent.clone(),
             last_command: self.last_command,
         };
         match client.sync(&req) {
             Ok(reply) => {
+                self.failed_syncs = 0;
                 self.unsent.clear();
                 self.queue.confirm(&reply.stored);
                 Some(reply)
             }
             Err(e) => {
+                self.failed_syncs += 1;
                 log::warn!("sync failed: {e} ({} punch(es) waiting)", self.queue.len());
                 None
             }
@@ -187,8 +227,8 @@ impl<S: QueueStore> Gateway<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loc_gateway_core::queue::MemStore;
-    use loc_gateway_core::sync::{to_hex, GatewayCommand, OutCommand, SyncReply, SyncRequest};
+    use crate::queue::MemStore;
+    use crate::sync::{to_hex, GatewayCommand, OutCommand, SyncReply, SyncRequest};
     use std::collections::VecDeque;
 
     const PUNCH: [u8; 15] = [1, 0, 10, 0, 1, 0, 0, 4, 210, 1, 31, 0, 0, 0x8c, 0xa0];
@@ -253,9 +293,9 @@ mod tests {
         let mut g = gw(store.clone(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer { down: true, ..Default::default() });
         radio.inbox.push_back((10, Some(-90), PUNCH.to_vec()));
-        g.tick(0, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
         assert_eq!(radio.sent, vec![(10, PACK.to_vec())]);
-        assert_eq!(loc_gateway_core::queue::PunchQueue::new(store, 10).len(), 1, "saved before the ack");
+        assert_eq!(crate::queue::PunchQueue::new(store, 10).len(), 1, "saved before the ack");
     }
 
     #[test]
@@ -263,7 +303,7 @@ mod tests {
         let mut g = gw(MemStore::default(), 0);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer { down: true, ..Default::default() });
         radio.inbox.push_back((10, None, PUNCH.to_vec()));
-        g.tick(0, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
         assert!(radio.sent.is_empty(), "no room: the node keeps it");
     }
 
@@ -274,7 +314,7 @@ mod tests {
         let mut other = PUNCH;
         other[4] = 2; // dest 2
         radio.inbox.push_back((10, None, other.to_vec()));
-        g.tick(0, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
         assert!(sent(&radio).is_empty());
         assert_eq!(server.requests[0].frames[0].hex, to_hex(&other));
         assert!(server.requests[0].punches.is_empty());
@@ -285,7 +325,7 @@ mod tests {
         let mut g = gw(MemStore::default(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
         radio.inbox.push_back((10, None, b"VERSION 10 0.5.0".to_vec()));
-        g.tick(0, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
         assert_eq!(radio.sent[0], (10, b"CACK 10".to_vec()));
         assert_eq!(server.requests[0].frames[0].hex, to_hex(b"VERSION 10 0.5.0"), "also relayed");
     }
@@ -296,9 +336,9 @@ mod tests {
         let mut g = gw(store.clone(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
         radio.inbox.push_back((10, None, PUNCH.to_vec()));
-        g.tick(0, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
         assert_eq!(server.requests[0].punches.len(), 1);
-        assert_eq!(loc_gateway_core::queue::PunchQueue::new(store, 10).len(), 0);
+        assert_eq!(crate::queue::PunchQueue::new(store, 10).len(), 0);
     }
 
     #[test]
@@ -308,14 +348,14 @@ mod tests {
         radio.inbox.push_back((10, None, PUNCH.to_vec()));
         radio.inbox.push_back((11, None, vec![3, 0, 0, 0, 0]));
         for t in 0..5 {
-            g.tick(t * 1000, 0, &mut radio, &mut server);
+            g.tick(t * 1000, Some(0), &mut radio, &mut server);
         }
         server.down = false;
-        g.tick(5000, 0, &mut radio, &mut server);
+        g.tick(6000, Some(0), &mut radio, &mut server);
         let last = server.requests.last().unwrap();
         assert_eq!(last.punches.len(), 1);
         assert_eq!(last.frames.len(), 1, "frames kept across failed syncs");
-        assert_eq!(server.requests.len(), 6, "one sync a second");
+        assert_eq!(server.requests.len(), 3, "0 s, 1 s, then 5 s later (backing off)");
     }
 
     #[test]
@@ -326,8 +366,8 @@ mod tests {
             OutCommand { id: 1, dest: 10, hex: to_hex(b"CFGQUERY 10") },
             OutCommand { id: 2, dest: 11, hex: to_hex(b"CFGQUERY 11") },
         ];
-        g.tick(0, 0, &mut radio, &mut server);
-        g.tick(1000, 0, &mut radio, &mut server);
+        g.tick(0, Some(0), &mut radio, &mut server);
+        g.tick(1000, Some(0), &mut radio, &mut server);
         assert_eq!(sent(&radio), vec![(10, b"CFGQUERY 10".to_vec()), (11, b"CFGQUERY 11".to_vec())]);
         assert_eq!(server.requests[1].last_command, 2);
     }
@@ -337,7 +377,7 @@ mod tests {
         let mut g = gw(MemStore::default(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
         server.gateway = vec![GatewayCommand::TxPower { dbm: 14 }, GatewayCommand::Reboot];
-        let out = g.tick(0, 0, &mut radio, &mut server);
+        let out = g.tick(0, Some(0), &mut radio, &mut server);
         assert_eq!(radio.power, Some(14));
         assert!(out.reboot);
     }
@@ -346,19 +386,59 @@ mod tests {
     fn beacon_uses_reply_offset() {
         let mut g = gw(MemStore::default(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
-        g.tick(0, 1_765_219_445_000, &mut radio, &mut server);
+        g.tick(0, Some(1_765_219_445_000), &mut radio, &mut server);
         assert_eq!(radio.sent, vec![(0xFFFF, vec![4, 0x69, 0x37, 0x1C, 0x75, 4])], "after the first sync: offset +1 h = 4 quarters");
-        g.tick(30_000, 1_765_219_475_000, &mut radio, &mut server);
+        g.tick(30_000, Some(1_765_219_475_000), &mut radio, &mut server);
         assert_eq!(radio.sent.len(), 1, "not before the interval");
-        g.tick(60_000, 1_765_219_505_000, &mut radio, &mut server);
+        g.tick(60_000, Some(1_765_219_505_000), &mut radio, &mut server);
         assert_eq!(radio.sent.len(), 2);
+    }
+
+    #[test]
+    fn backs_off_while_the_server_is_unreachable() {
+        let mut g = gw(MemStore::default(), 10);
+        let (mut radio, mut server) = (FakeRadio::default(), FakeServer { down: true, ..Default::default() });
+        for t in (0..=60_000).step_by(500) {
+            g.tick(t, None, &mut radio, &mut server);
+        }
+        // Tries at 0, 1, 6, 16, 46 s: each failed sync blocks the radio loop
+        // for its timeout, so a gateway mustn't spend its time on it.
+        assert_eq!(server.requests.len(), 5, "{}", server.requests.len());
+        server.down = false;
+        g.tick(76_000, None, &mut radio, &mut server);
+        g.tick(77_000, None, &mut radio, &mut server);
+        assert_eq!(server.requests.len(), 7, "back to once a second");
+    }
+
+    #[test]
+    fn beacon_falls_back_to_the_servers_clock() {
+        let mut g = gw(MemStore::default(), 10);
+        let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
+        g.tick(1_000, None, &mut radio, &mut server);
+        // The server said 1_765_219_445_000 at local 1_000 ms, then becomes
+        // unreachable: the beacon counts on from its clock.
+        server.down = true;
+        g.tick(61_000, None, &mut radio, &mut server);
+        assert_eq!(radio.sent.iter().filter(|(d, _)| *d == 0xFFFF).count(), 2);
+        assert_eq!(radio.sent.last().unwrap().1, vec![4, 0x69, 0x37, 0x1C, 0xB1, 4], "60 s later");
+    }
+
+    #[test]
+    fn battery_and_update() {
+        let mut g = gw(MemStore::default(), 10);
+        let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
+        g.set_battery(Some(77));
+        server.gateway = vec![GatewayCommand::Update { force: true }];
+        let out = g.tick(0, None, &mut radio, &mut server);
+        assert_eq!(server.requests[0].battery_pct, Some(77));
+        assert_eq!(out.update, Some(true));
     }
 
     #[test]
     fn no_beacon_before_the_first_sync() {
         let mut g = gw(MemStore::default(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer { down: true, ..Default::default() });
-        g.tick(0, 1_765_219_445_000, &mut radio, &mut server);
+        g.tick(0, Some(1_765_219_445_000), &mut radio, &mut server);
         assert!(radio.sent.is_empty(), "the time zone isn't known yet");
     }
 }

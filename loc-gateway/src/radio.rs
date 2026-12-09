@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use crate::gateway::{GwRadio, Heard};
+use loc_gateway_core::gateway::{GwRadio, Heard};
 
 pub struct RadioSettings {
     pub addr: u16,
@@ -45,7 +45,11 @@ pub fn config(s: &RadioSettings) -> Result<sx127x::Config> {
     })
 }
 
-impl<SPI, RESET, DELAY, DIO0> GwRadio for sx127x::Sx127xSpi<SPI, RESET, DELAY, DIO0>
+/// The driver as the gateway's radio (a wrapper: both the trait and the
+/// driver come from other crates).
+pub struct Sx<D>(pub D);
+
+impl<SPI, RESET, DELAY, DIO0> GwRadio for Sx<sx127x::Sx127xSpi<SPI, RESET, DELAY, DIO0>>
 where
     SPI: embedded_hal::spi::SpiDevice,
     RESET: embedded_hal::digital::OutputPin,
@@ -53,22 +57,22 @@ where
     DIO0: embedded_hal::digital::InputPin,
 {
     fn send(&mut self, dest: u16, payload: &[u8]) -> Result<(), String> {
-        sx127x::LoraRadio::send(self, dest, payload).map_err(|e| e.to_string())
+        sx127x::LoraRadio::send(&mut self.0, dest, payload).map_err(|e| e.to_string())
     }
     fn receive(&mut self) -> Result<Option<Heard>, String> {
-        sx127x::LoraRadio::receive(self)
+        sx127x::LoraRadio::receive(&mut self.0)
             .map(|p| p.map(|p| (p.src_addr, p.rssi, p.payload.to_vec())))
             .map_err(|e| e.to_string())
     }
     fn set_tx_power(&mut self, dbm: i8) -> Result<(), String> {
-        let config = sx127x::Config { tx_power_dbm: dbm, ..self.config().clone() };
-        sx127x::LoraRadio::configure(self, &config).map_err(|e| e.to_string())
+        let config = sx127x::Config { tx_power_dbm: dbm, ..self.0.config().clone() };
+        sx127x::LoraRadio::configure(&mut self.0, &config).map_err(|e| e.to_string())
     }
     fn check_and_recover(&mut self) -> Result<Option<String>, String> {
-        match self.verify_config().map_err(|e| e.to_string())? {
+        match self.0.verify_config().map_err(|e| e.to_string())? {
             None => Ok(None),
             Some(mismatch) => {
-                self.reconfigure().map_err(|e| format!("re-init after {mismatch} failed: {e}"))?;
+                self.0.reconfigure().map_err(|e| format!("re-init after {mismatch} failed: {e}"))?;
                 Ok(Some(mismatch.to_string()))
             }
         }
@@ -127,11 +131,11 @@ pub fn open(s: &RadioSettings) -> Result<Box<dyn GwRadio>> {
         let dio0 = pi::InPin(gpio.get(pin)?.into_input());
         let mut driver = sx127x::Sx127xSpi::new_with_dio0(spi, reset, StdDelay, dio0);
         sx127x::LoraRadio::configure(&mut driver, &config).map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Box::new(driver))
+        Ok(Box::new(Sx(driver)))
     } else {
         let mut driver = sx127x::Sx127xSpi::new(spi, reset, StdDelay);
         sx127x::LoraRadio::configure(&mut driver, &config).map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Box::new(driver))
+        Ok(Box::new(Sx(driver)))
     }
 }
 

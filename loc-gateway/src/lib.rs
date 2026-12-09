@@ -4,7 +4,6 @@
 //! commands and sends the beacon. Same behaviour as the ESP32 gateway; the
 //! shared logic is loc-gateway-core.
 
-pub mod gateway;
 pub mod radio;
 pub mod store;
 
