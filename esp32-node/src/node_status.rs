@@ -120,6 +120,32 @@ fn age(ms: u64) -> String {
 }
 
 /// The five OLED lines.
+/// What a gateway shows on the OLED.
+pub struct GatewayView {
+    pub addr: u16,
+    pub battery_pct: Option<u8>,
+    pub wifi: bool,
+    /// The last sync with the server succeeded.
+    pub server_ok: bool,
+    /// Punches waiting for the server.
+    pub queued: usize,
+    /// Seconds left of the Bluetooth setup window, while it's open.
+    pub bt_left_s: Option<u64>,
+}
+
+pub fn gateway_lines(v: &GatewayView) -> [String; 5] {
+    [
+        format!("GW {}", v.addr),
+        v.battery_pct.map_or("Batt --".to_string(), |p| format!("Batt {p}%")),
+        if v.wifi { "WiFi ok" } else { "WiFi --" }.to_string(),
+        if v.server_ok { "Srv ok" } else { "Srv --" }.to_string(),
+        match v.bt_left_s {
+            Some(s) => format!("BT setup {}:{:02}", s / 60, s % 60),
+            None => format!("Queue {}", v.queued),
+        },
+    ]
+}
+
 pub fn oled_lines(v: &StatusView) -> [String; 5] {
     let base = match v.base.last_heard {
         None => "Base not heard".to_string(),
@@ -216,6 +242,14 @@ mod tests {
         assert!(!b.reachable(180_001));
         b.heard(200_000, None);
         assert_eq!(b.rssi, Some(-85), "a frame without RSSI keeps the last reading");
+    }
+
+    #[test]
+    fn gateway_oled_lines() {
+        let v = GatewayView { addr: 1, battery_pct: Some(83), wifi: true, server_ok: true, queued: 3, bt_left_s: None };
+        assert_eq!(gateway_lines(&v), ["GW 1", "Batt 83%", "WiFi ok", "Srv ok", "Queue 3"].map(String::from));
+        let v = GatewayView { addr: 1, battery_pct: None, wifi: false, server_ok: false, queued: 0, bt_left_s: Some(105) };
+        assert_eq!(gateway_lines(&v), ["GW 1", "Batt --", "WiFi --", "Srv --", "BT setup 1:45"].map(String::from));
     }
 
     #[test]

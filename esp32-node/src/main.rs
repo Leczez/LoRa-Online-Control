@@ -77,6 +77,10 @@ mod persistent_log;
 mod protocol;
 mod psram;
 mod si_clock;
+mod gateway;
+mod net;
+mod nvs_queue;
+mod queue_blob;
 mod settings;
 mod settings_store;
 mod sportident;
@@ -403,8 +407,13 @@ fn main() -> anyhow::Result<()> {
 
     // Firmware updates over Wi-Fi (ota.rs). Not available in a
     // wifi-config-portal build, which has already used the modem above.
+    // A gateway keeps Wi-Fi up itself (gateway.rs), so it gets the modem.
     #[cfg(not(feature = "wifi-config-portal"))]
-    let updater = Some(ota::Updater::new(peripherals.modem, esp_idf_svc::eventloop::EspSystemEventLoop::take()?, VERSION));
+    let (updater, mut gateway_modem) = if settings.role == settings::Role::Gateway {
+        (None, Some(peripherals.modem))
+    } else {
+        (Some(ota::Updater::new(peripherals.modem, esp_idf_svc::eventloop::EspSystemEventLoop::take()?, VERSION)), None)
+    };
     #[cfg(feature = "wifi-config-portal")]
     let updater: Option<ota::Updater> = None;
     let (ota_tx, ota_rx) = mpsc::channel::<ota::OtaEvent>();
@@ -450,6 +459,26 @@ fn main() -> anyhow::Result<()> {
     // MISO/MOSI line — which would make every other radio.* result
     // meaningless regardless of DIO0 strategy or timeout tuning.
     board::radio_identify(&mut radio);
+
+    // The gateway role takes over from here (gateway.rs): no SI reader, no
+    // node loop.
+    #[cfg(not(feature = "wifi-config-portal"))]
+    if let Some(modem) = gateway_modem.take() {
+        gateway::run(
+            settings.clone(),
+            gateway::Hardware {
+                radio,
+                radio_config,
+                battery,
+                display,
+                modem,
+                sysloop: esp_idf_svc::eventloop::EspSystemEventLoop::take()?,
+                nvs: Arc::clone(&nvs),
+                boot: boot_instant,
+            },
+            VERSION,
+        );
+    }
 
     log::info!(
         "esp32-node up: addr={} dest={} freq={}Hz sf={} bw={}Hz cr=4/{} sync_word={:#04x}",
