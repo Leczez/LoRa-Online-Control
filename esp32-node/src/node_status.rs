@@ -92,6 +92,8 @@ pub struct StatusView {
     pub now_ms: u64,
     /// How far the SI master's clock is off (s), when measured.
     pub si_clock_offset_s: Option<i32>,
+    /// Seconds left of the Bluetooth setup window, while it's open.
+    pub bt_left_s: Option<u64>,
 }
 
 /// Same as si_clock::WARN_OFFSET_S (this file is host-tested on its own).
@@ -167,7 +169,10 @@ pub fn oled_lines(v: &StatusView) -> [String; 5] {
             (true, _) => "SI   connected".to_string(),
         },
         base,
-        v.base.rssi.map_or("Sig --".to_string(), |r| format!("Sig {r} dBm")),
+        match v.bt_left_s {
+            Some(s) => format!("BT setup {}:{:02}", s / 60, s % 60),
+            None => v.base.rssi.map_or("Sig --".to_string(), |r| format!("Sig {r} dBm")),
+        },
     ]
 }
 
@@ -176,7 +181,7 @@ mod tests {
     use super::*;
 
     fn view(battery_pct: Option<u8>, si: bool, base: BaseLink, now_ms: u64) -> StatusView {
-        StatusView { addr: 10, battery_pct, si_connected: si, base, now_ms, si_clock_offset_s: None }
+        StatusView { addr: 10, battery_pct, si_connected: si, base, now_ms, si_clock_offset_s: None, bt_left_s: None }
     }
 
     #[test]
@@ -242,6 +247,15 @@ mod tests {
         assert!(!b.reachable(180_001));
         b.heard(200_000, None);
         assert_eq!(b.rssi, Some(-85), "a frame without RSSI keeps the last reading");
+    }
+
+    #[test]
+    fn node_shows_the_bluetooth_window() {
+        let mut v = view(Some(83), true, BaseLink::default(), 0);
+        v.bt_left_s = Some(65);
+        assert_eq!(oled_lines(&v)[4], "BT setup 1:05");
+        v.bt_left_s = None;
+        assert_eq!(oled_lines(&v)[4], "Sig --");
     }
 
     #[test]

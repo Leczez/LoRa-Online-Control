@@ -2,9 +2,9 @@
 //! mode), persisted to NVS so they survive reboots. Defaults match
 //! lora-base-station's actual deployment (see esp32-node/src/main.rs).
 //!
-//! Live-changeable two ways: the Wi-Fi config portal (wifi_config.rs,
-//! disabled by default — see its own doc comment) for local/physical
-//! access, or a LoRa-triggered settings-mode session (see
+//! Live-changeable two ways: Bluetooth setup from a phone (ble_setup.rs,
+//! the first two minutes after a start) for local/physical access, or a
+//! LoRa-triggered settings-mode session (see
 //! `Setting::SettingsMode` in protocol.rs and main()'s Command dispatch)
 //! for remote access — the latter is what actually supersedes the portal
 //! as the default workflow. Both end the same way: a save to NVS here,
@@ -96,8 +96,7 @@ impl NodeConfig {
         }
     }
 
-    // Called from wifi_config.rs's /save handler (when that feature is
-    // enabled) and from main.rs's Command dispatch when a LoRa-triggered
+    // Called from settings_store.rs (Bluetooth setup) and from main.rs's Command dispatch when a LoRa-triggered
     // settings-mode session exits (see Setting::SettingsMode in
     // protocol.rs) — deliberately NOT called by the ack-based
     // config-verification revert in main.rs (see its own comment for why:

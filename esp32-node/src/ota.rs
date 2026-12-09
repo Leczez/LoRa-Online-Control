@@ -61,8 +61,6 @@ pub struct Updater {
 }
 
 impl Updater {
-    // Unused in a wifi-config-portal build (the portal has the modem).
-    #[cfg_attr(feature = "wifi-config-portal", allow(dead_code))]
     pub fn new(modem: Modem, sysloop: EspSystemEventLoop, running_version: &'static str) -> Self {
         Self { modem: Arc::new(Mutex::new(modem)), sysloop, running: Arc::new(AtomicBool::new(false)), running_version }
     }

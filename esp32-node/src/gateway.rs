@@ -58,7 +58,7 @@ pub struct Hardware {
 }
 
 pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
-    let Hardware { radio, radio_config, mut battery, mut display, modem, sysloop, nvs, boot: _ } = hw;
+    let Hardware { radio, radio_config, mut battery, mut display, modem, sysloop, nvs, boot } = hw;
     log::info!("gateway {} starting, server {:?}", settings.addr, settings.server_mode);
     let mut net = match net::Net::new(modem, sysloop, settings.wifi.clone()) {
         Ok(n) => n,
@@ -125,7 +125,7 @@ pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
                 wifi: net.connected(),
                 server_ok: gateway.connected(),
                 queued: gateway.queued(),
-                bt_left_s: None,
+                bt_left_s: crate::ble_setup::WINDOW.checked_sub(boot.elapsed()).map(|d| d.as_secs()),
             }));
         }
         std::thread::sleep(Duration::from_millis(10));
