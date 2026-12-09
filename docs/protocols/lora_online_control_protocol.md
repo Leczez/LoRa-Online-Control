@@ -314,7 +314,9 @@ nodes already send to (`dest`). In 0.6.0 run **one gateway per address**
 several gateways at once come later.
 
 **What a gateway does on air.** A PUNCH addressed to it is put in its
-persistent queue (NVS on the ESP32, capped at 200; SQLite on the Pi), then
+persistent queue (an append-only log in a 56 KB flash area on the ESP32,
+about 1000 punches, one record of 12 bytes plus the frame each, confirmed by clearing a
+flag so flash wears slowly; one SQLite row per punch on the Pi), then
 **acked by the gateway** (PACK) — a resend after a lost ack is acked again
 and kept once. When its queue is full it doesn't ack (the node keeps the
 punch and resends). A node's boot report `VERSION` is answered with `CACK`

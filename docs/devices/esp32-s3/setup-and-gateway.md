@@ -44,7 +44,7 @@ the Pi), the server's address and its gateway key (shown in
 `/etc/loc-server/env` as `LOC_GATEWAY_KEY` on the Pi), and the Wi-Fi it
 can use. It then:
 
-- acks its nodes' punches and keeps them (up to 200, across power cuts)
+- acks its nodes' punches and keeps them (about 1000, across power cuts)
   until the server has them;
 - syncs with the server once a second over Wi-Fi;
 - sends the beacon (nodes' clocks and "Base OK");
@@ -55,6 +55,17 @@ It appears on the server's Radio page as a gateway card (Update, Restart).
 **One gateway at a time** on address 1: stop the Pi gateway
 (`sudo podman stop loc-gateway`) before an ESP32 gateway takes over, or
 give one of them another number and point its nodes there.
+
+### Flashing a gateway the first time
+
+A gateway keeps its punch queue in its own flash area (`punchlog` in
+`esp32-node/partitions.csv`), one small record per punch. The partition
+table is only written when flashing over USB, never by a firmware update,
+so **every unit that becomes a gateway must be flashed over USB once** with
+this firmware, using the command in `ota-updates.md` (it passes
+`--partition-table partitions.csv`). A gateway without the area refuses to
+ack any punch (the nodes keep theirs) and logs "no punchlog partition".
+Settings and Wi-Fi survive the flash.
 
 ## Bench test
 

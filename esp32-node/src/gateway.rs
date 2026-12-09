@@ -74,11 +74,11 @@ pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
         ServerMode::Vps => (settings.vps_url.clone(), settings.vps_key.clone()),
     };
     let mut radio = BoardRadio { radio, config: radio_config, nvs: Arc::clone(&nvs) };
-    let store = crate::nvs_queue::NvsStore { nvs: Arc::clone(&nvs) };
+    let store = crate::flash_queue::PunchStore::open();
     let mut gateway = Gateway::new(
         GatewayConfig { addr: settings.addr, beacon_interval_ms: 60_000, version: version.into() },
         store,
-        crate::nvs_queue::CAPACITY,
+        crate::flash_queue::CAPACITY,
     );
     // The running image works (radio and Wi-Fi are up): keep it. Without
     // this the bootloader rolls an updated gateway back at its next reset,

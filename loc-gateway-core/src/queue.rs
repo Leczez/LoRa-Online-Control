@@ -1,6 +1,6 @@
-//! Punches a gateway has acked but the server hasn't stored yet. Saved on
-//! every change, so a power cut loses none; deleted only once the server
-//! confirms them.
+//! Punches a gateway has acked but the server hasn't stored yet. Each one is
+//! appended to the store before the node is acked, so a power cut loses
+//! none; they're dropped only once the server confirms them.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,34 +16,66 @@ pub struct StoredPunch {
     pub payload: Vec<u8>,
 }
 
-/// Everything the queue keeps across a restart.
+/// What the queue reads back from its store at start.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// The next seq to hand out: keeps increasing even after a restart with
     /// an empty queue, so the server never confuses an old seq with a new.
     pub next_seq: u64,
+    /// The unconfirmed punches, oldest first.
     pub punches: Vec<StoredPunch>,
     /// Payloads of the last confirmed punches, so a node's resend after a
     /// lost ack isn't queued again.
     pub recent: Vec<Vec<u8>>,
 }
 
-/// Where the queue lives: NVS on the ESP32, SQLite on the Pi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// No room without dropping an unconfirmed punch.
+    Full,
+    Failed(String),
+}
+
+/// Where the queue lives: an append-only log in flash on the ESP32
+/// (flashlog.rs), SQLite rows on the Pi. Records are appended and marked
+/// confirmed, never rewritten, so flash isn't worn by every punch.
 pub trait QueueStore {
     fn load(&mut self) -> Saved;
-    fn save(&mut self, saved: &Saved) -> Result<(), String>;
+    /// Durably adds an unconfirmed punch.
+    fn append(&mut self, punch: &StoredPunch) -> Result<(), StoreError>;
+    /// Marks these seqs confirmed: no longer unconfirmed, still remembered
+    /// (the last few feed `Saved::recent`).
+    fn confirm(&mut self, seqs: &[u64]) -> Result<(), StoreError>;
 }
 
 /// In-memory store (tests; shared between clones, like a file would be).
 #[derive(Debug, Clone, Default)]
-pub struct MemStore(std::sync::Arc<std::sync::Mutex<Saved>>);
+pub struct MemStore(std::sync::Arc<std::sync::Mutex<MemInner>>);
+
+#[derive(Debug, Default)]
+pub struct MemInner {
+    next_seq: u64,
+    punches: Vec<StoredPunch>,
+    done: Vec<Vec<u8>>,
+}
 
 impl QueueStore for MemStore {
     fn load(&mut self) -> Saved {
-        self.0.lock().unwrap().clone()
+        let m = self.0.lock().unwrap();
+        let recent = m.done.iter().rev().take(RECENT).rev().cloned().collect();
+        Saved { next_seq: m.next_seq, punches: m.punches.clone(), recent }
     }
-    fn save(&mut self, saved: &Saved) -> Result<(), String> {
-        *self.0.lock().unwrap() = saved.clone();
+    fn append(&mut self, p: &StoredPunch) -> Result<(), StoreError> {
+        let mut m = self.0.lock().unwrap();
+        m.next_seq = m.next_seq.max(p.seq + 1);
+        m.punches.push(p.clone());
+        Ok(())
+    }
+    fn confirm(&mut self, seqs: &[u64]) -> Result<(), StoreError> {
+        let mut m = self.0.lock().unwrap();
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut m.punches).into_iter().partition(|p| seqs.contains(&p.seq));
+        m.punches = keep;
+        m.done.extend(done.into_iter().map(|p| p.payload));
         Ok(())
     }
 }
@@ -92,13 +124,17 @@ impl<S: QueueStore> PunchQueue<S> {
             return Push::Full;
         }
         let seq = self.saved.next_seq;
-        let mut next = self.saved.clone();
-        next.next_seq += 1;
-        next.punches.push(StoredPunch { seq, src, rssi, at_ms: now_ms, payload: payload.to_vec() });
-        if self.store.save(&next).is_err() {
-            return Push::StoreError;
+        let punch = StoredPunch { seq, src, rssi, at_ms: now_ms, payload: payload.to_vec() };
+        match self.store.append(&punch) {
+            Ok(()) => {}
+            Err(StoreError::Full) => return Push::Full,
+            Err(StoreError::Failed(e)) => {
+                log::error!("punch not saved, so not acked: {e}");
+                return Push::StoreError;
+            }
         }
-        self.saved = next;
+        self.saved.next_seq += 1;
+        self.saved.punches.push(punch);
         Push::Queued(seq)
     }
 
@@ -114,19 +150,20 @@ impl<S: QueueStore> PunchQueue<S> {
 
     /// The server stored these: delete them (remembering their payloads).
     pub fn confirm(&mut self, seqs: &[u64]) {
-        let mut next = self.saved.clone();
-        let (done, keep): (Vec<_>, Vec<_>) = next.punches.into_iter().partition(|p| seqs.contains(&p.seq));
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.saved.punches).into_iter().partition(|p| seqs.contains(&p.seq));
+        self.saved.punches = keep;
         if done.is_empty() {
             return;
         }
-        next.punches = keep;
-        next.recent.extend(done.into_iter().map(|p| p.payload));
-        let excess = next.recent.len().saturating_sub(RECENT);
-        next.recent.drain(..excess);
-        // Kept in memory even if saving fails: the server has them, and a
-        // reload at worst sends them again (stored once by seq).
-        let _ = self.store.save(&next);
-        self.saved = next;
+        let done_seqs: Vec<u64> = done.iter().map(|p| p.seq).collect();
+        self.saved.recent.extend(done.into_iter().map(|p| p.payload));
+        let excess = self.saved.recent.len().saturating_sub(RECENT);
+        self.saved.recent.drain(..excess);
+        // Forgotten in memory even if the store fails: the server has them,
+        // and a reload at worst sends them again (stored once by seq).
+        if let Err(e) = self.store.confirm(&done_seqs) {
+            log::warn!("confirmed punches not marked in the store: {e:?}");
+        }
     }
 }
 
@@ -206,13 +243,35 @@ mod tests {
         assert_eq!(q.len(), 0);
     }
 
+    #[test]
+    fn a_store_without_room_means_full_not_an_error() {
+        let mut q = PunchQueue::new(NoRoomStore, 10);
+        assert_eq!(q.push(10, None, &[1, 1], 0), Push::Full);
+    }
+
     struct FailingStore;
     impl QueueStore for FailingStore {
         fn load(&mut self) -> Saved {
             Saved::default()
         }
-        fn save(&mut self, _: &Saved) -> Result<(), String> {
-            Err("disk full".into())
+        fn append(&mut self, _: &StoredPunch) -> Result<(), StoreError> {
+            Err(StoreError::Failed("disk full".into()))
+        }
+        fn confirm(&mut self, _: &[u64]) -> Result<(), StoreError> {
+            Err(StoreError::Failed("disk full".into()))
+        }
+    }
+
+    struct NoRoomStore;
+    impl QueueStore for NoRoomStore {
+        fn load(&mut self) -> Saved {
+            Saved::default()
+        }
+        fn append(&mut self, _: &StoredPunch) -> Result<(), StoreError> {
+            Err(StoreError::Full)
+        }
+        fn confirm(&mut self, _: &[u64]) -> Result<(), StoreError> {
+            Ok(())
         }
     }
 }
