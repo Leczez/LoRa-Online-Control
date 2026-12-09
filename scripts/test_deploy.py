@@ -526,6 +526,28 @@ def test_plan_envs_upgrades_a_04_host():
     assert server["LOC_GATEWAY_KEY"] == gw["LOC_GW_KEY"]
 
 
+@pytest.mark.parametrize("services", [["loc-server"], ["loc-gateway"]])
+def test_plan_envs_refuses_half_an_upgrade_of_a_05_host(services):
+    # Deploying only one of the two would lose the radio settings (server
+    # only) or leave the 0.5.x server holding the radio (gateway only).
+    with pytest.raises(deploy.DeployError, match="all"):
+        deploy.plan_envs(services, {"loc-server": SERVER_05, "loc-gateway": None}, {}, {}, {})
+
+
+@pytest.mark.parametrize("services", [["loc-server"], ["loc-gateway"]])
+def test_plan_envs_refuses_half_an_upgrade_of_a_04_host(services):
+    with pytest.raises(deploy.DeployError, match="all"):
+        deploy.plan_envs(services, {"loc-server": None, "loc-gateway": None},
+                         {"lora-server": OLD_LORA, "roc-server": OLD_ROC, "dashboard": OLD_DASH}, {}, {})
+
+
+def test_plan_envs_allows_single_targets_once_upgraded():
+    both = deploy.plan_envs(["loc-server", "loc-gateway"], {"loc-server": SERVER_05, "loc-gateway": None}, {}, {}, {})
+    existing = {"loc-server": both["loc-server"].new_text, "loc-gateway": both["loc-gateway"].new_text}
+    assert list(deploy.plan_envs(["loc-server"], existing, {}, {}, {})) == ["loc-server"]
+    assert list(deploy.plan_envs(["loc-gateway"], existing, {}, {}, {})) == ["loc-gateway"]
+
+
 def test_plan_envs_keeps_existing_and_applies_sets():
     server = deploy.update_env(deploy.LOC_ENV_TEMPLATE, {"LOC_COMPETITION_ID": "x", "LOC_GATEWAY_KEY": "kk"})
     gw = deploy.update_env(deploy.GW_ENV_TEMPLATE, {"LOC_GW_KEY": "kk"})

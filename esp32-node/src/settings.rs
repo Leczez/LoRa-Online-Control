@@ -67,12 +67,17 @@ impl Settings {
     pub fn to_json(&self, hide_secrets: bool) -> String {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if hide_secrets {
+            // An empty secret stays empty: shown as hidden it would look set.
             for key in ["vps_key", "gateway_key"] {
-                v[key] = HIDDEN.into();
+                if !v[key].as_str().unwrap_or_default().is_empty() {
+                    v[key] = HIDDEN.into();
+                }
             }
             if let Some(nets) = v["wifi"].as_array_mut() {
                 for n in nets {
-                    n["pass"] = HIDDEN.into();
+                    if !n["pass"].as_str().unwrap_or_default().is_empty() {
+                        n["pass"] = HIDDEN.into();
+                    }
                 }
             }
         }
@@ -85,6 +90,12 @@ impl Settings {
         let incoming: Value = serde_json::from_str(json).map_err(|e| vec![format!("not valid JSON: {e}")])?;
         let Value::Object(incoming) = incoming else { return Err(vec!["expected a JSON object".into()]) };
         let mut v = serde_json::to_value(self).map_err(|e| vec![e.to_string()])?;
+        // Becoming a gateway without a number of its own: gateways are number 1
+        // (what deployed nodes send to), not the node's 10.
+        if incoming.get("role").and_then(Value::as_str) == Some("gateway") && self.role != Role::Gateway && !incoming.contains_key("addr") {
+            v["addr"] = 1.into();
+        }
+        let mut errors = Vec::new();
         for (key, val) in incoming {
             match key.as_str() {
                 "vps_key" | "gateway_key" if val == HIDDEN => {}
@@ -100,9 +111,14 @@ impl Settings {
                 "wifi" => {
                     let mut nets = val;
                     if let Some(list) = nets.as_array_mut() {
-                        for (i, n) in list.iter_mut().enumerate() {
+                        for n in list.iter_mut() {
                             if n["pass"] == HIDDEN {
-                                n["pass"] = self.wifi.get(i).map(|w| w.pass.clone()).unwrap_or_default().into();
+                                // Kept by network name: the list may have been reordered.
+                                let ssid = n["ssid"].as_str().unwrap_or_default().to_string();
+                                match self.wifi.iter().find(|w| w.ssid == ssid) {
+                                    Some(old) => n["pass"] = old.pass.clone().into(),
+                                    None => errors.push(format!("no saved password for Wi-Fi \"{ssid}\": type it")),
+                                }
                             }
                         }
                     }
@@ -113,7 +129,7 @@ impl Settings {
             }
         }
         let next: Settings = serde_json::from_value(v).map_err(|e| vec![format!("bad value: {e}")])?;
-        let errors = next.validate();
+        errors.extend(next.validate());
         if errors.is_empty() {
             Ok(next)
         } else {
@@ -149,6 +165,21 @@ impl Settings {
         }
         if self.wifi.len() > 2 {
             e.push("at most 2 Wi-Fi networks".into());
+        }
+        if self.role == Role::Gateway {
+            match self.server_mode {
+                ServerMode::Local if self.gateway_key.is_empty() => e.push("a gateway needs the server's gateway key".into()),
+                ServerMode::Vps if self.vps_key.is_empty() => e.push("a gateway sending over the internet needs the internet server's key".into()),
+                _ => {}
+            }
+        }
+        for n in &self.wifi {
+            if n.ssid.len() > 32 {
+                e.push(format!("Wi-Fi name \"{}\" is longer than 32 bytes", n.ssid));
+            }
+            if n.pass.len() > 64 {
+                e.push(format!("the password of Wi-Fi \"{}\" is longer than 64 bytes", n.ssid));
+            }
         }
         for (name, url) in [("local server URL", &self.local_url), ("VPS URL", &self.vps_url)] {
             if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
@@ -231,6 +262,64 @@ mod tests {
     fn a_gateways_dest_is_not_checked() {
         let got = sample().apply_json(r#"{"role": "gateway", "addr": 1, "dest": 1}"#);
         assert!(got.is_ok(), "{got:?}");
+    }
+
+    #[test]
+    fn a_kept_wifi_password_follows_its_network_not_its_position() {
+        let mut s = sample();
+        s.wifi.push(WifiNet { ssid: "Cabin".into(), pass: "cabinpw".into() });
+        // Network 1 is cleared; "Cabin" moves up and keeps its hidden password.
+        let got = s.apply_json(r#"{"wifi": [{"ssid":"Cabin","pass":"•••"}]}"#).unwrap();
+        assert_eq!(got.wifi, vec![WifiNet { ssid: "Cabin".into(), pass: "cabinpw".into() }]);
+        // A hidden password for a network it never had can't be kept.
+        let errs = s.apply_json(r#"{"wifi": [{"ssid":"Other","pass":"•••"}]}"#).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("Other")), "{errs:?}");
+    }
+
+    #[test]
+    fn an_empty_secret_is_shown_empty_not_hidden() {
+        let mut s = sample();
+        s.gateway_key.clear();
+        s.vps_key.clear();
+        let v: serde_json::Value = serde_json::from_str(&s.to_json(true)).unwrap();
+        assert_eq!(v["gateway_key"], "", "so the setup page can tell it isn't set");
+        assert_eq!(v["vps_key"], "");
+        assert_eq!(v["wifi"][0]["pass"], HIDDEN);
+        s.wifi[0].pass.clear();
+        let v: serde_json::Value = serde_json::from_str(&s.to_json(true)).unwrap();
+        assert_eq!(v["wifi"][0]["pass"], "", "an open network");
+    }
+
+    #[test]
+    fn becoming_a_gateway_takes_number_1_unless_told_otherwise() {
+        let s = sample(); // a node, number 10
+        assert_eq!(s.apply_json(r#"{"role": "gateway"}"#).unwrap().addr, 1);
+        assert_eq!(s.apply_json(r#"{"role": "gateway", "addr": 5}"#).unwrap().addr, 5);
+        assert_eq!(s.apply_json(r#"{"addr": 11}"#).unwrap().addr, 11, "a node stays a node");
+        let mut g = sample();
+        g.role = Role::Gateway;
+        g.addr = 3;
+        assert_eq!(g.apply_json(r#"{"role": "gateway"}"#).unwrap().addr, 3, "already a gateway: unchanged");
+    }
+
+    #[test]
+    fn wifi_names_and_passwords_must_fit_the_radio() {
+        let s = sample();
+        let long_ssid = "x".repeat(33);
+        let long_pass = "y".repeat(65);
+        let errs = s.apply_json(&format!(r#"{{"wifi": [{{"ssid":"{long_ssid}","pass":"a"}}]}}"#)).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("32")), "{errs:?}");
+        let errs = s.apply_json(&format!(r#"{{"wifi": [{{"ssid":"ok","pass":"{long_pass}"}}]}}"#)).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("64")), "{errs:?}");
+    }
+
+    #[test]
+    fn a_gateway_needs_its_key() {
+        let errs = sample().apply_json(r#"{"role": "gateway", "gateway_key": ""}"#).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("gateway key")), "{errs:?}");
+        let errs = sample().apply_json(r#"{"role": "gateway", "server_mode": "vps", "vps_key": ""}"#).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("VPS key") || e.contains("internet")), "{errs:?}");
+        assert!(sample().apply_json(r#"{"gateway_key": ""}"#).is_ok(), "a node doesn't need one");
     }
 
     #[test]

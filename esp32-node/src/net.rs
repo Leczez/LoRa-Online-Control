@@ -1,7 +1,7 @@
 //! A gateway's network: Wi-Fi kept connected (the networks from its
 //! settings), internet time (SNTP), and the HTTP sync with the server.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use embedded_svc::http::client::Client;
 use embedded_svc::io::Write;
@@ -18,63 +18,83 @@ use crate::settings::WifiNet;
 /// A sync that takes longer is given up (the radio loop waits for it).
 const SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a connection attempt may take before the next network is tried.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Net {
     wifi: BlockingWifi<EspWifi<'static>>,
     nets: Vec<WifiNet>,
     sntp: Option<EspSntp<'static>>,
+    /// The network being joined (index into `nets`) and since when.
+    joining: Option<(usize, Instant)>,
+    /// The network last written to the Wi-Fi driver (it saves to flash).
+    configured: Option<usize>,
+    /// The network to try next.
+    next: usize,
 }
 
 impl Net {
     pub fn new(modem: Modem, sysloop: EspSystemEventLoop, nets: Vec<WifiNet>) -> anyhow::Result<Self> {
         let driver = EspWifi::new(modem, sysloop.clone(), None)?;
         let wifi = BlockingWifi::wrap(driver, sysloop)?;
-        Ok(Self { wifi, nets, sntp: None })
+        Ok(Self { wifi, nets, sntp: None, joining: None, configured: None, next: 0 })
     }
 
     pub fn connected(&self) -> bool {
         self.wifi.is_connected().unwrap_or(false)
     }
 
-    /// Joins the first network that answers when not connected; starts
-    /// internet time once. Each try is bounded by BlockingWifi's timeouts.
+    /// True when Wi-Fi is up and has an address. Never waits: when it isn't,
+    /// it starts (or checks on) joining the next network and returns false,
+    /// so the radio loop keeps listening while Wi-Fi comes back. Starts
+    /// internet time once connected.
     pub fn ensure_connected(&mut self) -> bool {
-        if self.connected() {
+        let up = self.connected() && self.wifi.wifi().sta_netif().is_up().unwrap_or(false);
+        if up {
+            if let Some((i, _)) = self.joining.take() {
+                log::info!("gateway: joined Wi-Fi {}", self.nets[i].ssid);
+            }
+            if self.sntp.is_none() {
+                self.sntp = EspSntp::new_default().map_err(|e| log::warn!("SNTP didn't start: {e:?}")).ok();
+            }
             return true;
         }
-        for n in self.nets.clone() {
+        if self.nets.is_empty() {
+            return false;
+        }
+        if let Some((i, since)) = self.joining {
+            if since.elapsed() < JOIN_TIMEOUT {
+                return false; // still joining
+            }
+            log::warn!("gateway: couldn't join Wi-Fi {} in {} s", self.nets[i].ssid, JOIN_TIMEOUT.as_secs());
+            let _ = self.wifi.wifi_mut().disconnect();
+        }
+        let i = self.next % self.nets.len();
+        self.next = i + 1;
+        if let Err(e) = self.start_joining(i) {
+            log::warn!("gateway: Wi-Fi {} didn't start: {e:?}", self.nets[i].ssid);
+        }
+        self.joining = Some((i, Instant::now()));
+        false
+    }
+
+    fn start_joining(&mut self, i: usize) -> Result<(), esp_idf_svc::sys::EspError> {
+        let n = &self.nets[i];
+        if self.configured != Some(i) {
             let config = Configuration::Client(ClientConfiguration {
-                ssid: match n.ssid.as_str().try_into() {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                },
-                password: match n.pass.as_str().try_into() {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                },
+                ssid: n.ssid.as_str().try_into().map_err(|_| esp_idf_svc::sys::EspError::from_infallible::<{ esp_idf_svc::sys::ESP_ERR_INVALID_ARG }>())?,
+                password: n.pass.as_str().try_into().map_err(|_| esp_idf_svc::sys::EspError::from_infallible::<{ esp_idf_svc::sys::ESP_ERR_INVALID_ARG }>())?,
                 auth_method: if n.pass.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
                 ..Default::default()
             });
-            let joined = self
-                .wifi
-                .set_configuration(&config)
-                .and_then(|_| if self.wifi.is_started()? { Ok(()) } else { self.wifi.start() })
-                .and_then(|_| self.wifi.connect())
-                .and_then(|_| self.wifi.wait_netif_up());
-            match joined {
-                Ok(()) => {
-                    log::info!("gateway: joined Wi-Fi {}", n.ssid);
-                    if self.sntp.is_none() {
-                        self.sntp = EspSntp::new_default().map_err(|e| log::warn!("SNTP didn't start: {e:?}")).ok();
-                    }
-                    return true;
-                }
-                Err(e) => {
-                    log::warn!("gateway: couldn't join Wi-Fi {}: {:?}", n.ssid, e);
-                    let _ = self.wifi.disconnect();
-                }
-            }
+            self.wifi.wifi_mut().set_configuration(&config)?;
+            self.configured = Some(i);
         }
-        false
+        let wifi = self.wifi.wifi_mut();
+        if !wifi.is_started()? {
+            wifi.start()?;
+        }
+        wifi.connect()
     }
 }
 

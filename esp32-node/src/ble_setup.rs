@@ -48,7 +48,11 @@ pub fn start(settings: Settings, nvs: Arc<Mutex<EspNvs<NvsDefault>>>, version: &
     }
     settings_ch.lock().set_value(json.as_bytes());
 
-    let assembler = Mutex::new(Assembler::default());
+    // A half-sent document must not survive a disconnect and be glued onto the
+    // next session's first write.
+    let assembler = Arc::new(Mutex::new(Assembler::default()));
+    let on_disconnect = Arc::clone(&assembler);
+    server.on_disconnect(move |_, _| *on_disconnect.lock().unwrap() = Assembler::default());
     let result = Arc::clone(&result_ch);
     settings_ch.lock().on_write(move |args| {
         let reply = match assembler.lock().unwrap().push(args.recv_data()) {

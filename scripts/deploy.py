@@ -469,6 +469,16 @@ def plan_envs(services: list[str], existing: dict[str, str | None], old_04: dict
     has none yet. Radio settings in a 0.5.x/0.4.x server file move to the
     gateway's; both files get the same gateway key."""
     server_text = existing.get("loc-server")
+    # A host from before 0.6.0 (a server env without a gateway key, or only the
+    # 0.4.x files) has its server holding the radio. Upgrading just one of the
+    # two would lose the radio settings (server only) or leave two processes
+    # on the radio (gateway only).
+    pre_06 = (server_text is not None and "LOC_GATEWAY_KEY" not in parse_env(server_text)) or (
+        server_text is None and any(v is not None for v in old_04.values()))
+    if pre_06 and not {"loc-server", "loc-gateway"} <= set(services):
+        raise DeployError(
+            "this host still runs the pre-0.6.0 server, which holds the radio: upgrade both services "
+            "together (deploy.py all <host>) so the radio settings move to the gateway")
     server_seed: dict[str, str] = {}
     gw_seed: dict[str, str] = {}
     if server_text is None and any(v is not None for v in old_04.values()):

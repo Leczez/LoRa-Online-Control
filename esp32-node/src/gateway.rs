@@ -80,6 +80,10 @@ pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
         store,
         crate::nvs_queue::CAPACITY,
     );
+    // The running image works (radio and Wi-Fi are up): keep it. Without
+    // this the bootloader rolls an updated gateway back at its next reset,
+    // and ESP-IDF refuses a second update while the first is unconfirmed.
+    crate::ota::mark_running_valid();
     let start = Instant::now();
     let (mut last_battery, mut last_display, mut last_check) = (Instant::now() - Duration::from_secs(60), Instant::now(), Instant::now());
     let mut battery_pct = None;
