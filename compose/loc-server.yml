@@ -23,7 +23,7 @@ services:
       labels:
         - "lora-online-control.fingerprint=${LOC_FP:-}"
     image: localhost/loc-server:latest
-    container_name: lora-online-control
+    container_name: loc-server
     # A tiny init as PID 1 that forwards signals: PID 1 gets no default
     # SIGTERM handling, so without it a stop waits out the timeout and then
     # SIGKILLs the server (possibly mid-write to its database).

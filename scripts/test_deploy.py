@@ -202,6 +202,15 @@ def test_compose_files_exist_and_old_ones_are_gone():
     assert set(deploy.OLD_CONTAINERS) == {"lora-server", "roc-server", "dashboard"}
 
 
+def test_compose_names_match_deploy():
+    # deploy.py inspects, removes and reads the journal of the container by NAME.
+    compose = (deploy.WORKSPACE_ROOT / "compose" / deploy.COMPOSE_FILE).read_text()
+    assert f"container_name: {deploy.NAME}\n" in compose
+    assert f"image: localhost/{deploy.NAME}:latest" in compose
+    assert f"\n  {deploy.NAME}:\n" in compose, "the service"
+    assert "\nname: lora-online-control\n" in compose, "the compose project keeps the project's name"
+
+
 def test_compose_mounts():
     compose = (deploy.WORKSPACE_ROOT / "compose" / "loc-server.yml").read_text()
     for mount in ("- /dev:/dev", "- /run/udev:/run/udev:ro",
