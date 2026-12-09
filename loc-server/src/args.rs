@@ -40,13 +40,13 @@ pub struct Args {
     /// The current competition's ID — mandatory. Punches are stored under
     /// it and MeOS only gets punches of the ID it asks with. Only the
     /// starting value: one saved from a page wins (settings.rs).
+    #[arg(long, env = "LOC_COMPETITION_ID")]
+    pub competition_id: String,
+
     /// The key every LoRa gateway sends with its sync (`X-Gateway-Key`).
     /// Mandatory: deploy.py generates it and gives the Pi gateway the same.
     #[arg(long, env = "LOC_GATEWAY_KEY", default_value = "")]
     pub gateway_key: String,
-
-    #[arg(long, env = "LOC_COMPETITION_ID")]
-    pub competition_id: String,
 
     /// Initial expected node addresses ("10,11,12") — only used until a
     /// list is saved from the web page, which then wins (see settings.rs).

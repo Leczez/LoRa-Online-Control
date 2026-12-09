@@ -597,6 +597,28 @@ pub fn spawn_servers(listen: String, legacy: Option<String>, ctx: WebContext) ->
     Ok(())
 }
 
+/// `POST /gateway/sync`: answers one gateway's sync.
+fn gateway_sync(mut request: tiny_http::Request, ctx: &WebContext) {
+    let key = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Gateway-Key"))
+        .map(|h| h.value.as_str().to_string())
+        .unwrap_or_default();
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    let response = match (&ctx.gateways, serde_json::from_str::<loc_gateway_core::sync::SyncRequest>(&body)) {
+        (None, _) => Response::from_string("no gateways").with_status_code(503),
+        (Some(_), Err(e)) if !key.is_empty() => Response::from_string(format!("bad sync: {e}")).with_status_code(400),
+        (Some(hub), Ok(req)) => match hub.sync(&key, req) {
+            Ok(reply) => json_response(serde_json::to_string(&reply).unwrap_or_default()),
+            Err(crate::gateways::SyncError::Unauthorized) => Response::from_string("wrong gateway key").with_status_code(401),
+        },
+        (Some(_), Err(_)) => Response::from_string("wrong gateway key").with_status_code(401),
+    };
+    let _ = request.respond(response);
+}
+
 fn run_listener(listen: String, server: Server, ctx: Arc<WebContext>) {
     let cmd_tx = ctx.cmd_tx.clone();
     let competition_id = Arc::clone(&ctx.competition_id);
@@ -609,30 +631,17 @@ fn run_listener(listen: String, server: Server, ctx: Arc<WebContext>) {
                 let url = request.url().to_string();
                 let path = url.split('?').next().unwrap_or("").to_string();
 
+                // A LoRa gateway's once-a-second sync (gateways.rs) can wait
+                // up to half a second for its punches to be stored: on its own
+                // thread, so it doesn't hold up MeOS's requests behind it.
+                if method == Method::Post && path == "/gateway/sync" {
+                    let ctx = Arc::clone(&ctx);
+                    std::thread::spawn(move || gateway_sync(request, &ctx));
+                    continue;
+                }
+
                 let response = match (&method, path.as_str()) {
                     (Method::Get, "/health") => Response::from_string("ok"),
-                    // A LoRa gateway's once-a-second sync (gateways.rs).
-                    (Method::Post, "/gateway/sync") => {
-                        let key = request
-                            .headers()
-                            .iter()
-                            .find(|h| h.field.equiv("X-Gateway-Key"))
-                            .map(|h| h.value.as_str().to_string())
-                            .unwrap_or_default();
-                        let mut body = String::new();
-                        let _ = request.as_reader().read_to_string(&mut body);
-                        match (&ctx.gateways, serde_json::from_str::<loc_gateway_core::sync::SyncRequest>(&body)) {
-                            (None, _) => Response::from_string("no gateways").with_status_code(503),
-                            (Some(_), Err(e)) if !key.is_empty() => Response::from_string(format!("bad sync: {e}")).with_status_code(400),
-                            (Some(hub), Ok(req)) => match hub.sync(&key, req) {
-                                Ok(reply) => json_response(serde_json::to_string(&reply).unwrap_or_default()),
-                                Err(crate::gateways::SyncError::Unauthorized) => {
-                                    Response::from_string("wrong gateway key").with_status_code(401)
-                                }
-                            },
-                            (Some(_), Err(_)) => Response::from_string("wrong gateway key").with_status_code(401),
-                        }
-                    }
                     // Update or restart a gateway (applied at its next sync).
                     (Method::Post, route @ ("/gatewayupdate" | "/gatewayreboot")) => {
                         let mut body = String::new();
@@ -1390,6 +1399,25 @@ mod tests {
         assert_eq!(v["gateways"][0]["id"], 1);
         assert_eq!(v["gateways"][0]["battery_pct"], 77);
         assert_eq!(v["radio_ready"], true, "a gateway synced");
+    }
+
+    #[test]
+    fn a_waiting_sync_doesnt_hold_up_meos() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(false)), cmd_tx);
+        ctx.gateways = Some(crate::gateways::GatewayHub::new("k".into()));
+        let base = serve(ctx);
+        // A sync with a punch nobody stores waits for it (up to 0.5 s)...
+        let body = serde_json::json!({"gateway": 1, "version": "x", "battery_pct": null, "last_command": 0, "frames": [],
+            "punches": [{"seq": 1, "src": 10, "rssi": null, "age_ms": 0, "hex": "01000a0001000004d2011f00008ca0"}]}).to_string();
+        let b2 = base.clone();
+        let t = std::thread::spawn(move || ureq::post(&format!("{b2}/gateway/sync")).set("X-Gateway-Key", "k").send_string(&body));
+        std::thread::sleep(Duration::from_millis(50));
+        // ...while other requests are answered at once.
+        let started = std::time::Instant::now();
+        ureq::get(&format!("{base}/health")).call().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+        t.join().unwrap().unwrap();
     }
 
     #[test]

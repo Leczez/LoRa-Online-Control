@@ -44,9 +44,18 @@ pub struct GatewayStatus {
 }
 
 enum PunchState {
-    /// Handed to the daemon at this time; stored once its PACK comes back.
-    InFlight { at: Instant, origin: u16, card: u32 },
-    Stored { at: Instant },
+    /// In the daemon's inbound queue (`taken` None) or taken by it at that
+    /// time; stored once its PACK comes back.
+    InFlight { at: Instant, taken: Option<Instant>, origin: u16, card: u32, bytes: Vec<u8> },
+    Stored { at: Instant, bytes: Vec<u8> },
+}
+
+impl PunchState {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            PunchState::InFlight { bytes, .. } | PunchState::Stored { bytes, .. } => bytes,
+        }
+    }
 }
 
 struct GatewayInfo {
@@ -58,10 +67,14 @@ struct GatewayInfo {
 
 #[derive(Default)]
 struct Inner {
-    inbound: VecDeque<ReceivedPacket>,
+    /// What the daemon reads next; a relayed punch carries its (gateway, seq).
+    inbound: VecDeque<(ReceivedPacket, Option<(u16, u64)>)>,
     punches: HashMap<(u16, u64), PunchState>,
     commands: VecDeque<(Instant, OutCommand)>,
     next_command: u64,
+    /// Identifies this server start: command ids count from 1 again after a
+    /// restart, so a gateway that sees a new epoch forgets the old ids.
+    epoch: u64,
     for_gateway: HashMap<u16, Vec<GatewayCommand>>,
     gateways: BTreeMap<u16, GatewayInfo>,
 }
@@ -91,7 +104,12 @@ impl GatewayHub {
     }
 
     pub fn with_retry(key: String, retry: Duration) -> Arc<Self> {
-        Arc::new(Self { key, retry, inner: Mutex::new(Inner { next_command: 1, ..Default::default() }), stored: Condvar::new() })
+        let epoch = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64).max(1);
+        Arc::new(Self { key, retry, inner: Mutex::new(Inner { next_command: 1, epoch, ..Default::default() }), stored: Condvar::new() })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().epoch
     }
 
     /// One `POST /gateway/sync`.
@@ -109,8 +127,17 @@ impl GatewayHub {
             last_sync: now,
         });
         for f in &req.frames {
-            if let Some(p) = from_hex(&f.hex).and_then(|b| packet(f.src, f.rssi, &b)) {
-                inner.inbound.push_back(p);
+            let Some(bytes) = from_hex(&f.hex) else { continue };
+            // A punch addressed to another gateway was overheard: that
+            // gateway acks it and brings it, so it would be stored twice.
+            if bytes.first() == Some(&0x01) && bytes.len() >= 5 {
+                let dest = u16::from_be_bytes([bytes[3], bytes[4]]);
+                if inner.gateways.contains_key(&dest) {
+                    continue;
+                }
+            }
+            if let Some(p) = packet(f.src, f.rssi, &bytes) {
+                inner.inbound.push_back((p, None));
             }
         }
         let mut waiting = Vec::new();
@@ -120,18 +147,25 @@ impl GatewayHub {
             let readable = from_hex(&p.hex).filter(|b| crate::sportident::CardReadout::parse_payload(b).is_some());
             let Some((bytes, (origin, card))) = readable.and_then(|b| punch_key(&b).map(|k| (b, k))) else {
                 log::warn!("gateway {gw}: unreadable punch #{} dropped: {}", p.seq, p.hex);
-                inner.punches.insert((gw, p.seq), PunchState::Stored { at: now });
+                inner.punches.insert((gw, p.seq), PunchState::Stored { at: now, bytes: Vec::new() });
                 continue;
             };
             let offer = match inner.punches.get(&(gw, p.seq)) {
+                // The same seq with another punch: the gateway's queue
+                // started over, or two gateways share an address. A new punch.
+                Some(state) if state.bytes() != bytes.as_slice() => {
+                    log::warn!("gateway {gw}: punch #{} isn't the one it had before: two gateways with the same number, or its queue was reset", p.seq);
+                    true
+                }
                 Some(PunchState::Stored { .. }) => false,
-                Some(PunchState::InFlight { at, .. }) => at.elapsed() >= self.retry,
+                // Still waiting in line, or taken but not stored yet.
+                Some(PunchState::InFlight { taken, .. }) => taken.is_some_and(|t| t.elapsed() >= self.retry),
                 None => true,
             };
             if offer {
                 if let Some(pkt) = packet(p.src, p.rssi, &bytes) {
-                    inner.inbound.push_back(pkt);
-                    inner.punches.insert((gw, p.seq), PunchState::InFlight { at: now, origin, card });
+                    inner.inbound.push_back((pkt, Some((gw, p.seq))));
+                    inner.punches.insert((gw, p.seq), PunchState::InFlight { at: now, taken: None, origin, card, bytes });
                 }
             }
             if matches!(inner.punches.get(&(gw, p.seq)), Some(PunchState::InFlight { .. })) {
@@ -154,11 +188,20 @@ impl GatewayHub {
             .map(|p| p.seq)
             .collect();
         inner.punches.retain(|_, s| match s {
-            PunchState::Stored { at } => at.elapsed() < STORED_TTL,
+            PunchState::Stored { at, .. } => at.elapsed() < STORED_TTL,
             PunchState::InFlight { at, .. } => at.elapsed() < STORED_TTL,
         });
         inner.commands.retain(|(at, _)| at.elapsed() < COMMAND_TTL);
-        let commands = inner.commands.iter().filter(|(_, c)| c.id > req.last_command).map(|(_, c)| c.clone()).collect();
+        let epoch = inner.epoch;
+        let latest_command = inner.next_command - 1;
+        let commands = match req.epoch {
+            Some(e) if e == epoch => inner.commands.iter().filter(|(_, c)| c.id > req.last_command).map(|(_, c)| c.clone()).collect(),
+            // Its ids are from an earlier server start: everything current is new to it.
+            Some(_) => inner.commands.iter().map(|(_, c)| c.clone()).collect(),
+            // A gateway that just started: it begins after `latest_command`,
+            // rather than repeating the last minute's commands.
+            None => Vec::new(),
+        };
         let gateway = inner.for_gateway.remove(&gw).unwrap_or_default();
         let local = chrono::Local::now();
         Ok(SyncReply {
@@ -167,6 +210,8 @@ impl GatewayHub {
             gateway,
             unix_ms: local.timestamp_millis(),
             utc_offset_s: local.offset().local_minus_utc(),
+            epoch,
+            latest_command,
         })
     }
 
@@ -219,8 +264,10 @@ impl crate::backend::Radio for GatewayRadio {
             let origin = u16::from_be_bytes([payload[1], payload[2]]);
             let card = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]);
             for s in inner.punches.values_mut() {
-                if matches!(s, PunchState::InFlight { origin: o, card: c, .. } if *o == origin && *c == card) {
-                    *s = PunchState::Stored { at: Instant::now() };
+                if let PunchState::InFlight { origin: o, card: c, bytes, .. } = s {
+                    if *o == origin && *c == card {
+                        *s = PunchState::Stored { at: Instant::now(), bytes: std::mem::take(bytes) };
+                    }
                 }
             }
             self.0.stored.notify_all();
@@ -236,7 +283,12 @@ impl crate::backend::Radio for GatewayRadio {
     }
 
     fn receive(&mut self) -> Result<Option<ReceivedPacket>> {
-        Ok(self.0.inner.lock().unwrap().inbound.pop_front())
+        let mut inner = self.0.inner.lock().unwrap();
+        let Some((packet, key)) = inner.inbound.pop_front() else { return Ok(None) };
+        if let Some(PunchState::InFlight { taken, .. }) = key.and_then(|k| inner.punches.get_mut(&k)) {
+            *taken = Some(Instant::now());
+        }
+        Ok(Some(packet))
     }
 
     fn set_tx_power(&mut self, dbm: i8) -> Result<()> {
@@ -261,7 +313,7 @@ mod tests {
     const PUNCH: [u8; 15] = [1, 0, 10, 0, 1, 0, 0, 4, 210, 1, 31, 0, 0, 0x8c, 0xa0];
 
     fn req(punches: Vec<QueuedPunch>, frames: Vec<RelayedFrame>, last_command: u64) -> SyncRequest {
-        SyncRequest { gateway: 1, version: "0.6.0".into(), battery_pct: Some(90), punches, frames, last_command }
+        SyncRequest { gateway: 1, version: "0.6.0".into(), battery_pct: Some(90), punches, frames, last_command, epoch: None }
     }
 
     fn punch(seq: u64) -> QueuedPunch {
@@ -344,6 +396,90 @@ mod tests {
     }
 
     #[test]
+    fn backlog_is_not_offered_twice() {
+        // 60 punches wait in the inbound queue longer than the retry time:
+        // they must not be handed to the daemon a second time (stored twice).
+        let hub = GatewayHub::with_retry(String::from("k"), std::time::Duration::from_millis(50));
+        let mut radio = GatewayRadio::new(Arc::clone(&hub));
+        let punches: Vec<QueuedPunch> = (1..=60).map(punch).collect();
+        hub.sync("k", req(punches.clone(), vec![], 0)).ok().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        hub.sync("k", req(punches, vec![], 0)).ok().unwrap();
+        let mut n = 0;
+        while radio.receive().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 60, "each queued punch handed over once");
+    }
+
+    #[test]
+    fn punch_for_another_gateway_is_not_relayed() {
+        let hub = GatewayHub::new("k".into());
+        let mut radio = GatewayRadio::new(Arc::clone(&hub));
+        let mut other = req(vec![], vec![], 0);
+        other.gateway = 2;
+        hub.sync("k", other).ok().unwrap();
+        // Gateway 1 overhears a punch addressed to gateway 2: gateway 2 brings it.
+        let mut for_two = PUNCH;
+        for_two[4] = 2;
+        hub.sync("k", req(vec![], vec![RelayedFrame { src: 10, rssi: None, age_ms: 0, hex: to_hex(&for_two) }], 0)).ok().unwrap();
+        assert!(radio.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn reused_seq_with_another_punch_is_not_confirmed_unstored() {
+        let hub = GatewayHub::new("k".into());
+        let mut radio = GatewayRadio::new(Arc::clone(&hub));
+        let h = Arc::clone(&hub);
+        let t = std::thread::spawn(move || h.sync("k", req(vec![punch(7)], vec![], 0)).ok().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        daemon_acks(&mut radio);
+        t.join().unwrap();
+        // Seq 7 again, but a different punch (a reset queue, a second gateway
+        // on the same address): it must reach the daemon, not be confirmed.
+        let mut other = PUNCH;
+        other[8] = 211; // card 1235
+        let p = QueuedPunch { seq: 7, src: 10, rssi: None, age_ms: 0, hex: to_hex(&other) };
+        let r = hub.sync("k", req(vec![p], vec![], 0)).ok().unwrap();
+        assert!(r.stored.is_empty());
+        assert_eq!(radio.receive().unwrap().unwrap().payload.to_vec(), other.to_vec());
+    }
+
+    #[test]
+    fn commands_survive_a_server_restart() {
+        // A gateway that saw command 500 from a previous server instance.
+        let hub = GatewayHub::new("k".into());
+        let mut radio = GatewayRadio::new(Arc::clone(&hub));
+        let mut r0 = req(vec![], vec![], 500);
+        r0.epoch = Some(1);
+        let first = hub.sync("k", r0).ok().unwrap();
+        assert_ne!(first.epoch, 1);
+        radio.send(10, b"CFGQUERY 10").unwrap();
+        let mut r1 = req(vec![], vec![], 500);
+        r1.epoch = Some(1);
+        let reply = hub.sync("k", r1).ok().unwrap();
+        assert_eq!(reply.commands.len(), 1, "a new server's commands reach a gateway that saw higher ids");
+    }
+
+    #[test]
+    fn a_fresh_gateway_doesnt_replay_old_commands() {
+        let hub = GatewayHub::new("k".into());
+        let mut radio = GatewayRadio::new(Arc::clone(&hub));
+        hub.sync("k", req(vec![], vec![], 0)).ok().unwrap();
+        radio.send(10, b"siclock").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let hub_epoch = hub.sync("k", req(vec![], vec![], 1)).ok().unwrap().epoch;
+        // The gateway restarts (last_command 0, no epoch) 10 s later: the
+        // command from before isn't sent again.
+        let mut fresh = req(vec![], vec![], 0);
+        fresh.epoch = None;
+        let r = hub.sync("k", fresh).ok().unwrap();
+        assert!(r.commands.is_empty());
+        assert_eq!(r.epoch, hub_epoch);
+        assert_eq!(r.latest_command, 1, "where it starts from");
+    }
+
+    #[test]
     fn frames_relayed_with_rssi() {
         let hub = GatewayHub::new("k".into());
         let mut radio = GatewayRadio::new(Arc::clone(&hub));
@@ -359,11 +495,15 @@ mod tests {
         hub.sync("k", req(vec![], vec![], 0)).ok().unwrap();
         radio.send(10, b"CFGQUERY 10").unwrap();
         radio.send(10, b"CACK 10").unwrap();
-        let r = hub.sync("k", req(vec![], vec![], 0)).ok().unwrap();
+        let mut current = req(vec![], vec![], 0);
+        current.epoch = Some(hub.epoch());
+        let r = hub.sync("k", current).ok().unwrap();
         assert_eq!(r.commands.len(), 1, "CACK isn't transmitted: {:?}", r.commands);
         assert_eq!((r.commands[0].dest, r.commands[0].hex.as_str()), (10, to_hex(b"CFGQUERY 10").as_str()));
         let id = r.commands[0].id;
-        let r = hub.sync("k", req(vec![], vec![], id)).ok().unwrap();
+        let mut after = req(vec![], vec![], id);
+        after.epoch = Some(hub.epoch());
+        let r = hub.sync("k", after).ok().unwrap();
         assert!(r.commands.is_empty(), "already transmitted");
     }
 

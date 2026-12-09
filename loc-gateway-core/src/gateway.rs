@@ -62,6 +62,8 @@ pub struct Gateway<S: QueueStore> {
     /// Drained from `frames` but not yet accepted by the server.
     unsent: Vec<RelayedFrame>,
     last_command: u64,
+    /// The server start `last_command` belongs to.
+    epoch: Option<u64>,
     last_sync_ms: Option<u64>,
     last_beacon_ms: Option<u64>,
     /// The server's UTC offset (the beacon's time zone), once synced.
@@ -81,6 +83,7 @@ impl<S: QueueStore> Gateway<S> {
             frames: FrameBuffer::new(MAX_FRAMES, MAX_FRAME_AGE_MS),
             unsent: Vec::new(),
             last_command: 0,
+            epoch: None,
             last_sync_ms: None,
             last_beacon_ms: None,
             utc_offset_s: None,
@@ -130,6 +133,12 @@ impl<S: QueueStore> Gateway<S> {
             if let Some(reply) = self.sync(now_ms, client) {
                 self.utc_offset_s = Some(reply.utc_offset_s);
                 self.server_clock = Some((reply.unix_ms, now_ms));
+                if self.epoch != Some(reply.epoch) {
+                    // First contact: start after what the server has already
+                    // sent. A new epoch is a restarted server: its ids start over.
+                    self.last_command = if self.epoch.is_none() { reply.latest_command } else { 0 };
+                    self.epoch = Some(reply.epoch);
+                }
                 for c in reply.commands {
                     if c.id <= self.last_command {
                         continue;
@@ -207,6 +216,7 @@ impl<S: QueueStore> Gateway<S> {
             punches: self.queue.pending(PUNCHES_PER_SYNC, now_ms),
             frames: self.unsent.clone(),
             last_command: self.last_command,
+            epoch: self.epoch,
         };
         match client.sync(&req) {
             Ok(reply) => {
@@ -258,6 +268,7 @@ mod tests {
     #[derive(Default)]
     struct FakeServer {
         down: bool,
+        epoch: u64,
         requests: Vec<SyncRequest>,
         commands: Vec<OutCommand>,
         gateway: Vec<GatewayCommand>,
@@ -270,10 +281,16 @@ mod tests {
             }
             Ok(SyncReply {
                 stored: req.punches.iter().map(|p| p.seq).collect(),
-                commands: self.commands.iter().filter(|c| c.id > req.last_command).cloned().collect(),
+                commands: match req.epoch {
+                    Some(e) if e == self.epoch.max(1) => self.commands.iter().filter(|c| c.id > req.last_command).cloned().collect(),
+                    Some(_) => self.commands.clone(),
+                    None => Vec::new(),
+                },
                 gateway: std::mem::take(&mut self.gateway),
                 unix_ms: 1_765_219_445_000,
                 utc_offset_s: 3600,
+                epoch: self.epoch.max(1),
+                latest_command: self.commands.iter().map(|c| c.id).max().unwrap_or(0),
             })
         }
     }
@@ -362,14 +379,15 @@ mod tests {
     fn commands_transmitted_in_order_once() {
         let mut g = gw(MemStore::default(), 10);
         let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
+        g.tick(0, Some(0), &mut radio, &mut server);
         server.commands = vec![
             OutCommand { id: 1, dest: 10, hex: to_hex(b"CFGQUERY 10") },
             OutCommand { id: 2, dest: 11, hex: to_hex(b"CFGQUERY 11") },
         ];
-        g.tick(0, Some(0), &mut radio, &mut server);
         g.tick(1000, Some(0), &mut radio, &mut server);
+        g.tick(2000, Some(0), &mut radio, &mut server);
         assert_eq!(sent(&radio), vec![(10, b"CFGQUERY 10".to_vec()), (11, b"CFGQUERY 11".to_vec())]);
-        assert_eq!(server.requests[1].last_command, 2);
+        assert_eq!(server.requests[2].last_command, 2);
     }
 
     #[test]
@@ -432,6 +450,24 @@ mod tests {
         let out = g.tick(0, None, &mut radio, &mut server);
         assert_eq!(server.requests[0].battery_pct, Some(77));
         assert_eq!(out.update, Some(true));
+    }
+
+    #[test]
+    fn a_new_server_epoch_resets_the_command_ids() {
+        let mut g = gw(MemStore::default(), 10);
+        let (mut radio, mut server) = (FakeRadio::default(), FakeServer::default());
+        server.commands = vec![OutCommand { id: 500, dest: 10, hex: to_hex(b"A") }];
+        g.tick(0, None, &mut radio, &mut server);
+        assert_eq!(server.requests[0].epoch, None, "a fresh gateway has seen no server yet");
+        assert!(sent(&radio).is_empty(), "a fresh gateway doesn't repeat commands from before it started");
+        // The server restarts: new epoch, ids from 1.
+        server.epoch = 2;
+        server.commands = vec![OutCommand { id: 1, dest: 10, hex: to_hex(b"B") }];
+        g.tick(1000, None, &mut radio, &mut server);
+        assert_eq!(server.requests[1].epoch, Some(1));
+        assert_eq!(sent(&radio), vec![(10, b"B".to_vec())]);
+        g.tick(2000, None, &mut radio, &mut server);
+        assert_eq!(sent(&radio).len(), 1, "and only once");
     }
 
     #[test]
