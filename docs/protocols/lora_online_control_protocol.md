@@ -334,6 +334,11 @@ Everything else it hears (heartbeats, replies, other punches) is relayed.
   `gateway` (`{"cmd":"update","force":…}`, `{"cmd":"reboot"}`,
   `{"cmd":"tx_power","dbm":…}`), `unix_ms`, `utc_offset_s` (beacon time
   zone, and its clock when the gateway has none).
+  `epoch` identifies the server start (the gateway sends back the last one
+  it saw): command ids restart at 1 after a server restart, so a new epoch
+  makes the gateway forget its old `last_command`; a gateway that has just
+  started (no epoch yet) begins after `latest_command` instead of repeating
+  the last minute's commands. Both fields are optional on the wire.
 
 The server feeds relayed frames through the same handling its radio used
 to, so node health, replies and the Monitor work as before; it waits up to
