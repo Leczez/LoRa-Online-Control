@@ -94,24 +94,48 @@ pub enum Push {
 
 const RECENT: usize = 64;
 
-/// Where the queue keeps its unconfirmed punches in memory. A plain `Vec`
-/// by default; the ESP32 gateway passes one allocated in PSRAM, so a backlog
-/// doesn't eat its scarce internal RAM.
+/// A punch in a `PunchList`, borrowed.
+#[derive(Debug, Clone, Copy)]
+pub struct PunchRef<'a> {
+    pub seq: u64,
+    pub src: u16,
+    pub rssi: Option<i16>,
+    pub at_ms: u64,
+    /// The frame as it came over the air.
+    pub payload: &'a [u8],
+}
+
+impl<'a> From<&'a StoredPunch> for PunchRef<'a> {
+    fn from(p: &'a StoredPunch) -> Self {
+        Self { seq: p.seq, src: p.src, rssi: p.rssi, at_ms: p.at_ms, payload: &p.payload }
+    }
+}
+
+/// Where the queue keeps its unconfirmed punches in memory, and in what
+/// form. A plain `Vec<StoredPunch>` by default; the ESP32 gateway keeps the
+/// entries and their frame bytes in PSRAM, so a backlog takes none of its
+/// scarce internal RAM.
 pub trait PunchList {
-    fn as_slice(&self) -> &[StoredPunch];
+    fn len(&self) -> usize;
+    /// The i-th punch, oldest first.
+    fn get(&self, i: usize) -> Option<PunchRef<'_>>;
     fn push(&mut self, punch: StoredPunch);
-    fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool);
+    /// Keeps the punches `keep` returns true for, in order.
+    fn retain(&mut self, keep: &mut dyn FnMut(&PunchRef<'_>) -> bool);
 }
 
 impl PunchList for Vec<StoredPunch> {
-    fn as_slice(&self) -> &[StoredPunch] {
-        self
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn get(&self, i: usize) -> Option<PunchRef<'_>> {
+        <[StoredPunch]>::get(self, i).map(PunchRef::from)
     }
     fn push(&mut self, punch: StoredPunch) {
         Vec::push(self, punch);
     }
-    fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool) {
-        Vec::retain(self, |p| keep(p));
+    fn retain(&mut self, keep: &mut dyn FnMut(&PunchRef<'_>) -> bool) {
+        Vec::retain(self, |p| keep(&PunchRef::from(p)));
     }
 }
 
@@ -148,18 +172,19 @@ impl<S: QueueStore, L: PunchList> PunchQueue<S, L> {
     }
 
     pub fn len(&self) -> usize {
-        self.punches.as_slice().len()
+        self.punches.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.punches.as_slice().is_empty()
+        self.punches.len() == 0
     }
 
     pub fn push(&mut self, src: u16, rssi: Option<i16>, payload: &[u8], now_ms: u64) -> Push {
-        if self.punches.as_slice().iter().any(|p| p.payload == payload) || self.recent.iter().any(|r| r == payload) {
+        let queued = (0..self.punches.len()).any(|i| self.punches.get(i).is_some_and(|p| p.payload == payload));
+        if queued || self.recent.iter().any(|r| r == payload) {
             return Push::Duplicate;
         }
-        if self.punches.as_slice().len() >= self.capacity {
+        if self.punches.len() >= self.capacity {
             return Push::Full;
         }
         let seq = self.next_seq;
@@ -179,22 +204,22 @@ impl<S: QueueStore, L: PunchList> PunchQueue<S, L> {
 
     /// The oldest `max` unconfirmed punches, for the next sync.
     pub fn pending(&self, max: usize, now_ms: u64) -> Vec<QueuedPunch> {
-        self.punches
-            .as_slice()
-            .iter()
-            .take(max)
-            .map(|p| QueuedPunch { seq: p.seq, src: p.src, rssi: p.rssi, age_ms: now_ms.saturating_sub(p.at_ms), hex: to_hex(&p.payload) })
+        (0..self.punches.len().min(max))
+            .filter_map(|i| self.punches.get(i))
+            .map(|p| QueuedPunch { seq: p.seq, src: p.src, rssi: p.rssi, age_ms: now_ms.saturating_sub(p.at_ms), hex: to_hex(p.payload) })
             .collect()
     }
 
     /// The server stored these: delete them (remembering their payloads).
     pub fn confirm(&mut self, seqs: &[u64]) {
-        let done: Vec<&StoredPunch> = self.punches.as_slice().iter().filter(|p| seqs.contains(&p.seq)).collect();
-        if done.is_empty() {
+        let mut done_seqs = Vec::new();
+        for p in (0..self.punches.len()).filter_map(|i| self.punches.get(i)).filter(|p| seqs.contains(&p.seq)) {
+            done_seqs.push(p.seq);
+            self.recent.push(p.payload.to_vec());
+        }
+        if done_seqs.is_empty() {
             return;
         }
-        let done_seqs: Vec<u64> = done.iter().map(|p| p.seq).collect();
-        self.recent.extend(done.into_iter().map(|p| p.payload.clone()));
         self.punches.retain(&mut |p| !done_seqs.contains(&p.seq));
         let excess = self.recent.len().saturating_sub(RECENT);
         self.recent.drain(..excess);
@@ -297,16 +322,19 @@ mod tests {
         retains: usize,
     }
     impl PunchList for SpyList {
-        fn as_slice(&self) -> &[StoredPunch] {
-            &self.inner
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn get(&self, i: usize) -> Option<PunchRef<'_>> {
+            self.inner.get(i).map(PunchRef::from)
         }
         fn push(&mut self, p: StoredPunch) {
             self.pushed += 1;
             self.inner.push(p);
         }
-        fn retain(&mut self, keep: &mut dyn FnMut(&StoredPunch) -> bool) {
+        fn retain(&mut self, keep: &mut dyn FnMut(&PunchRef<'_>) -> bool) {
             self.retains += 1;
-            self.inner.retain(|p| keep(p));
+            self.inner.retain(|p| keep(&PunchRef::from(p)));
         }
     }
 

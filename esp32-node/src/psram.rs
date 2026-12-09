@@ -16,7 +16,7 @@ use std::alloc::{AllocError, Allocator, Layout};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use esp_idf_svc::sys::{heap_caps_free, heap_caps_malloc, MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM};
+use esp_idf_svc::sys::{heap_caps_aligned_alloc, heap_caps_free, heap_caps_malloc, MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PsramAllocator;
@@ -29,14 +29,17 @@ unsafe impl Allocator for PsramAllocator {
             // allocation performed.
             return Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0));
         }
-        // heap_caps_malloc's own alignment guarantee is a plain size_t
-        // malloc's (at least 4 bytes on this 32-bit target) — fine for the
-        // Copy/pointer-sized fields CardReadout/ControlPunch actually have,
-        // but not a general-purpose allocator for arbitrary over-aligned
-        // types.
-        debug_assert!(layout.align() <= 4, "PsramAllocator only guarantees 4-byte alignment");
-
-        let ptr = unsafe { heap_caps_malloc(layout.size(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) } as *mut u8;
+        // heap_caps_malloc only guarantees a plain malloc's alignment (4 bytes
+        // here); types with 8-byte fields (the gateway's punch entries) need
+        // heap_caps_aligned_alloc. Both are freed with heap_caps_free.
+        let caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        let ptr = unsafe {
+            if layout.align() <= 4 {
+                heap_caps_malloc(layout.size(), caps)
+            } else {
+                heap_caps_aligned_alloc(layout.align(), layout.size(), caps)
+            }
+        } as *mut u8;
         let ptr = NonNull::new(ptr).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
