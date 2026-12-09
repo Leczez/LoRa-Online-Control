@@ -1,5 +1,5 @@
 [workspace]
-members = ["sx127x", "sx126x", "loc-server", "monitor-rules"]
+members = ["sx127x", "sx126x", "loc-server", "loc-gateway-core", "monitor-rules"]
 resolver = "2"
 
 # A panic in any thread (a web handler, the SI reader) stops the whole
