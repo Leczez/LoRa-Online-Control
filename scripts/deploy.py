@@ -3,29 +3,37 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Deploy the LoRa Online Control server (loc-server) to a host as a podman-compose container.
+"""Deploy the LoRa Online Control server (loc-server) and the Pi as a LoRa
+gateway (loc-gateway) as podman-compose containers.
 
-    scripts/deploy.py loc-server lora-base-station
-    scripts/deploy.py all lora-base-station --set LOC_POWER=10      (all = the same)
-    scripts/deploy.py all lora-base-station --dry-run
+    scripts/deploy.py all lora-base-station          (server + Pi gateway on one Pi)
+    scripts/deploy.py loc-server some-host           (the server alone, e.g. a mini PC)
+    scripts/deploy.py loc-gateway lora-base-station --set LOC_GW_SERVER_URL=http://mini-pc:8080
+    scripts/deploy.py all lora-base-station --set LOC_GW_POWER=10 --dry-run
     scripts/deploy.py esp32-node lora-base-station   (publish node firmware for OTA updates)
 
-One program does everything on the base station since 0.5.0: the radio,
-the punches MeOS reads (/roc, /mip) and the Radio, MeOS and Monitor pages.
-compose/ and the image context are synced to /opt/lora-online-control on
-the host; the container runs rootful under podman-compose with
-`restart: always` (podman-restart.service brings it back at boot).
+The server keeps the punches MeOS reads (/roc, /mip) and the Radio, MeOS
+and Monitor pages; it hears LoRa only through gateways (since 0.6.0). The Pi
+gateway owns the radio. compose/ and the image contexts are synced to
+/opt/lora-online-control on the host; the containers run rootful under
+podman-compose with `restart: always` (podman-restart.service brings them
+back at boot).
 
 Asks for the remote sudo password once, up front (or not at all if
 passwordless sudo works), and reuses it for every privileged step over one
-shared ssh connection. Before building anything it reads the env file from
-the host (/etc/loc-server/env), adds required keys that are
-missing, applies --set overrides and validates the result; nothing on the
-host changes if validation fails. After starting the container it waits
-for the radio and the web server to come up and fails loudly if not.
+shared ssh connection. Before building anything it reads the env files
+from the host (/etc/loc-server/env, /etc/loc-gateway/env), adds required
+keys that are missing, applies --set overrides (LOC_* for the server,
+LOC_GW_* for the gateway) and validates the result; nothing on the host
+changes if validation fails. Both files get the same gateway key. After
+starting the containers it waits for the server's web server and the
+gateway's radio to come up and fails loudly if not.
+
+Upgrading a 0.5.x host: the radio settings in /etc/loc-server/env move to
+the new /etc/loc-gateway/env (LOC_SF → LOC_GW_SF, …), shown in the diff.
 
 Upgrading a 0.4.x host (lora-server, roc-server and the competition monitor
-as three containers): the env file is built from the three old ones
+as three containers): the env files are built from the three old ones
 (/etc/lora-server/env, /etc/roc-server/env, /etc/dashboard/env), which are
 kept, as are the old databases — the program imports them on its first
 start. The old containers are removed once the new image is built. A setup
@@ -70,11 +78,11 @@ WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_DIR = "/opt/lora-online-control"
 NAME = "loc-server"
 COMPOSE_FILE = "loc-server.yml"
-TARGETS = ("loc-server", "all")
+TARGETS = ("loc-server", "loc-gateway", "all")
 # Everything is compiled on the deploying machine (cross); the host only gets
 # the compose files and the runtime image context with the binaries.
 IMAGE_CONTEXT = "loc-server/container"
-SYNC_PATHS = ["compose", IMAGE_CONTEXT]
+SYNC_PATHS = ["compose", IMAGE_CONTEXT, "loc-gateway/container"]
 # The three 0.4.x containers this one replaces.
 OLD_CONTAINERS = ("lora-server", "roc-server", "dashboard")
 OLD_ENV_PATHS = {"lora-server": "/etc/lora-server/env", "roc-server": "/etc/roc-server/env",
@@ -83,14 +91,27 @@ OLD_ENV_PATHS = {"lora-server": "/etc/lora-server/env", "roc-server": "/etc/roc-
 
 @dataclass(frozen=True)
 class Service:
+    name: str               # container, image and compose service name
     package: str            # cargo package to cross-compile
     binaries: tuple[str, ...]
     context: str            # runtime image context (gets the binaries)
     inputs: tuple[str, ...]  # repo paths whose contents decide whether a rebuild is needed
+    compose_file: str
 
 
-SERVICE = Service(NAME, ("loc-server", "lora-tui"), IMAGE_CONTEXT,
-                  ("loc-server", "sx127x", "sx126x", "monitor-rules"))
+SERVICES = {
+    "loc-server": Service("loc-server", "loc-server", ("loc-server", "lora-tui"), "loc-server/container",
+                          ("loc-server", "loc-gateway-core", "monitor-rules"), "loc-server.yml"),
+    # The Pi with its wired radio as a LoRa gateway.
+    "loc-gateway": Service("loc-gateway", "loc-gateway", ("loc-gateway",), "loc-gateway/container",
+                           ("loc-gateway", "loc-gateway-core", "sx127x"), "loc-gateway.yml"),
+}
+SERVICE = SERVICES["loc-server"]
+
+
+def targets(what: str) -> list[str]:
+    """The services a deploy target covers: `all` = the server and the Pi gateway."""
+    return list(SERVICES) if what == "all" else [what]
 # Inputs every build shares (workspace manifest, lockfile, version, cross config).
 COMMON_INPUTS = ("Cargo.toml", "Cargo.lock", "VERSION", "Cross.toml")
 FINGERPRINT_LABEL = "lora-online-control.fingerprint"
@@ -119,23 +140,8 @@ LOC_ENV_TEMPLATE = """\
 #   scripts/deploy.py all <host> --set KEY=VALUE   (validates them first)
 # or edit here and run, from /opt/lora-online-control/compose:
 #   sudo podman-compose -f loc-server.yml up -d --force-recreate
-LOC_RESET_PIN=25
-# SF12 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
-# "RF Parameters") — must match every node's own setting exactly, since
-# this is commissioning-time only, not remotely changeable: a mismatch means
-# the node and base station simply never hear each other.
-LOC_SF=12
-LOC_BW_HZ=125000
-LOC_CR=5
-# The only guard against cross-talk with another event running this same
-# firmware nearby. 18 (0x12) is a very common LoRa default — change it for a
-# real deployment, and make every node's sync word match exactly.
-LOC_SYNC_WORD=18
-# In MHz, not Hz. 433.92 keeps a 125kHz signal inside the EU 433.05-434.79MHz band.
-LOC_FREQ=433.92
+# The server's own address: the commander in the commands it sends.
 LOC_ADDR=0
-# dBm. 10 is the EU limit (10mW ERP) in the 433MHz band.
-LOC_POWER=10
 # How often nodes send a heartbeat (s); the pages judge them by it.
 LOC_HEARTBEAT_INTERVAL=60
 # The pages, /roc and /mip for MeOS, and node firmware updates. MeOS's Online
@@ -148,9 +154,41 @@ LOC_LEGACY_LISTEN=0.0.0.0:8082
 # Online Input setting. Only the starting value: once the ID is changed on a
 # page, the saved value wins and this is ignored.
 LOC_COMPETITION_ID=your-competition-id
+# What every LoRa gateway sends with its sync. Generated by deploy.py, which
+# gives the Pi gateway (/etc/loc-gateway/env, LOC_GW_KEY) the same one.
+LOC_GATEWAY_KEY=
 # Monitor limits in seconds (defaults shown), e.g.:
 #LOC_MONITOR_NODE_WARN_SECS=150
 #LOC_MONITOR_NODE_ALARM_SECS=300
+"""
+
+GW_ENV_TEMPLATE = """\
+# loc-gateway configuration: the Pi with its wired radio as a LoRa gateway,
+# read by its container (compose/loc-gateway.yml). Change values with:
+#   scripts/deploy.py all <host> --set KEY=VALUE   (validates them first)
+# This gateway's LoRa address: what the nodes send to (their dest).
+LOC_GW_ADDR=1
+# The LoRa Online Control server; 127.0.0.1 when it runs on this Pi.
+LOC_GW_SERVER_URL=http://127.0.0.1:8080
+# Must equal the server's LOC_GATEWAY_KEY (deploy.py keeps them equal).
+LOC_GW_KEY=
+LOC_GW_RESET_PIN=25
+# SF12 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
+# "RF Parameters") — must match every node's own setting exactly: a mismatch
+# means the nodes and the gateway simply never hear each other.
+LOC_GW_SF=12
+LOC_GW_BW_HZ=125000
+LOC_GW_CR=5
+# The only guard against cross-talk with another event running this same
+# firmware nearby. 18 (0x12) is a very common LoRa default — change it for a
+# real deployment, and make every node's sync word match exactly.
+LOC_GW_SYNC_WORD=18
+# In MHz, not Hz. 433.92 keeps a 125kHz signal inside the EU 433.05-434.79MHz band.
+LOC_GW_FREQ=433.92
+# dBm. 10 is the EU limit (10mW ERP) in the 433MHz band.
+LOC_GW_POWER=10
+# Seconds between beacons (nodes' clocks and "base reachable"); 0 = off.
+LOC_GW_BEACON_INTERVAL=60
 """
 
 # Copies an old Docker roc-server's punch database into the podman volume.
@@ -254,54 +292,68 @@ def _check_listen(values: dict[str, str], key: str, errors: list[str], *, may_be
         errors.append(f"{key}={listen} should be address:port, e.g. 0.0.0.0:8080")
 
 
+def _integer(values: dict[str, str], key: str, lo: int, hi: int, errors: list[str]) -> int | None:
+    raw = values.get(key)
+    if raw is None:
+        errors.append(f"{key} is missing")
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        errors.append(f"{key}={raw} is not a whole number")
+        return None
+    if not lo <= value <= hi:
+        errors.append(f"{key}={raw} is out of range ({lo}-{hi})")
+        return None
+    return value
+
+
 def validate_loc_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
-    """Returns (errors, warnings). Errors block the deploy; warnings don't."""
+    """The server's settings. Returns (errors, warnings)."""
+    errors: list[str] = []
+    _integer(values, "LOC_ADDR", 0, 65535, errors)
+    _integer(values, "LOC_HEARTBEAT_INTERVAL", 0, 86_400, errors)
+    _check_listen(values, "LOC_LISTEN", errors, may_be_empty=False)
+    _check_listen(values, "LOC_LEGACY_LISTEN", errors, may_be_empty=True)
+    _check_competition_id(values, "LOC_COMPETITION_ID", errors)
+    if not values.get("LOC_GATEWAY_KEY", "").strip():
+        errors.append("LOC_GATEWAY_KEY is empty — deploy.py generates one")
+    return errors, []
+
+
+def validate_gw_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
+    """The Pi gateway's settings (its radio). Returns (errors, warnings)."""
     errors: list[str] = []
     warnings: list[str] = []
+    p = "LOC_GW_"
+    _integer(values, p + "RESET_PIN", 0, 27, errors)
+    _integer(values, p + "SF", 7, 12, errors)
+    _integer(values, p + "CR", 5, 8, errors)
+    _integer(values, p + "SYNC_WORD", 0, 255, errors)
+    _integer(values, p + "ADDR", 1, 65534, errors)
+    _integer(values, p + "BEACON_INTERVAL", 0, 86_400, errors)
+    power = _integer(values, p + "POWER", 2, 20, errors)
 
-    def integer(key: str, lo: int, hi: int) -> int | None:
-        raw = values.get(key)
-        if raw is None:
-            errors.append(f"{key} is missing")
-            return None
-        try:
-            value = int(raw)
-        except ValueError:
-            errors.append(f"{key}={raw} is not a whole number")
-            return None
-        if not lo <= value <= hi:
-            errors.append(f"{key}={raw} is out of range ({lo}-{hi})")
-            return None
-        return value
-
-    integer("LOC_RESET_PIN", 0, 27)
-    integer("LOC_SF", 7, 12)
-    integer("LOC_CR", 5, 8)
-    integer("LOC_SYNC_WORD", 0, 255)
-    integer("LOC_ADDR", 0, 65535)
-    integer("LOC_HEARTBEAT_INTERVAL", 0, 86_400)
-    power = integer("LOC_POWER", 2, 20)
-
-    bw_hz = integer("LOC_BW_HZ", 1, 1_000_000)
+    bw_hz = _integer(values, p + "BW_HZ", 1, 1_000_000, errors)
     if bw_hz is not None and bw_hz not in SUPPORTED_BW_HZ:
-        errors.append(f"LOC_BW_HZ={bw_hz} is not a supported bandwidth ({', '.join(map(str, sorted(SUPPORTED_BW_HZ)))})")
+        errors.append(f"{p}BW_HZ={bw_hz} is not a supported bandwidth ({', '.join(map(str, sorted(SUPPORTED_BW_HZ)))})")
         bw_hz = None
 
     freq = None
-    raw_freq = values.get("LOC_FREQ")
+    raw_freq = values.get(p + "FREQ")
     if raw_freq is None:
-        errors.append("LOC_FREQ is missing")
+        errors.append(f"{p}FREQ is missing")
     else:
         try:
             freq = float(raw_freq)
         except ValueError:
-            errors.append(f"LOC_FREQ={raw_freq} is not a number")
+            errors.append(f"{p}FREQ={raw_freq} is not a number")
         else:
             if freq >= 100_000:
-                errors.append(f"LOC_FREQ={raw_freq} looks like Hz — it's in MHz, e.g. LOC_FREQ={freq / 1e6:g}")
+                errors.append(f"{p}FREQ={raw_freq} looks like Hz — it's in MHz, e.g. {p}FREQ={freq / 1e6:g}")
                 freq = None
             elif not (410 <= freq <= 493 or 850 <= freq <= 930):
-                errors.append(f"LOC_FREQ={raw_freq} MHz is outside the radio's bands (410-493 or 850-930)")
+                errors.append(f"{p}FREQ={raw_freq} MHz is outside the radio's bands (410-493 or 850-930)")
                 freq = None
 
     if freq is not None and 430 <= freq <= 440:
@@ -314,11 +366,13 @@ def validate_loc_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
                     f"{lo_band}-{hi_band}MHz band"
                 )
         if power is not None and power > EU_433_MAX_DBM:
-            warnings.append(f"LOC_POWER={power}dBm is over the EU {EU_433_MAX_DBM}dBm limit in the 433MHz band")
+            warnings.append(f"{p}POWER={power}dBm is over the EU {EU_433_MAX_DBM}dBm limit in the 433MHz band")
 
-    _check_listen(values, "LOC_LISTEN", errors, may_be_empty=False)
-    _check_listen(values, "LOC_LEGACY_LISTEN", errors, may_be_empty=True)
-    _check_competition_id(values, "LOC_COMPETITION_ID", errors)
+    url = values.get(p + "SERVER_URL", "")
+    if not url.startswith(("http://", "https://")):
+        errors.append(f"{p}SERVER_URL={url} should be an http:// URL, e.g. http://127.0.0.1:8080")
+    if not values.get(p + "KEY", "").strip():
+        errors.append(f"{p}KEY is empty — deploy.py sets it to the server's LOC_GATEWAY_KEY")
     return errors, warnings
 
 
@@ -334,10 +388,16 @@ class EnvSpec:
 
 LOC_ENV = EnvSpec(
     "/etc/loc-server/env", LOC_ENV_TEMPLATE,
-    ("LOC_RESET_PIN", "LOC_SF", "LOC_BW_HZ", "LOC_CR", "LOC_SYNC_WORD",
-     "LOC_FREQ", "LOC_ADDR", "LOC_POWER", "LOC_HEARTBEAT_INTERVAL", "LOC_LISTEN", "LOC_LEGACY_LISTEN"),
+    ("LOC_ADDR", "LOC_HEARTBEAT_INTERVAL", "LOC_LISTEN", "LOC_LEGACY_LISTEN"),
     validate_loc_env,
 )
+GW_ENV = EnvSpec(
+    "/etc/loc-gateway/env", GW_ENV_TEMPLATE,
+    ("LOC_GW_ADDR", "LOC_GW_SERVER_URL", "LOC_GW_RESET_PIN", "LOC_GW_SF", "LOC_GW_BW_HZ", "LOC_GW_CR",
+     "LOC_GW_SYNC_WORD", "LOC_GW_FREQ", "LOC_GW_POWER", "LOC_GW_BEACON_INTERVAL"),
+    validate_gw_env,
+)
+ENV_SPECS = {"loc-server": LOC_ENV, "loc-gateway": GW_ENV}
 
 
 @dataclass
@@ -356,9 +416,11 @@ class EnvPlan:
         return parse_env(self.new_text)
 
 
-def parse_sets(sets: list[str]) -> dict[str, str]:
-    """--set KEY=VALUE, LOC_* settings only."""
-    result: dict[str, str] = {}
+def parse_sets(sets: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """--set KEY=VALUE, split into (server, gateway): LOC_GW_* is the Pi
+    gateway's, other LOC_* the server's."""
+    server: dict[str, str] = {}
+    gateway: dict[str, str] = {}
     for item in sets:
         key, sep, value = item.partition("=")
         if not sep or not ENV_LINE.match(f"{key}={value}"):
@@ -366,8 +428,76 @@ def parse_sets(sets: list[str]) -> dict[str, str]:
         if not key.startswith("LOC_"):
             raise DeployError(f"--set {key}: only LOC_* settings can be set (0.5.0 renamed LORA_*, ROC_SERVER_* "
                               f"and DASHBOARD_* to LOC_*)")
-        result[key] = value
-    return result
+        moved = key.removeprefix("LOC_")
+        if moved in RADIO_KEYS:
+            raise DeployError(f"--set {key}: the radio is the gateway's since 0.6.0 — use LOC_GW_{moved}")
+        (gateway if key.startswith("LOC_GW_") else server)[key] = value
+    return server, gateway
+
+
+# The radio settings that moved from the server to the Pi gateway in 0.6.0.
+RADIO_KEYS = ("RESET_PIN", "DIO0_PIN", "SF", "BW_HZ", "CR", "SYNC_WORD", "FREQ", "POWER", "BEACON_INTERVAL")
+
+
+def remove_env_keys(text: str, keys: set[str]) -> str:
+    """Drops KEY= lines (comments kept)."""
+    kept = [l for l in text.splitlines() if not ((m := ENV_LINE.match(l.strip())) and m[1] in keys)]
+    return "\n".join(kept) + "\n"
+
+
+def split_radio_settings(server_text: str) -> tuple[str, dict[str, str]]:
+    """A 0.5.x server env: (it without the radio settings, those settings
+    under their gateway names)."""
+    values = parse_env(server_text)
+    moved = {f"LOC_GW_{k}": values[f"LOC_{k}"] for k in RADIO_KEYS if f"LOC_{k}" in values}
+    return remove_env_keys(server_text, {f"LOC_{k}" for k in RADIO_KEYS}), moved
+
+
+def gateway_keys(server_key: str | None, gateway_key: str | None) -> tuple[str, str]:
+    """(server's LOC_GATEWAY_KEY, gateway's LOC_GW_KEY): the server's wins,
+    else the gateway's, else a new random one — always equal."""
+    import secrets
+    key = (server_key or "").strip() or (gateway_key or "").strip() or secrets.token_hex(16)
+    return key, key
+
+
+def plan_envs(services: list[str], existing: dict[str, str | None], old_04: dict[str, str | None],
+              server_sets: dict[str, str], gw_sets: dict[str, str]) -> dict[str, EnvPlan]:
+    """What each deployed service's env file should become. `existing` has
+    the host's current files (both, even when deploying one: the gateway's
+    key comes from the server's); `old_04` the 0.4.x files when the server
+    has none yet. Radio settings in a 0.5.x/0.4.x server file move to the
+    gateway's; both files get the same gateway key."""
+    server_text = existing.get("loc-server")
+    server_seed: dict[str, str] = {}
+    gw_seed: dict[str, str] = {}
+    if server_text is None and any(v is not None for v in old_04.values()):
+        migrated = migrate_env(old_04.get("lora-server"), old_04.get("roc-server"), old_04.get("dashboard"))
+        migrated, gw_seed = split_radio_settings(migrated)
+        server_seed = parse_env(migrated)
+    elif server_text is not None:
+        server_text, gw_seed = split_radio_settings(server_text)
+    gw_text = existing.get("loc-gateway")
+    server_key = parse_env(server_text or "").get("LOC_GATEWAY_KEY") or server_seed.get("LOC_GATEWAY_KEY")
+    key, _ = gateway_keys(server_key, parse_env(gw_text or "").get("LOC_GW_KEY"))
+    plans: dict[str, EnvPlan] = {}
+    if "loc-server" in services:
+        sets = dict(server_sets)
+        if not (server_key or "").strip():
+            sets.setdefault("LOC_GATEWAY_KEY", key)
+        plan = plan_env(LOC_ENV, server_text, sets, server_seed)
+        # Shown and compared against the file as it is on the host, so the
+        # radio settings moving out show up in the diff.
+        if existing.get("loc-server") is not None:
+            plan.existing = existing["loc-server"]
+            plan.changed = plan.new_text != existing["loc-server"]
+        plans["loc-server"] = plan
+    if "loc-gateway" in services:
+        sets = dict(gw_sets)
+        if parse_env(gw_text or "").get("LOC_GW_KEY") != key:
+            sets["LOC_GW_KEY"] = key
+        plans["loc-gateway"] = plan_env(GW_ENV, gw_text, sets, gw_seed if gw_text is None else None)
+    return plans
 
 
 def plan_env(spec: EnvSpec, existing: str | None, sets: dict[str, str],
@@ -653,28 +783,30 @@ def show_env_plan(plan: EnvPlan) -> None:
         print(f"error: {e}", file=sys.stderr)
 
 
-def cross_build(rust_target: str, sha: str) -> None:
-    """Cross-compiles the program and copies its binaries into the image context."""
+def cross_build(rust_target: str, sha: str, names: list[str]) -> None:
+    """Cross-compiles the services and copies their binaries into their image contexts."""
     if shutil.which("cross") is None:
         raise DeployError("`cross` not found — install it with: cargo install cross")
     engine = os.environ.get("CROSS_CONTAINER_ENGINE", "podman")
     if shutil.which(engine) is None:
         raise DeployError(f"container engine '{engine}' not found (needed by cross) — install it or set CROSS_CONTAINER_ENGINE=docker")
-    info(f"cross-compiling {SERVICE.package} for {rust_target} (using {engine})")
+    info(f"cross-compiling {', '.join(names)} for {rust_target} (using {engine})")
     # GIT_SHA is computed here, on the host, because cross builds inside a
     # container that can't see a worktree's real .git — Cross.toml passes it
     # through, build.rs reads it.
     env = {**os.environ, "GIT_SHA": sha, "CROSS_CONTAINER_ENGINE": engine}
-    result = subprocess.run(["cross", "build", "--release", "-p", SERVICE.package, "--target", rust_target],
+    packages = [a for n in names for a in ("-p", SERVICES[n].package)]
+    result = subprocess.run(["cross", "build", "--release", *packages, "--target", rust_target],
                             cwd=WORKSPACE_ROOT, env=env, check=False)
     if result.returncode != 0:
         raise DeployError("cross build failed")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", WORKSPACE_ROOT / "target"))
-    for b in SERVICE.binaries:
-        built = target_dir / rust_target / "release" / b
-        if not built.is_file():
-            raise DeployError(f"expected binary not found at {built}")
-        shutil.copy2(built, WORKSPACE_ROOT / SERVICE.context / b)
+    for n in names:
+        for b in SERVICES[n].binaries:
+            built = target_dir / rust_target / "release" / b
+            if not built.is_file():
+                raise DeployError(f"expected binary not found at {built}")
+            shutil.copy2(built, WORKSPACE_ROOT / SERVICES[n].context / b)
 
 
 def fingerprint_files(root: Path, files: list[str]) -> str:
@@ -687,17 +819,17 @@ def fingerprint_files(root: Path, files: list[str]) -> str:
     return h.hexdigest()[:16]
 
 
-def service_files() -> list[str]:
-    """The files the image is built from: tracked or new, not ignored (so the
-    built binaries copied into the image context don't count)."""
-    paths = [*SERVICE.inputs, *COMMON_INPUTS]
+def service_files(name: str) -> list[str]:
+    """The files a service's image is built from: tracked or new, not ignored
+    (so the built binaries copied into the image context don't count)."""
+    paths = [*SERVICES[name].inputs, *COMMON_INPUTS, SERVICES[name].context]
     out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "--", *paths],
                          cwd=WORKSPACE_ROOT, capture_output=True, text=True, check=True).stdout
     return [f for f in out.splitlines() if (WORKSPACE_ROOT / f).is_file()]
 
 
-def service_fingerprint() -> str:
-    return fingerprint_files(WORKSPACE_ROOT, service_files())
+def service_fingerprint(name: str) -> str:
+    return fingerprint_files(WORKSPACE_ROOT, service_files(name))
 
 
 @dataclass(frozen=True)
@@ -708,11 +840,12 @@ class RemoteImage:
     running: bool
 
 
-REMOTE_IMAGE_SCRIPT = f"""\
-fp=$(podman image inspect localhost/{NAME}:latest --format '{{{{index .Config.Labels "{FINGERPRINT_LABEL}"}}}}' 2>/dev/null)
-id=$(podman image inspect localhost/{NAME}:latest --format '{{{{.Id}}}}' 2>/dev/null)
-ci=$(podman container inspect {NAME} --format '{{{{.Image}}}}' 2>/dev/null)
-run=$(podman container inspect {NAME} --format '{{{{.State.Running}}}}' 2>/dev/null)
+def remote_image_script(name: str) -> str:
+    return f"""\
+fp=$(podman image inspect localhost/{name}:latest --format '{{{{index .Config.Labels "{FINGERPRINT_LABEL}"}}}}' 2>/dev/null)
+id=$(podman image inspect localhost/{name}:latest --format '{{{{.Id}}}}' 2>/dev/null)
+ci=$(podman container inspect {name} --format '{{{{.Image}}}}' 2>/dev/null)
+run=$(podman container inspect {name} --format '{{{{.State.Running}}}}' 2>/dev/null)
 echo "${{fp:--}} ${{id:--}} ${{ci:--}} ${{run:-false}}"
 """
 
@@ -795,8 +928,8 @@ def compose_command(compose_file: str, args: str, sha: str, fingerprint: str | N
             f"podman-compose {build_net}-f {compose_file} {args}")
 
 
-def compose(remote: Remote, args: str, sha: str, fingerprint: str | None = None) -> None:
-    remote.sudo(compose_command(COMPOSE_FILE, args, sha, fingerprint), stream=True)
+def compose(remote: Remote, name: str, args: str, sha: str, fingerprint: str | None = None) -> None:
+    remote.sudo(compose_command(SERVICES[name].compose_file, args, sha, fingerprint), stream=True)
 
 
 # Removes the 0.4.x containers (their volumes, env files and databases stay).
@@ -829,7 +962,7 @@ def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout
     """Waits for the radio (journal) and the web server (/health). `sha` =
     the version just built, checked against the startup line; None after a
     restart without a rebuild."""
-    info("waiting for the radio and the web server")
+    info("waiting for the server's web server")
     deadline = time.monotonic() + timeout_s
     lines: list[str] = []
     while time.monotonic() < deadline:
@@ -839,10 +972,10 @@ def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout
         if any(l.startswith("Error:") for l in lines):
             break
         web_up = remote.run(f"curl -fsS http://127.0.0.1:{port}/health", check=False).returncode == 0
-        if web_up and any("module ready" in l for l in lines):
-            start = next((l for l in lines if "starting on" in l), "")
+        if web_up:
+            start = next((l for l in lines if " starting " in l), "")
             for l in lines:
-                if "starting on" in l or "module ready" in l or "imported" in l or "0.4.x" in l:
+                if " starting " in l or "imported" in l or "0.4.x" in l:
                     print(f"    {l}")
             if sha and sha not in start:
                 warn(f"the running version doesn't look like {sha} — check the line above")
@@ -850,44 +983,72 @@ def verify(remote: Remote, since_epoch: str, sha: str | None, port: int, timeout
             return
     print("\n".join(f"    {l}" for l in lines[-15:]) or "    (no log output)", file=sys.stderr)
     state = remote.sudo(f"podman inspect -f '{{{{.State.Status}}}}' {NAME}", check=False).stdout.strip()
-    raise DeployError(f"{NAME} didn't bring up the radio and its web server within {timeout_s}s (container: "
+    raise DeployError(f"{NAME} didn't bring up its web server within {timeout_s}s (container: "
                       f"{state or 'missing'}) — see the log above, or: ssh {remote.host} journalctl CONTAINER_NAME={NAME}. "
                       + ROLLBACK_HINT.replace("<host>", remote.host))
 
 
-def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
+def verify_gateway(remote: Remote, since_epoch: str, timeout_s: int = 60) -> None:
+    """Waits for the Pi gateway's radio, then its first successful sync."""
+    info("waiting for the gateway's radio")
+    deadline = time.monotonic() + timeout_s
+    lines: list[str] = []
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        journal = remote.run(f"journalctl CONTAINER_NAME=loc-gateway --since @{since_epoch} -o cat --no-pager", check=False)
+        lines = [l for l in journal.stdout.splitlines() if l.strip()]
+        if any(l.startswith("Error:") for l in lines):
+            break
+        if any("radio module ready" in l for l in lines):
+            for l in lines:
+                if " starting" in l or "radio module ready" in l or "sync failed" in l:
+                    print(f"    {l}")
+            info("gateway radio is up (its syncs show on the Radio page)")
+            return
+    print("\n".join(f"    {l}" for l in lines[-15:]) or "    (no log output)", file=sys.stderr)
+    raise DeployError(f"loc-gateway didn't bring up the radio within {timeout_s}s — see the log above, or: "
+                      f"ssh {remote.host} journalctl CONTAINER_NAME=loc-gateway")
+
+
+def deploy(remote: Remote, plans: dict[str, EnvPlan], rust_target: str, sha: str) -> None:
     if shutil.which("rsync") is None:
         raise DeployError("rsync not found locally")
 
     ensure_podman_compose(remote)
-    fingerprint = service_fingerprint()
-    image = parse_remote_image(remote.sudo(REMOTE_IMAGE_SCRIPT, check=False).stdout)
+    names = list(plans)
+    fingerprints = {n: service_fingerprint(n) for n in names}
     old_running = remote.sudo(
         f"for c in {' '.join(OLD_CONTAINERS)}; do podman container exists $c && echo $c; done", check=False
     ).stdout.split()
-    action = decide_action(fingerprint, image, plan.changed or bool(old_running))
-    info({"build": f"{NAME}: changed — building",
-          "restart": f"{NAME}: code unchanged, restarting (settings changed or not running)",
-          "unchanged": f"{NAME}: unchanged — left running"}[action])
-    if action == "unchanged":
+    actions = {}
+    for n in names:
+        image = parse_remote_image(remote.sudo(remote_image_script(n), check=False).stdout)
+        actions[n] = decide_action(fingerprints[n], image, plans[n].changed or bool(old_running))
+        info({"build": f"{n}: changed — building",
+              "restart": f"{n}: code unchanged, restarting (settings changed or not running)",
+              "unchanged": f"{n}: unchanged — left running"}[actions[n]])
+    to_build = [n for n in names if actions[n] == "build"]
+    to_start = [n for n in names if actions[n] != "unchanged"]
+    if not to_start:
         info("nothing to do")
         return
 
-    if action == "build":
-        cross_build(rust_target, sha)
+    if to_build:
+        cross_build(rust_target, sha, to_build)
     sync_sources(remote)
-    if action == "build":
+    if "loc-server" in to_build:
         # lora-tui on the host too: `ssh host lora-tui` keeps working (it
-        # attaches to the container's web port over host networking).
-        remote.sudo(f"install -m 755 {REMOTE_DIR}/{IMAGE_CONTEXT}/lora-tui /usr/local/bin/lora-tui")
-    remote.sudo("mkdir -p /var/lib/loc-server /var/lib/lora-server")
-    write_env(remote, plan)
+        # attaches to the server's web port over host networking).
+        remote.sudo(f"install -m 755 {REMOTE_DIR}/{SERVICES['loc-server'].context}/lora-tui /usr/local/bin/lora-tui")
+    remote.sudo("mkdir -p /var/lib/loc-server /var/lib/lora-server /var/lib/loc-gateway")
+    for plan in plans.values():
+        write_env(remote, plan)
+    for n in to_build:
+        info(f"building the {n} image")
+        compose(remote, n, "build", sha, fingerprints[n])
 
-    if action == "build":
-        info(f"building the image")
-        compose(remote, "build", sha, fingerprint)
-
-    # Switch-over, kept short: only now stop whatever ran before.
+    # Switch-over, kept short: only now stop whatever ran before. The 0.4.x
+    # and 0.5.x containers hold the radio: removed before the gateway starts.
     out = remote.sudo(LEGACY_LORA_CLEANUP).stdout.strip()
     if out:
         print(out)
@@ -906,13 +1067,18 @@ def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
         info(out)
 
     since = remote.run("date +%s").stdout.strip()
-    info(f"starting {NAME}")
-    try:
-        compose(remote, "up -d --no-build --force-recreate", sha)
-    except DeployError as e:
-        raise DeployError(f"{e}. {ROLLBACK_HINT.replace('<host>', remote.host)}") from e
+    # The server first: the gateway syncs with it.
+    for n in [x for x in ("loc-server", "loc-gateway") if x in to_start]:
+        info(f"starting {n}")
+        try:
+            compose(remote, n, "up -d --no-build --force-recreate", sha)
+        except DeployError as e:
+            raise DeployError(f"{e}. {ROLLBACK_HINT.replace('<host>', remote.host)}") from e
     remote.sudo("podman image prune -f >/dev/null", check=False)
-    verify(remote, since, sha if action == "build" else None, listen_port(plan.values))
+    if "loc-server" in to_start:
+        verify(remote, since, sha if "loc-server" in to_build else None, listen_port(plans["loc-server"].values))
+    if "loc-gateway" in to_start:
+        verify_gateway(remote, since)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -920,12 +1086,12 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("what", choices=[*TARGETS, "esp32-node"],
-                        help="`loc-server` (or `all`) = the base station's program; "
+                        help="`loc-server` = the server, `loc-gateway` = the Pi as a LoRa gateway, `all` = both; "
                              "`esp32-node` = publish node firmware for OTA updates")
     parser.add_argument("host", help="ssh destination, e.g. lora-base-station or pi@raspberrypi.local")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="change a setting in /etc/loc-server/env (LOC_*), repeatable, "
-                             "e.g. --set LOC_POWER=10")
+                        help="change a setting in /etc/loc-server/env (LOC_*) or /etc/loc-gateway/env "
+                             "(LOC_GW_*), repeatable, e.g. --set LOC_GW_POWER=10")
     parser.add_argument("--dry-run", action="store_true",
                         help="only read and validate the host's config and show what would change")
     args = parser.parse_args(argv)
@@ -937,7 +1103,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise DeployError("--set doesn't apply to esp32-node")
             ota_env = OTA_ENV_PATH.read_text() if OTA_ENV_PATH.exists() else None
             return deploy_firmware(remote, dry_run=args.dry_run, ota_env_text=ota_env)
-        sets = parse_sets(args.set)
+        server_sets, gw_sets = parse_sets(args.set)
+        names = targets(args.what)
+        if gw_sets and "loc-gateway" not in names:
+            raise DeployError("--set LOC_GW_*: that's the gateway's setting, which this deploy doesn't include")
+        if server_sets and "loc-server" not in names:
+            raise DeployError("--set LOC_*: that's the server's setting, which this deploy doesn't include")
         info(f"connecting to {args.host}")
         arch = remote.run("uname -m").stdout.strip()
         sha = git_sha()
@@ -945,9 +1116,9 @@ def main(argv: list[str] | None = None) -> int:
         if not rust_target:
             raise DeployError(f"unsupported remote architecture: {arch}")
 
-        existing = read_remote_file(remote, LOC_ENV.path)
-        seed: dict[str, str] = {}
-        if existing is None:
+        existing = {n: read_remote_file(remote, spec.path) for n, spec in ENV_SPECS.items()}
+        old: dict[str, str | None] = {}
+        if existing["loc-server"] is None:
             old = {name: read_remote_file(remote, path) for name, path in OLD_ENV_PATHS.items()}
             if old["lora-server"] is None:
                 old["lora-server"] = read_remote_file(remote, LEGACY_LORA_ENV)
@@ -955,27 +1126,28 @@ def main(argv: list[str] | None = None) -> int:
                 split = split_host_error(old["lora-server"], old["roc-server"], old["dashboard"])
                 if split:
                     raise DeployError(f"{split} (nothing on {args.host} was changed)")
-                found = ", ".join(OLD_ENV_PATHS[n] for n, v in old.items() if v is not None and n in OLD_ENV_PATHS)
-                info(f"no {LOC_ENV.path} yet — building it from the 0.4.x settings ({found or LEGACY_LORA_ENV}); "
+                info("no /etc/loc-server/env yet — building it (and the gateway's) from the 0.4.x settings; "
                      "the old files are kept")
-                seed = parse_env(migrate_env(old["lora-server"], old["roc-server"], old["dashboard"]))
-
-        plan = plan_env(LOC_ENV, existing, sets, seed)
-        show_env_plan(plan)
-        if plan.errors:
+        plans = plan_envs(names, existing, old, server_sets, gw_sets)
+        errors = False
+        for plan in plans.values():
+            show_env_plan(plan)
+            errors |= bool(plan.errors)
+        if errors:
             raise DeployError(f"fix the settings above before deploying (nothing on {args.host} was changed)")
 
         if args.dry_run:
-            info(f"dry run: would deploy {NAME} ({COMPOSE_FILE}) version {sha} to {args.host} ({arch}); nothing changed")
+            info(f"dry run: would deploy {', '.join(names)} version {sha} to {args.host} ({arch}); nothing changed")
             return 0
 
         remote.authenticate_sudo()
-        deploy(remote, plan, rust_target, sha)
-        info(f"deploy complete: {NAME} {sha} on {args.host}")
-        port = listen_port(plan.values)
-        print(f"    pages: http://{args.host}:{port}/ (Radio), /meos, /monitor")
-        print(f"    watch live traffic: ssh -t {args.host} lora-tui")
-        print(f"    logs: ssh {args.host} journalctl -f CONTAINER_NAME={NAME}")
+        deploy(remote, plans, rust_target, sha)
+        info(f"deploy complete: {', '.join(names)} {sha} on {args.host}")
+        if "loc-server" in plans:
+            port = listen_port(plans["loc-server"].values)
+            print(f"    pages: http://{args.host}:{port}/ (Radio), /meos, /monitor")
+            print(f"    watch live traffic: ssh -t {args.host} lora-tui")
+        print(f"    logs: ssh {args.host} journalctl -f CONTAINER_NAME=<{'|'.join(names)}>")
         return 0
     except DeployError as e:
         print(f"error: {e}", file=sys.stderr)

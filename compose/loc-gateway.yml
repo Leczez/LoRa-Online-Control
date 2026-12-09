@@ -1,0 +1,37 @@
+# loc-gateway: the Raspberry Pi with its wired radio (RFM96 on SPI) as a
+# LoRa gateway for the LoRa Online Control server — which may run on this
+# Pi (compose/loc-server.yml) or elsewhere (LOC_GW_SERVER_URL).
+#
+# Deployed by scripts/deploy.py (target loc-gateway, or all), which
+# cross-compiles the binary into loc-gateway/container/ and validates
+# /etc/loc-gateway/env first. By hand, on the Pi from /opt/lora-online-control:
+#   sudo podman-compose -f compose/loc-gateway.yml up -d --build
+name: lora-online-control
+
+x-podman:
+  in_pod: false
+
+services:
+  loc-gateway:
+    build:
+      context: ../loc-gateway/container
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP:-}"
+    image: localhost/loc-gateway:latest
+    container_name: loc-gateway
+    # Signals forwarded to the program (a stop doesn't wait out the timeout).
+    init: true
+    restart: always
+    network_mode: host
+    # SPI (/dev/spidev0.0) and GPIO (/dev/gpiochip*, /dev/gpiomem*).
+    privileged: true
+    volumes:
+      - /dev:/dev
+      # The punch queue (punches acked but not yet stored by the server).
+      - /var/lib/loc-gateway:/var/lib/loc-gateway
+      # The beacon's time comes from this Pi's clock (NTP).
+      - /etc/localtime:/etc/localtime:ro
+    env_file: ${LOC_GW_ENV_FILE:-/etc/loc-gateway/env}
+    # journalctl CONTAINER_NAME=loc-gateway
+    logging:
+      driver: journald
