@@ -37,8 +37,8 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     log::info!(
-        "loc-server {} starting on SPI (reset pin {}) addr {} freq {}MHz sf {} bw {}Hz",
-        loc_server::version::VERSION, args.reset_pin, args.addr, args.freq, args.sf, args.bw_hz
+        "loc-server {} starting (address {}); LoRa comes through the gateways",
+        loc_server::version::VERSION, args.addr
     );
     loc_server::backend::run(args)
 }

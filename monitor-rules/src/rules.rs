@@ -50,6 +50,9 @@ pub struct Thresholds {
     pub battery_temp_alarm: i64,
     /// Seconds an SI master's clock may be off before it's a warning.
     pub si_clock_warn_s: i64,
+    /// Seconds since a gateway's last sync.
+    pub gateway_warn: u64,
+    pub gateway_alarm: u64,
 }
 
 impl Default for Thresholds {
@@ -72,6 +75,8 @@ impl Default for Thresholds {
             battery_temp_warn: 45,
             battery_temp_alarm: 55,
             si_clock_warn_s: 120,
+            gateway_warn: 30,
+            gateway_alarm: 120,
         }
     }
 }
@@ -137,7 +142,7 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
         Err(_) => add(Level::Alarm, "lora".into(), "Server not answering".into()),
         Ok(lora) => {
             if lora.radio_ready == Some(false) {
-                add(Level::Alarm, "radio".into(), "Radio not ready".into());
+                add(Level::Alarm, "radio".into(), "No LoRa gateway connected".into());
             }
             if let Some(temp) = lora.base_temp_c {
                 let level = if temp > t.base_temp_alarm {
@@ -183,6 +188,12 @@ pub fn problems(lora: Result<&LoraStatus, &str>, roc: Option<Result<&RocStatus, 
                         format!("node:{}", n.addr),
                         format!("Node {}: SI master clock off by {} — send Set SI clock", n.addr, offset_text(o)),
                     );
+                }
+            }
+            for g in &lora.gateways {
+                if let Some(level) = g.last_sync_secs_ago.and_then(|s| level_for(s, t.gateway_warn, t.gateway_alarm)) {
+                    let s = g.last_sync_secs_ago.unwrap_or(0);
+                    add(level, format!("gateway:{}", g.id), format!("Gateway {} hasn't synced for {s} s", g.id));
                 }
             }
             let started = lora.started_secs_ago.unwrap_or(0);
@@ -316,6 +327,19 @@ mod tests {
     }
 
     #[test]
+    fn rules_gateway_silent() {
+        let mut lora = lora_ok();
+        lora.gateways = vec![Gateway { id: 1, last_sync_secs_ago: Some(31) }];
+        let p = problems(Ok(&lora), None, &t());
+        assert_eq!(keys(&p), vec![(Level::Warn, "gateway:1".into())]);
+        assert_eq!(p[0].message, "Gateway 1 hasn't synced for 31 s");
+        lora.gateways[0].last_sync_secs_ago = Some(121);
+        assert_eq!(keys(&problems(Ok(&lora), None, &t())), vec![(Level::Alarm, "gateway:1".into())]);
+        lora.gateways[0].last_sync_secs_ago = Some(2);
+        assert!(problems(Ok(&lora), None, &t()).is_empty());
+    }
+
+    #[test]
     fn offset_text_formats() {
         assert_eq!(offset_text(45), "+45 s");
         assert_eq!(offset_text(-3600), "-1 h");
@@ -401,7 +425,7 @@ mod tests {
         lora.radio_ready = Some(false);
         let p = problems(Ok(&lora), Some(Ok(&roc_ok())), &t());
         assert_eq!(keys(&p), vec![(Level::Alarm, "radio".into())]);
-        assert_eq!(p[0].message, "Radio not ready");
+        assert_eq!(p[0].message, "No LoRa gateway connected");
     }
 
     #[test]
