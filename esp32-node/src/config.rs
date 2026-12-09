@@ -71,6 +71,19 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// The LoRa part of the device's settings.
+    pub fn from_settings(s: &crate::settings::Settings) -> Self {
+        Self {
+            addr: s.addr,
+            dest: s.dest,
+            freq_hz: s.radio.freq_hz,
+            sync_word: s.radio.sync_word,
+            sf: s.radio.sf,
+            bw_hz: s.radio.bw_hz,
+            cr: s.radio.cr,
+        }
+    }
+
     pub fn load(nvs: &EspNvs<NvsDefault>, defaults: NodeConfig) -> Self {
         Self {
             addr: nvs.get_u16(KEY_ADDR).ok().flatten().unwrap_or(defaults.addr),

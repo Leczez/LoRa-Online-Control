@@ -77,6 +77,8 @@ mod persistent_log;
 mod protocol;
 mod psram;
 mod si_clock;
+mod settings;
+mod settings_store;
 mod sportident;
 // Disabled by default — see its own doc comment and Cargo.toml's
 // wifi-config-portal feature.
@@ -373,10 +375,11 @@ fn main() -> anyhow::Result<()> {
     // Mutable: the ack-based verification below can revert this to
     // `standard_rf()` mid-boot if the value loaded here goes unacknowledged
     // (see CONFIG_VERIFY_WINDOW).
-    let mut current = {
-        let guard = nvs.lock().unwrap();
-        NodeConfig::load(&guard, default_config())
-    };
+    // Everything the device is set up with (settings_store.rs); the LoRa
+    // part goes on as `current`, which settings mode can change live.
+    let settings = settings_store::load(&nvs.lock().unwrap(), default_config(), DEFAULT_TX_POWER_DBM);
+    log::info!("role {:?}, number {}, sends to {}", settings.role, settings.addr, settings.dest);
+    let mut current = NodeConfig::from_settings(&settings);
 
     // First persistent-log checkpoint of this boot — see persistent_log.rs's
     // doc comment for why this exists at all: a crash later in this same
@@ -414,7 +417,7 @@ fn main() -> anyhow::Result<()> {
 
     // Live-changeable via Setting::TxPowerDbm (see main loop's Command
     // dispatch), saved to NVS on change, restored here on boot.
-    let mut tx_power_dbm: i8 = config::load_tx_power(&nvs.lock().unwrap(), DEFAULT_TX_POWER_DBM);
+    let mut tx_power_dbm: i8 = settings.radio.tx_power_dbm;
     log::info!("TX power {}dBm", tx_power_dbm);
 
     // current.bw_hz/cr fall back to the same 125kHz/4:5 defaults on an

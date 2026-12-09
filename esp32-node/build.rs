@@ -9,7 +9,13 @@ fn main() {
 /// comments) or, when a key isn't there, from the environment. Unset keys
 /// become empty strings (no SSID = OTA disabled on the node).
 fn emit_ota_settings() {
-    const KEYS: [&str; 5] = ["OTA_WIFI_SSID", "OTA_WIFI_PASS", "OTA_WIFI_SSID2", "OTA_WIFI_PASS2", "OTA_BASE_URL"];
+    // OTA_* and the setting defaults a fresh device starts with (all
+    // changeable later over Bluetooth): LOC_ROLE (node|gateway), the
+    // gateway key, the VPS address and key.
+    const KEYS: [&str; 9] = [
+        "OTA_WIFI_SSID", "OTA_WIFI_PASS", "OTA_WIFI_SSID2", "OTA_WIFI_PASS2", "OTA_BASE_URL",
+        "LOC_ROLE", "LOC_GATEWAY_KEY", "LOC_VPS_URL", "LOC_VPS_KEY",
+    ];
     println!("cargo:rerun-if-changed=ota.env");
     let file = std::fs::read_to_string("ota.env").unwrap_or_default();
     let from_file = |key: &str| {
