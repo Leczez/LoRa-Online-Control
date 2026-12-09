@@ -1,7 +1,7 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "lora-server", about = "LoRa daemon: radio I/O, SportIdent reading, punch buffering")]
+#[command(name = "loc-server", about = "LoRa Online Control server: the radio, the punches MeOS reads, and the pages")]
 pub struct Args {
     /// RESET GPIO pin for the SPI radio (BCM, Raspberry Pi only)
     #[arg(long, env = "LOC_RESET_PIN", default_value_t = 25)]
@@ -85,7 +85,7 @@ pub struct Args {
 
     /// The database (SQLite): every punch, where MeOS reads it, and the
     /// settings saved from the pages.
-    #[arg(long, env = "LOC_DB", default_value = "/var/lib/lora-online-control/loc.db")]
+    #[arg(long, env = "LOC_DB", default_value = "/var/lib/loc-server/loc.db")]
     pub db: String,
 
     /// roc-server's 0.4.x database, imported once on the first start
@@ -120,7 +120,7 @@ pub struct Args {
 
     /// Where the esp32-node firmware build for OTA updates is published
     /// (esp32-node.bin + esp32-node.version, put there by deploy.py).
-    #[arg(long, env = "LOC_FIRMWARE_DIR", default_value = "/var/lib/lora-online-control/firmware")]
+    #[arg(long, env = "LOC_FIRMWARE_DIR", default_value = "/var/lib/loc-server/firmware")]
     pub firmware_dir: String,
 
     #[command(flatten)]

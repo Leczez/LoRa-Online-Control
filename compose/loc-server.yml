@@ -1,11 +1,11 @@
-# LoRa Online Control: the base station's one program — the LoRa radio, the
+# LoRa Online Control server (loc-server): the base station's one program — the LoRa radio, the
 # punches MeOS reads (/roc, /mip) and the Radio, MeOS and Monitor pages. For
 # the Raspberry Pi whose SPI/GPIO pins the radio module is wired to.
 #
 # Deployed by scripts/deploy.py, which cross-compiles the binaries into
-# lora-online-control/container/ and validates /etc/lora-online-control/env
+# loc-server/container/ and validates /etc/loc-server/env
 # first. By hand, on the Pi from /opt/lora-online-control:
-#   sudo podman-compose -f compose/lora-online-control.yml up -d --build
+#   sudo podman-compose -f compose/loc-server.yml up -d --build
 #
 # Rootful on purpose (sudo): the hardware access below needs root.
 name: lora-online-control
@@ -15,14 +15,14 @@ x-podman:
   in_pod: false
 
 services:
-  lora-online-control:
+  loc-server:
     build:
-      context: ../lora-online-control/container
+      context: ../loc-server/container
       # Fingerprint of the sources the binaries were built from — deploy.py
       # compares it to skip rebuilding an unchanged program.
       labels:
         - "lora-online-control.fingerprint=${LOC_FP:-}"
-    image: localhost/lora-online-control:latest
+    image: localhost/loc-server:latest
     container_name: lora-online-control
     # A tiny init as PID 1 that forwards signals: PID 1 gets no default
     # SIGTERM handling, so without it a stop waits out the timeout and then
@@ -45,7 +45,7 @@ services:
       - /dev:/dev
       - /run/udev:/run/udev:ro
       # The database (LOC_DB) and published node firmware (LOC_FIRMWARE_DIR).
-      - /var/lib/lora-online-control:/var/lib/lora-online-control
+      - /var/lib/loc-server:/var/lib/loc-server
       # The host's time zone: the beacon sends the base's UTC offset to the
       # nodes, which set SI masters from it (the image itself is UTC).
       - /etc/localtime:/etc/localtime:ro
@@ -55,8 +55,8 @@ services:
       - roc-server-data:/var/lib/roc-server-import:ro
     # Every setting is a LOC_* env var, so the env file is the whole
     # configuration. Override the path for a local test run.
-    env_file: ${LOC_ENV_FILE:-/etc/lora-online-control/env}
-    # Into the system journal: journalctl CONTAINER_NAME=lora-online-control
+    env_file: ${LOC_ENV_FILE:-/etc/loc-server/env}
+    # Into the system journal: journalctl CONTAINER_NAME=loc-server
     logging:
       driver: journald
 

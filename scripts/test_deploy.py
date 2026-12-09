@@ -195,7 +195,7 @@ def test_parse_sets_takes_loc_settings_only():
 
 
 def test_compose_files_exist_and_old_ones_are_gone():
-    assert (deploy.WORKSPACE_ROOT / "compose" / "lora-online-control.yml").is_file()
+    assert (deploy.WORKSPACE_ROOT / "compose" / "loc-server.yml").is_file()
     assert (deploy.WORKSPACE_ROOT / deploy.IMAGE_CONTEXT / "Containerfile").is_file()
     for old in ("lora-server.yml", "roc-server.yml", "dashboard.yml"):
         assert not (deploy.WORKSPACE_ROOT / "compose" / old).exists()
@@ -203,16 +203,16 @@ def test_compose_files_exist_and_old_ones_are_gone():
 
 
 def test_compose_mounts():
-    compose = (deploy.WORKSPACE_ROOT / "compose" / "lora-online-control.yml").read_text()
+    compose = (deploy.WORKSPACE_ROOT / "compose" / "loc-server.yml").read_text()
     for mount in ("- /dev:/dev", "- /run/udev:/run/udev:ro",
                   # The beacon sends the base's UTC offset to the nodes, which
                   # set SI masters from it: a UTC container would set them wrong.
                   "- /etc/localtime:/etc/localtime:ro",
-                  "- /var/lib/lora-online-control:/var/lib/lora-online-control",
+                  "- /var/lib/loc-server:/var/lib/loc-server",
                   "- /var/lib/lora-server:/var/lib/lora-server:ro",
                   "- roc-server-data:/var/lib/roc-server-import:ro"):
         assert mount in compose, mount
-    assert "/etc/lora-online-control/env" in compose
+    assert "/etc/loc-server/env" in compose
 
 
 def test_ota_example_uses_8080():
@@ -222,7 +222,7 @@ def test_ota_example_uses_8080():
 
 
 def test_firmware_dir():
-    assert deploy.FIRMWARE_DIR == "/var/lib/lora-online-control/firmware"
+    assert deploy.FIRMWARE_DIR == "/var/lib/loc-server/firmware"
 
 
 def test_old_firmware_moves_to_the_new_dir():
@@ -238,18 +238,18 @@ def test_failed_start_says_how_to_go_back():
     with pytest.raises(deploy.DeployError) as e:
         deploy.verify(remote, "0", None, 8080, timeout_s=0)
     msg = str(e.value)
-    assert "podman rm -f lora-online-control" in msg
-    assert "/var/lib/lora-online-control/loc.db" in msg, "punches since the upgrade live only there"
+    assert "podman rm -f loc-server" in msg
+    assert "/var/lib/loc-server/loc.db" in msg, "punches since the upgrade live only there"
 
 
 def test_compose_build_uses_host_network():
     # A running Docker daemon on the host drops forwarded traffic from
     # podman's build bridge (no DNS inside the build), so builds use the
     # host's network directly.
-    build = deploy.compose_command("lora-online-control.yml", "build", "abc123")
+    build = deploy.compose_command("loc-server.yml", "build", "abc123")
     assert "--podman-build-args=--network=host" in build
-    assert build.endswith("-f lora-online-control.yml build")
-    up = deploy.compose_command("lora-online-control.yml", "up -d --no-build --force-recreate", "abc123")
+    assert build.endswith("-f loc-server.yml build")
+    up = deploy.compose_command("loc-server.yml", "up -d --no-build --force-recreate", "abc123")
     assert "--podman-build-args" not in up
     assert "GIT_SHA=abc123" in up
 
@@ -272,7 +272,7 @@ def test_fingerprint_follows_file_contents(tmp_path):
 
 def test_service_inputs_cover_shared_crates():
     inputs = deploy.SERVICE.inputs
-    for crate in ("lora-online-control", "monitor-rules", "sx127x", "sx126x"):
+    for crate in ("loc-server", "monitor-rules", "sx127x", "sx126x"):
         assert crate in inputs
     for name in ("Cargo.lock", "VERSION", "Cross.toml"):
         assert name in deploy.COMMON_INPUTS
@@ -280,9 +280,9 @@ def test_service_inputs_cover_shared_crates():
 
 def test_service_files_exclude_built_binaries():
     files = deploy.service_files()
-    assert "lora-online-control/src/main.rs" in files
-    assert "lora-online-control/container/Containerfile" in files
-    assert not any(f.endswith(("/container/lora-online-control", "/container/lora-tui", "/container/lora-server")) for f in files)
+    assert "loc-server/src/main.rs" in files
+    assert "loc-server/container/Containerfile" in files
+    assert not any(f.endswith(("/container/loc-server", "/container/lora-tui", "/container/lora-server")) for f in files)
 
 
 def test_decide_action():
@@ -304,8 +304,8 @@ def test_parse_remote_image():
 
 
 def test_compose_command_labels_fingerprint():
-    cmd = deploy.compose_command("lora-online-control.yml", "build", "sha1", fingerprint="fp9")
-    assert cmd.endswith("-f lora-online-control.yml build")
+    cmd = deploy.compose_command("loc-server.yml", "build", "sha1", fingerprint="fp9")
+    assert cmd.endswith("-f loc-server.yml build")
     assert "LOC_FP=fp9" in cmd
 
 
@@ -350,7 +350,7 @@ class FakeRemote:
 
 
 ENV = "OTA_WIFI_SSID=home"
-VER = "/var/lib/lora-online-control/firmware/esp32-node-{}.version"
+VER = "/var/lib/loc-server/firmware/esp32-node-{}.version"
 
 
 @pytest.fixture
@@ -398,7 +398,7 @@ def test_missing_wifi_details_refused_before_building():
 
 
 def test_publish_writes_bin_before_version_via_rename():
-    cmds = deploy.publish_firmware_commands("/tmp/fw.X", "/var/lib/lora-online-control/firmware", "pcb-v1")
+    cmds = deploy.publish_firmware_commands("/tmp/fw.X", "/var/lib/loc-server/firmware", "pcb-v1")
     joined = "\n".join(cmds)
     bin_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node-pcb-v1.bin"))
     ver_mv = next(i for i, c in enumerate(cmds) if c.startswith("mv") and c.endswith("/esp32-node-pcb-v1.version"))

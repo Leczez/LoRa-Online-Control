@@ -1150,7 +1150,7 @@ mod tests {
 
     #[test]
     fn page_is_static_and_does_not_meta_refresh() {
-        assert!(PAGE_HTML.contains("<title>LoRa Online Control — Radio</title>"));
+        assert!(PAGE_HTML.contains("<title>LoRa Online Control server — Radio</title>"));
         assert!(!PAGE_HTML.contains("http-equiv=\"refresh\""));
         assert!(PAGE_HTML.contains("/status.json"));
     }

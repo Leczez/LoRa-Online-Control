@@ -1,9 +1,9 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "lora-tui", about = "Interactive terminal UI that attaches to a running LoRa Online Control")]
+#[command(name = "lora-tui", about = "Interactive terminal UI that attaches to a running LoRa Online Control server")]
 struct Args {
-    /// Base URL of LoRa Online Control's web server to attach to.
+    /// Base URL of the LoRa Online Control server to attach to.
     #[arg(long, env = "LOC_SERVER_URL", default_value = "http://127.0.0.1:8080")]
     server_url: String,
 
@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    lora_online_control::backend::attach(&args.server_url, args.dest)
+    loc_server::backend::attach(&args.server_url, args.dest)
 }
 
 #[cfg(test)]

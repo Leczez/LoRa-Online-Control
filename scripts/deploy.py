@@ -3,9 +3,9 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Deploy LoRa Online Control to a host as a podman-compose container.
+"""Deploy the LoRa Online Control server (loc-server) to a host as a podman-compose container.
 
-    scripts/deploy.py lora-online-control lora-base-station
+    scripts/deploy.py loc-server lora-base-station
     scripts/deploy.py all lora-base-station --set LOC_POWER=10      (all = the same)
     scripts/deploy.py all lora-base-station --dry-run
     scripts/deploy.py esp32-node lora-base-station   (publish node firmware for OTA updates)
@@ -19,7 +19,7 @@ the host; the container runs rootful under podman-compose with
 Asks for the remote sudo password once, up front (or not at all if
 passwordless sudo works), and reuses it for every privileged step over one
 shared ssh connection. Before building anything it reads the env file from
-the host (/etc/lora-online-control/env), adds required keys that are
+the host (/etc/loc-server/env), adds required keys that are
 missing, applies --set overrides and validates the result; nothing on the
 host changes if validation fails. After starting the container it waits
 for the radio and the web server to come up and fails loudly if not.
@@ -37,7 +37,7 @@ the host.
 
 `esp32-node` builds the node firmware here for every board (needs the esp
 toolchain: ~/export-esp.sh) and publishes one app image per board to the
-host's /var/lib/lora-online-control/firmware, where the server gives it to
+host's /var/lib/loc-server/firmware, where the server gives it to
 nodes that are told to update over Wi-Fi
 (docs/devices/esp32-s3/ota-updates.md). Refuses without Wi-Fi details in
 esp32-node/ota.env.
@@ -68,12 +68,12 @@ from pathlib import Path
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
 REMOTE_DIR = "/opt/lora-online-control"
-NAME = "lora-online-control"
-COMPOSE_FILE = "lora-online-control.yml"
-TARGETS = ("lora-online-control", "all")
+NAME = "loc-server"
+COMPOSE_FILE = "loc-server.yml"
+TARGETS = ("loc-server", "all")
 # Everything is compiled on the deploying machine (cross); the host only gets
 # the compose files and the runtime image context with the binaries.
-IMAGE_CONTEXT = "lora-online-control/container"
+IMAGE_CONTEXT = "loc-server/container"
 SYNC_PATHS = ["compose", IMAGE_CONTEXT]
 # The three 0.4.x containers this one replaces.
 OLD_CONTAINERS = ("lora-server", "roc-server", "dashboard")
@@ -89,15 +89,15 @@ class Service:
     inputs: tuple[str, ...]  # repo paths whose contents decide whether a rebuild is needed
 
 
-SERVICE = Service(NAME, ("lora-online-control", "lora-tui"), IMAGE_CONTEXT,
-                  ("lora-online-control", "sx127x", "sx126x", "monitor-rules"))
+SERVICE = Service(NAME, ("loc-server", "lora-tui"), IMAGE_CONTEXT,
+                  ("loc-server", "sx127x", "sx126x", "monitor-rules"))
 # Inputs every build shares (workspace manifest, lockfile, version, cross config).
 COMMON_INPUTS = ("Cargo.toml", "Cargo.lock", "VERSION", "Cross.toml")
 FINGERPRINT_LABEL = "lora-online-control.fingerprint"
 
 # esp32-node OTA firmware (docs/superpowers/specs/2026-12-05-ota-updates-design.md).
 OTA_ENV_PATH = WORKSPACE_ROOT / "esp32-node" / "ota.env"
-FIRMWARE_DIR = "/var/lib/lora-online-control/firmware"   # LOC_FIRMWARE_DIR's default
+FIRMWARE_DIR = "/var/lib/loc-server/firmware"   # LOC_FIRMWARE_DIR's default
 FIRMWARE_SLOT_SIZE = 0x1F0000                       # one app slot in esp32-node/partitions.csv
 ESP32_NODE_ELF = "esp32-node/target/xtensa-esp32s3-espidf/release/esp32-node"
 # One OTA image per node board (esp32-node's board-* features).
@@ -114,11 +114,11 @@ RUST_TARGETS = {
 }
 
 LOC_ENV_TEMPLATE = """\
-# LoRa Online Control configuration, read by its container
-# (compose/lora-online-control.yml). Change values with:
+# LoRa Online Control server configuration, read by its container
+# (compose/loc-server.yml). Change values with:
 #   scripts/deploy.py all <host> --set KEY=VALUE   (validates them first)
 # or edit here and run, from /opt/lora-online-control/compose:
-#   sudo podman-compose -f lora-online-control.yml up -d --force-recreate
+#   sudo podman-compose -f loc-server.yml up -d --force-recreate
 LOC_RESET_PIN=25
 # SF12 trades bitrate for range (see docs/protocols/lora_online_control_protocol.md,
 # "RF Parameters") — must match every node's own setting exactly, since
@@ -333,7 +333,7 @@ class EnvSpec:
 
 
 LOC_ENV = EnvSpec(
-    "/etc/lora-online-control/env", LOC_ENV_TEMPLATE,
+    "/etc/loc-server/env", LOC_ENV_TEMPLATE,
     ("LOC_RESET_PIN", "LOC_SF", "LOC_BW_HZ", "LOC_CR", "LOC_SYNC_WORD",
      "LOC_FREQ", "LOC_ADDR", "LOC_POWER", "LOC_HEARTBEAT_INTERVAL", "LOC_LISTEN", "LOC_LEGACY_LISTEN"),
     validate_loc_env,
@@ -388,7 +388,7 @@ def plan_env(spec: EnvSpec, existing: str | None, sets: dict[str, str],
     return EnvPlan(spec, existing, new_text, created or new_text != existing, created, added, errors, warnings)
 
 
-# 0.4.x setting → LOC_ setting; mirrors lora-online-control/src/legacy_env.rs
+# 0.4.x setting → LOC_ setting; mirrors loc-server/src/legacy_env.rs
 # (which reads the old names at run time during 0.5.x). First match wins, so
 # roc-server's competition ID (what MeOS used) beats lora-server's.
 _SAME = ("RESET_PIN", "DIO0_PIN", "SF", "BW_HZ", "CR", "SYNC_WORD", "FREQ", "ADDR", "POWER",
@@ -435,7 +435,7 @@ def split_host_error(lora: str | None, roc: str | None, dashboard: str | None) -
         host = re.sub(r"^https?://", "", url).split("/")[0].rsplit(":", 1)[0]
         if url and host not in _LOCAL_HOSTS:
             return (f"{key}={url} points at {host}: this host ran 0.4.x services split across machines, which "
-                    f"the upgrade doesn't handle. Run LoRa Online Control on the base station only: copy "
+                    f"the upgrade doesn't handle. Run the LoRa Online Control server on the base station only: copy "
                     f"roc-server's database (podman volume roc-server-data) there first, then deploy")
     return None
 
@@ -757,7 +757,7 @@ def sync_sources(remote: Remote) -> None:
     user = remote.run("whoami").stdout.strip()
     remote.sudo(f"mkdir -p {REMOTE_DIR} && chown {shlex.quote(user)} {REMOTE_DIR}")
     info(f"syncing compose files and the image context to {remote.host}:{REMOTE_DIR}")
-    # --relative keeps e.g. lora-online-control/container/ at the same path on
+    # --relative keeps e.g. loc-server/container/ at the same path on
     # the host; --delete only acts inside the synced folders (so 0.4.x's
     # compose files go, and their container dirs are left alone).
     rsync = subprocess.run(
@@ -821,7 +821,7 @@ MOVE_OLD_FIRMWARE = (
 ROLLBACK_HINT = (
     f"To go back to 0.4.x: `ssh <host> sudo podman rm -f {NAME}`, then run the 0.4.x scripts/deploy.py "
     "(check out the commit deployed before) with `all <host>` — its env files, volumes and databases were "
-    "left as they were. Punches received since the upgrade are only in /var/lib/lora-online-control/loc.db."
+    "left as they were. Punches received since the upgrade are only in /var/lib/loc-server/loc.db."
 )
 
 
@@ -880,7 +880,7 @@ def deploy(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
         # lora-tui on the host too: `ssh host lora-tui` keeps working (it
         # attaches to the container's web port over host networking).
         remote.sudo(f"install -m 755 {REMOTE_DIR}/{IMAGE_CONTEXT}/lora-tui /usr/local/bin/lora-tui")
-    remote.sudo("mkdir -p /var/lib/lora-online-control /var/lib/lora-server")
+    remote.sudo("mkdir -p /var/lib/loc-server /var/lib/lora-server")
     write_env(remote, plan)
 
     if action == "build":
@@ -920,11 +920,11 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("what", choices=[*TARGETS, "esp32-node"],
-                        help="`lora-online-control` (or `all`) = the base station's program; "
+                        help="`loc-server` (or `all`) = the base station's program; "
                              "`esp32-node` = publish node firmware for OTA updates")
     parser.add_argument("host", help="ssh destination, e.g. lora-base-station or pi@raspberrypi.local")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="change a setting in /etc/lora-online-control/env (LOC_*), repeatable, "
+                        help="change a setting in /etc/loc-server/env (LOC_*), repeatable, "
                              "e.g. --set LOC_POWER=10")
     parser.add_argument("--dry-run", action="store_true",
                         help="only read and validate the host's config and show what would change")

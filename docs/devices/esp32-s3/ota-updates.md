@@ -15,7 +15,7 @@ fill it in:
 |---|---|
 | `OTA_WIFI_SSID`, `OTA_WIFI_PASS` | your home network |
 | `OTA_WIFI_SSID2`, `OTA_WIFI_PASS2` | optional second network, tried when the first fails |
-| `OTA_BASE_URL` | where LoRa Online Control runs; default `http://lora-base-station.local:8080` (mDNS; nodes built before 0.5.0 use `:8082`, which the server still answers on). Use the Pi's IP if `.local` names don't resolve on your network |
+| `OTA_BASE_URL` | where the LoRa Online Control server runs; default `http://lora-base-station.local:8080` (mDNS; nodes built before 0.5.0 use `:8082`, which the server still answers on). Use the Pi's IP if `.local` names don't resolve on your network |
 
 The details are compiled into the firmware, so a later update can also
 change them.
@@ -62,7 +62,7 @@ uv run scripts/deploy.py esp32-node lora-base-station
 
 This builds the firmware for **both boards** (same version), makes the app
 images, and copies `esp32-node-proto.*` and `esp32-node-pcb-v1.*` with their
-version lines to `/var/lib/lora-online-control/firmware` on the Pi. the server's
+version lines to `/var/lib/loc-server/firmware` on the Pi. the server's
 page then shows "Node firmware (proto)" and "(pcb-v1)". The script refuses
 without `OTA_WIFI_SSID` (nodes updated to such a build could only be updated
 over USB again), refuses if either build fails or doesn't fit a slot, and
@@ -72,7 +72,7 @@ skips boards whose build is already published.
 read it). The server therefore only hands it out while a node is updating
 (requested within the last 5 minutes and not finished); the rest of the
 time, including at competitions, `/firmware/…` answers 404. The file itself
-stays on the Pi in `/var/lib/lora-online-control/firmware` — delete it there if the
+stays on the Pi in `/var/lib/loc-server/firmware` — delete it there if the
 Pi goes somewhere you don't trust.
 
 Only a **newer** version installs (SemVer from the repo's `VERSION` file),
