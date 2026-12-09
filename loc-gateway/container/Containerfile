@@ -1,0 +1,6 @@
+# Runtime image for loc-gateway (the Pi as a LoRa gateway). The binary is
+# cross-compiled on the deploying machine (scripts/deploy.py, via `cross`)
+# and copied next to this file before the build.
+FROM debian:trixie-slim
+COPY loc-gateway /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/loc-gateway"]
