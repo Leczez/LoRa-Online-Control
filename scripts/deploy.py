@@ -1205,7 +1205,8 @@ def verify_relay(remote: Remote, since_epoch: str, values: dict[str, str], timeo
     up = False
     while time.monotonic() < deadline:
         time.sleep(2)
-        journal = remote.run(f"journalctl CONTAINER_NAME=loc-relay --since @{since_epoch} -o cat --no-pager", check=False)
+        # sudo: the ssh user usually isn't in the journal group on a VPS.
+        journal = remote.sudo(f"journalctl CONTAINER_NAME=loc-relay --since @{since_epoch} -o cat --no-pager", check=False)
         lines = [l for l in journal.stdout.splitlines() if l.strip()]
         if any(l.startswith("Error:") for l in lines):
             raise DeployError("loc-relay failed to start:\n  " + "\n  ".join(lines[-8:]))

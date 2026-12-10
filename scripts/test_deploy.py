@@ -709,3 +709,38 @@ def test_behind_proxy_compose_uses_the_host_network_and_publishes_nothing():
     assert "network_mode: host" in text and "container_name: loc-relay" in text
     assert "ports:" not in text, "Docker's firewall drops forwarded traffic into a Podman network: host network instead"
     assert "image: docker.io/library/caddy" not in text, "the proxy is the one that already exists"
+
+
+def test_verify_relay_reads_the_journal_with_sudo():
+    # On a VPS the ssh user usually isn't in the journal group: journalctl must run through sudo.
+    import subprocess
+
+    calls = []
+
+    def done(stdout="", code=0):
+        return subprocess.CompletedProcess(args="", returncode=code, stdout=stdout, stderr="")
+
+    class FakeRemote:
+        host = "vps"
+
+        def run(self, command, **kw):
+            calls.append(("run", command))
+            if "journalctl" in command:
+                return done("")  # a plain user sees nothing
+            return done("ok")
+
+        def sudo(self, script, **kw):
+            calls.append(("sudo", script))
+            if "journalctl" in script:
+                return done("[INFO  loc_relay::web] loc-relay listening on 127.0.0.1:8081\n")
+            return done("")
+
+    values = {"LOC_RELAY_DOMAIN": "relay.example.net", "LOC_RELAY_PROXY": "existing", "LOC_RELAY_LISTEN": "127.0.0.1:8081"}
+    original_sleep = deploy.time.sleep
+    deploy.time.sleep = lambda s: None
+    try:
+        deploy.verify_relay(FakeRemote(), "0", values, timeout_s=5)
+    finally:
+        deploy.time.sleep = original_sleep
+    assert any(kind == "sudo" and "journalctl" in cmd for kind, cmd in calls)
+    assert not any(kind == "run" and "journalctl" in cmd for kind, cmd in calls)
