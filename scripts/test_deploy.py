@@ -583,3 +583,68 @@ def test_dry_run_all_on_a_05_host(monkeypatch, capsys):
     assert "/etc/loc-server/env will change" in out and "-LOC_SF=11" in out
     assert "/etc/loc-gateway/env doesn't exist yet" in out
     assert "would deploy loc-server, loc-gateway" in out
+
+
+# ---- loc-relay (the VPS relay) ------------------------------------------------
+
+def test_relay_is_a_target_but_not_part_of_all():
+    assert "loc-relay" in deploy.TARGETS
+    assert deploy.targets("loc-relay") == ["loc-relay"]
+    assert deploy.targets("all") == ["loc-server", "loc-gateway"], "the relay is a different host"
+
+
+def test_relay_service_builds_the_relay():
+    s = deploy.SERVICES["loc-relay"]
+    assert (s.package, s.binaries, s.compose_file) == ("loc-relay", ("loc-relay",), "loc-relay.yml")
+    assert "loc-gateway-core" in s.inputs and "loc-relay" in s.inputs
+    assert "loc-relay/container" in deploy.SYNC_PATHS
+
+
+@pytest.mark.parametrize("domain", ["", "relay.example.org", "not a host", "https://relay.org", "relay.org:443",
+                                    "relay.org/x", "203.0.113.7", "-bad.org", "nodots"])
+def test_relay_env_rejects_bad_domains(domain):
+    errors, _ = deploy.validate_relay_env({"LOC_RELAY_DOMAIN": domain, "LOC_RELAY_LISTEN": "0.0.0.0:8081"})
+    assert any("LOC_RELAY_DOMAIN" in e for e in errors), domain
+
+
+def test_relay_env_accepts_a_real_domain_and_has_defaults():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {"LOC_RELAY_DOMAIN": "relay.orienteering.example"}, {})
+    assert plan.errors == []
+    assert plan.values["LOC_RELAY_LISTEN"] == "0.0.0.0:8081"
+    assert plan.values["LOC_RELAY_DB"] == "/var/lib/loc-relay/relay.db"
+    assert plan.spec.path == "/etc/loc-relay/env"
+
+
+def test_relay_env_without_a_domain_is_an_error_not_a_placeholder_deploy():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {}, {})
+    assert any("LOC_RELAY_DOMAIN" in e for e in plan.errors)
+
+
+def test_split_relay_sets():
+    relay, rest = deploy.split_relay_sets(["LOC_RELAY_DOMAIN=r.example.org", "LOC_GW_POWER=10", "LOC_ADDR=1"])
+    assert relay == {"LOC_RELAY_DOMAIN": "r.example.org"}
+    assert rest == ["LOC_GW_POWER=10", "LOC_ADDR=1"]
+
+
+def test_relay_settings_are_refused_for_other_targets_and_vice_versa():
+    with pytest.raises(deploy.DeployError, match="relay"):
+        deploy.check_relay_sets("loc-server", {"LOC_RELAY_DOMAIN": "x.org"}, [])
+    with pytest.raises(deploy.DeployError, match="loc-relay"):
+        deploy.check_relay_sets("loc-relay", {}, ["LOC_ADDR=1"])
+    deploy.check_relay_sets("loc-relay", {"LOC_RELAY_DOMAIN": "x.org"}, [])
+    deploy.check_relay_sets("loc-server", {}, ["LOC_ADDR=1"])
+
+
+def test_relay_caddyfile_proxies_to_the_relay():
+    text = (deploy.WORKSPACE_ROOT / "loc-relay" / "Caddyfile").read_text()
+    assert "{$LOC_RELAY_DOMAIN}" in text
+    assert "reverse_proxy loc-relay:8081" in text
+
+
+def test_relay_compose_publishes_only_caddys_ports():
+    text = (deploy.WORKSPACE_ROOT / "compose" / "loc-relay.yml").read_text()
+    assert "container_name: loc-relay" in text and "caddy" in text
+    for port in ('"80:80"', '"443:443"'):
+        assert port in text
+    assert "8081:8081" not in text, "the relay itself is never published"
+    assert "/etc/loc-relay/Caddyfile" in text and "lora-online-control.fingerprint" in text

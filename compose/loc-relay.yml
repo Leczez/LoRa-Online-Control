@@ -1,0 +1,57 @@
+# loc-relay: the LoRa Online Control relay for the VPS, with Caddy in front
+# of it for automatic HTTPS. Remote LoRa gateways sync to it; the local
+# server pulls from it. Only Caddy's ports are published: the relay is
+# reachable only through it.
+#
+# Deployed by scripts/deploy.py (`deploy.py loc-relay <host> --set
+# LOC_RELAY_DOMAIN=relay.example.org`), which cross-compiles the binary into
+# loc-relay/container/ and writes /etc/loc-relay/env and the Caddyfile. By
+# hand, on the host from /opt/lora-online-control/compose:
+#   sudo podman-compose -f loc-relay.yml up -d --build
+# Needs a DNS name pointing at this host and ports 80/443 free. Rootless
+# Podman also needs: sysctl net.ipv4.ip_unprivileged_port_start=80
+name: lora-online-control-relay
+
+x-podman:
+  in_pod: false
+
+services:
+  loc-relay:
+    build:
+      context: ../loc-relay/container
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP:-}"
+    image: localhost/loc-relay:latest
+    container_name: loc-relay
+    init: true
+    restart: always
+    env_file: /etc/loc-relay/env
+    volumes:
+      # The punches not yet fetched by a local server.
+      - /var/lib/loc-relay:/var/lib/loc-relay
+    logging:
+      driver: journald
+
+  caddy:
+    image: docker.io/library/caddy:2
+    container_name: loc-relay-caddy
+    restart: always
+    depends_on:
+      - loc-relay
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    # LOC_RELAY_DOMAIN for the Caddyfile comes from the same settings file.
+    env_file: /etc/loc-relay/env
+    volumes:
+      - /etc/loc-relay/Caddyfile:/etc/caddy/Caddyfile:ro
+      # The certificates: keep them, or Let's Encrypt's rate limits bite.
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: journald
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -78,11 +78,11 @@ WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_DIR = "/opt/lora-online-control"
 NAME = "loc-server"
 COMPOSE_FILE = "loc-server.yml"
-TARGETS = ("loc-server", "loc-gateway", "all")
+TARGETS = ("loc-server", "loc-gateway", "loc-relay", "all")
 # Everything is compiled on the deploying machine (cross); the host only gets
 # the compose files and the runtime image context with the binaries.
 IMAGE_CONTEXT = "loc-server/container"
-SYNC_PATHS = ["compose", IMAGE_CONTEXT, "loc-gateway/container"]
+SYNC_PATHS = ["compose", IMAGE_CONTEXT, "loc-gateway/container", "loc-relay/container"]
 # The three 0.4.x containers this one replaces.
 OLD_CONTAINERS = ("lora-server", "roc-server", "dashboard")
 OLD_ENV_PATHS = {"lora-server": "/etc/lora-server/env", "roc-server": "/etc/roc-server/env",
@@ -105,13 +105,17 @@ SERVICES = {
     # The Pi with its wired radio as a LoRa gateway.
     "loc-gateway": Service("loc-gateway", "loc-gateway", ("loc-gateway",), "loc-gateway/container",
                            ("loc-gateway", "loc-gateway-core", "sx127x"), "loc-gateway.yml"),
+    # The relay for the VPS (a different host: not part of `all`).
+    "loc-relay": Service("loc-relay", "loc-relay", ("loc-relay",), "loc-relay/container",
+                         ("loc-relay", "loc-gateway-core"), "loc-relay.yml"),
 }
 SERVICE = SERVICES["loc-server"]
 
 
 def targets(what: str) -> list[str]:
-    """The services a deploy target covers: `all` = the server and the Pi gateway."""
-    return list(SERVICES) if what == "all" else [what]
+    """The services a deploy target covers: `all` = the server and the Pi
+    gateway (the relay is for the VPS, a different host)."""
+    return ["loc-server", "loc-gateway"] if what == "all" else [what]
 # Inputs every build shares (workspace manifest, lockfile, version, cross config).
 COMMON_INPUTS = ("Cargo.toml", "Cargo.lock", "VERSION", "Cross.toml")
 FINGERPRINT_LABEL = "lora-online-control.fingerprint"
@@ -398,6 +402,65 @@ GW_ENV = EnvSpec(
     validate_gw_env,
 )
 ENV_SPECS = {"loc-server": LOC_ENV, "loc-gateway": GW_ENV}
+
+# ---- the relay (loc-relay, on the VPS) ---------------------------------------
+PLACEHOLDER_RELAY_DOMAIN = "relay.example.org"
+RELAY_ENV_TEMPLATE = f"""\
+# loc-relay settings, written by scripts/deploy.py.
+# The domain Caddy gets a certificate for; its DNS must point at this host
+# and ports 80/443 must be reachable.
+LOC_RELAY_DOMAIN={PLACEHOLDER_RELAY_DOMAIN}
+# Where the relay listens inside the compose network (Caddy proxies to it).
+LOC_RELAY_LISTEN=0.0.0.0:8081
+# Punches not yet fetched by a local server.
+LOC_RELAY_DB=/var/lib/loc-relay/relay.db
+"""
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
+
+
+def validate_relay_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
+    """The relay's settings. Returns (errors, warnings)."""
+    errors: list[str] = []
+    domain = values.get("LOC_RELAY_DOMAIN", "")
+    if domain in ("", PLACEHOLDER_RELAY_DOMAIN):
+        errors.append("LOC_RELAY_DOMAIN must be set to your relay's domain (e.g. --set LOC_RELAY_DOMAIN=relay.yourdomain.org)")
+    elif not DOMAIN_RE.match(domain):
+        errors.append(f"LOC_RELAY_DOMAIN={domain} isn't a domain name (no https://, port or path; Let's Encrypt can't "
+                      "issue certificates for bare IP addresses)")
+    _check_listen(values, "LOC_RELAY_LISTEN", errors, may_be_empty=False)
+    if not values.get("LOC_RELAY_DB", "").startswith("/"):
+        errors.append("LOC_RELAY_DB must be an absolute path")
+    return errors, []
+
+
+RELAY_ENV = EnvSpec(
+    "/etc/loc-relay/env", RELAY_ENV_TEMPLATE,
+    ("LOC_RELAY_DOMAIN", "LOC_RELAY_LISTEN", "LOC_RELAY_DB"),
+    validate_relay_env,
+)
+
+
+def split_relay_sets(sets: list[str]) -> tuple[dict[str, str], list[str]]:
+    """--set items: (the LOC_RELAY_* ones as a dict, the rest untouched)."""
+    relay: dict[str, str] = {}
+    rest: list[str] = []
+    for item in sets:
+        key, sep, value = item.partition("=")
+        if sep and key.startswith("LOC_RELAY_"):
+            if not ENV_LINE.match(f"{key}={value}"):
+                raise DeployError(f"--set {item!r}: expected KEY=VALUE")
+            relay[key] = value
+        else:
+            rest.append(item)
+    return relay, rest
+
+
+def check_relay_sets(what: str, relay_sets: dict[str, str], rest: list[str]) -> None:
+    if relay_sets and what != "loc-relay":
+        raise DeployError("--set LOC_RELAY_*: that's the relay's setting, which this deploy doesn't include "
+                          "(deploy the relay with `deploy.py loc-relay <vps-host>`)")
+    if rest and what == "loc-relay":
+        raise DeployError(f"--set {rest[0]}: not a relay setting; the loc-relay target only takes LOC_RELAY_*")
 
 
 @dataclass
@@ -1091,17 +1154,106 @@ def deploy(remote: Remote, plans: dict[str, EnvPlan], rust_target: str, sha: str
         verify_gateway(remote, since)
 
 
+def verify_relay(remote: Remote, since_epoch: str, domain: str, timeout_s: int = 60) -> None:
+    """Waits for the relay (journal) and Caddy; then asks for https://domain/health
+    — which fails until DNS points here and Caddy has its certificate, so that
+    part only warns."""
+    info("waiting for the relay")
+    deadline = time.monotonic() + timeout_s
+    up = False
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        journal = remote.run(f"journalctl CONTAINER_NAME=loc-relay --since @{since_epoch} -o cat --no-pager", check=False)
+        lines = [l for l in journal.stdout.splitlines() if l.strip()]
+        if any(l.startswith("Error:") for l in lines):
+            raise DeployError("loc-relay failed to start:\n  " + "\n  ".join(lines[-8:]))
+        if any("loc-relay listening on" in l for l in lines):
+            up = True
+            break
+    if not up:
+        raise DeployError(f"loc-relay didn't report listening within {timeout_s}s — check `journalctl CONTAINER_NAME=loc-relay`")
+    caddy = remote.sudo("podman ps --format '{{.Names}}'", check=False).stdout.split()
+    if "loc-relay-caddy" not in caddy:
+        raise DeployError("Caddy (loc-relay-caddy) isn't running — check `journalctl CONTAINER_NAME=loc-relay-caddy`")
+    info(f"checking https://{domain}/health (a certificate can take a minute)")
+    for _ in range(6):
+        if remote.run(f"curl -fsS --max-time 10 https://{domain}/health", check=False).returncode == 0:
+            info(f"https://{domain}/health answers")
+            return
+        time.sleep(5)
+    warn(f"https://{domain}/health doesn't answer yet: check that {domain} points at this host and that ports 80 and "
+         "443 are open (journalctl CONTAINER_NAME=loc-relay-caddy shows the certificate request)")
+
+
+def deploy_relay(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> None:
+    if shutil.which("rsync") is None:
+        raise DeployError("rsync not found locally")
+    ensure_podman_compose(remote)
+    fingerprint = service_fingerprint("loc-relay")
+    image = parse_remote_image(remote.sudo(remote_image_script("loc-relay"), check=False).stdout)
+    caddyfile = (WORKSPACE_ROOT / "loc-relay" / "Caddyfile").read_text()
+    remote_caddyfile = read_remote_file(remote, "/etc/loc-relay/Caddyfile")
+    action = decide_action(fingerprint, image, plan.changed or remote_caddyfile != caddyfile)
+    info({"build": "loc-relay: changed — building",
+          "restart": "loc-relay: code unchanged, restarting (settings changed or not running)",
+          "unchanged": "loc-relay: unchanged — left running"}[action])
+    if action == "unchanged":
+        return
+    if action == "build":
+        cross_build(rust_target, sha, ["loc-relay"])
+    sync_sources(remote)
+    remote.sudo("mkdir -p /var/lib/loc-relay /etc/loc-relay")
+    write_env(remote, plan)
+    tmp = "/tmp/loc-relay-Caddyfile.new"
+    remote.write_file(caddyfile, tmp)
+    remote.sudo(f"install -m 644 {tmp} /etc/loc-relay/Caddyfile && rm -f {tmp}")
+    if action == "build":
+        info("building the loc-relay image")
+        compose(remote, "loc-relay", "build", sha, fingerprint)
+    since = remote.run("date +%s").stdout.strip()
+    info("starting loc-relay and Caddy")
+    compose(remote, "loc-relay", "up -d --no-build --force-recreate", sha)
+    remote.sudo("podman image prune -f >/dev/null", check=False)
+    verify_relay(remote, since, plan.values["LOC_RELAY_DOMAIN"])
+
+
+def deploy_relay_main(remote: Remote, relay_sets: dict[str, str], dry_run: bool) -> int:
+    info(f"connecting to {remote.host}")
+    arch = remote.run("uname -m").stdout.strip()
+    rust_target = RUST_TARGETS.get(arch, "")
+    if not rust_target:
+        raise DeployError(f"unsupported remote architecture: {arch}")
+    sha = git_sha()
+    plan = plan_env(RELAY_ENV, read_remote_file(remote, RELAY_ENV.path), relay_sets, {})
+    show_env_plan(plan)
+    if plan.errors:
+        raise DeployError(f"fix the settings above before deploying (nothing on {remote.host} was changed)")
+    if dry_run:
+        info(f"dry run: would deploy loc-relay version {sha} to {remote.host} ({arch}); nothing changed")
+        return 0
+    remote.authenticate_sudo()
+    deploy_relay(remote, plan, rust_target, sha)
+    domain = plan.values["LOC_RELAY_DOMAIN"]
+    info(f"deploy complete: loc-relay {sha} on {remote.host}")
+    print(f"    remote gateways: internet server address https://{domain}, key = the competition ID")
+    print(f"    local server:    LOC_RELAY_URL=https://{domain}")
+    print(f"    clear punches:   https://{domain}/clear")
+    print(f"    logs: ssh {remote.host} journalctl -f CONTAINER_NAME=<loc-relay|loc-relay-caddy>")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Keep stdout and stderr lines in order when piped (e.g. into a log).
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("what", choices=[*TARGETS, "esp32-node"],
                         help="`loc-server` = the server, `loc-gateway` = the Pi as a LoRa gateway, `all` = both; "
+                             "`loc-relay` = the relay on the VPS (with Caddy); "
                              "`esp32-node` = publish node firmware for OTA updates")
     parser.add_argument("host", help="ssh destination, e.g. lora-base-station or pi@raspberrypi.local")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="change a setting in /etc/loc-server/env (LOC_*) or /etc/loc-gateway/env "
-                             "(LOC_GW_*), repeatable, e.g. --set LOC_GW_POWER=10")
+                        help="change a setting in /etc/loc-server/env (LOC_*), /etc/loc-gateway/env "
+                             "(LOC_GW_*) or /etc/loc-relay/env (LOC_RELAY_*), repeatable, e.g. --set LOC_GW_POWER=10")
     parser.add_argument("--dry-run", action="store_true",
                         help="only read and validate the host's config and show what would change")
     args = parser.parse_args(argv)
@@ -1113,7 +1265,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise DeployError("--set doesn't apply to esp32-node")
             ota_env = OTA_ENV_PATH.read_text() if OTA_ENV_PATH.exists() else None
             return deploy_firmware(remote, dry_run=args.dry_run, ota_env_text=ota_env)
-        server_sets, gw_sets = parse_sets(args.set)
+        relay_sets, rest_sets = split_relay_sets(args.set)
+        check_relay_sets(args.what, relay_sets, rest_sets)
+        if args.what == "loc-relay":
+            return deploy_relay_main(remote, relay_sets, args.dry_run)
+        server_sets, gw_sets = parse_sets(rest_sets)
         names = targets(args.what)
         if gw_sets and "loc-gateway" not in names:
             raise DeployError("--set LOC_GW_*: that's the gateway's setting, which this deploy doesn't include")
