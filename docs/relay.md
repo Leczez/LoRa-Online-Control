@@ -67,4 +67,11 @@ punches**. Gateways keep working after a clear.
 - A gateway answered 401: the competition ID has a space or other character
   outside `A-Za-z0-9._-`, or the relay is at its limit of 1000 IDs.
 - Punches wait on the relay while your local server is off: they are fetched
-  when it is back (up to 20 000 per ID).
+  when it is back (up to 20 000 per ID, for up to 30 days; older ones are
+  dropped).
+- The local server's page shows a red line under "Clear relay punches" when the
+  relay can't be reached or the competition ID has characters the relay refuses
+  (only letters, digits, `.`, `_`, `-`, at most 64): change the ID here and on
+  the remote gateways.
+- The relay has no rate limiting of its own. It is public: if it ever gets
+  hammered, limit connections in front of it (Caddy or the VPS firewall).

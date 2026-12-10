@@ -11,8 +11,14 @@ use rusqlite::{params, Connection};
 
 /// Frames older than this are dropped.
 const FRAME_TTL_MS: i64 = 10 * 60 * 1000;
-/// IDs with nothing stored and no sync for this long are forgotten.
+/// IDs with nothing stored and no sync for this long are forgotten, and
+/// punches nobody has fetched for this long are dropped (the relay is a
+/// buffer, not an archive; it also frees IDs filled by junk).
 const IDLE_FORGET_MS: i64 = 30 * 24 * 3600 * 1000;
+const PUNCH_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
+/// What one gateway's outbox may hold.
+const MAX_OUTBOX_COMMANDS: usize = 100;
+const MAX_GATEWAY_CMDS: usize = 16;
 
 /// What a relay accepts before it refuses (so a public relay can't be filled).
 #[derive(Debug, Clone, Copy)]
@@ -21,11 +27,12 @@ pub struct Limits {
     pub total_punches: usize,
     pub ids: usize,
     pub frames_per_id: usize,
+    pub gateways_per_id: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { per_id_punches: 20_000, total_punches: 200_000, ids: 1000, frames_per_id: 1000 }
+        Self { per_id_punches: 20_000, total_punches: 200_000, ids: 1000, frames_per_id: 1000, gateways_per_id: 64 }
     }
 }
 
@@ -37,9 +44,13 @@ pub enum Saved {
     Full,
 }
 
-/// A new competition ID beyond the relay's limit.
+/// Why a gateway's sync was refused a place: a new competition ID beyond the
+/// relay's limit, or one ID with too many gateways.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdLimit;
+pub enum Refused {
+    Ids,
+    Gateways,
+}
 
 /// The latest sync of one gateway.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +67,7 @@ pub struct GatewayRow {
 
 /// A competition ID: 1-64 of `A-Za-z0-9._-`.
 pub fn valid_competition(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    loc_gateway_core::relay::valid_competition_id(id)
 }
 
 struct FrameItem {
@@ -194,14 +205,16 @@ impl Store {
         mem.next_frame_item = next;
     }
 
-    pub fn touch_gateway(&self, cid: &str, gateway: u16, req: &SyncRequest, now_ms: i64) -> Result<(), IdLimit> {
+    pub fn touch_gateway(&self, cid: &str, gateway: u16, req: &SyncRequest, now_ms: i64) -> Result<(), Refused> {
         let mut mem = self.mem.lock().unwrap();
-        if !mem.ids.contains(cid) {
-            if mem.ids.len() >= self.limits.ids {
-                return Err(IdLimit);
-            }
-            mem.ids.insert(cid.to_string());
+        if !mem.ids.contains(cid) && mem.ids.len() >= self.limits.ids {
+            return Err(Refused::Ids);
         }
+        let known = mem.gateways.contains_key(&(cid.to_string(), gateway));
+        if !known && mem.gateways.keys().filter(|(c, _)| c == cid).count() >= self.limits.gateways_per_id {
+            return Err(Refused::Gateways);
+        }
+        mem.ids.insert(cid.to_string());
         mem.gateways.insert(
             (cid.to_string(), gateway),
             GatewayRow {
@@ -227,16 +240,24 @@ impl Store {
         Some(out)
     }
 
-    /// Replaces a gateway's outbox, keeping gateway-only commands not yet delivered.
+    /// Replaces a gateway's outbox, keeping gateway-only commands not yet
+    /// delivered. Only for a gateway that has synced under this ID (a pull
+    /// can't create state), and capped.
     pub fn put_outbox(&self, cid: &str, entry: &OutboxEntry) {
         let mut mem = self.mem.lock().unwrap();
         let key = (cid.to_string(), entry.gateway);
+        if !mem.gateways.contains_key(&key) {
+            return;
+        }
         let mut merged = entry.clone();
+        merged.commands.truncate(MAX_OUTBOX_COMMANDS);
         if let Some(old) = mem.outbox.get(&key) {
             let mut cmds = old.gateway_cmds.clone();
             cmds.extend(merged.gateway_cmds);
             merged.gateway_cmds = cmds;
         }
+        let excess = merged.gateway_cmds.len().saturating_sub(MAX_GATEWAY_CMDS);
+        merged.gateway_cmds.drain(..excess);
         mem.outbox.insert(key, merged);
     }
 
@@ -314,9 +335,13 @@ impl Store {
         v
     }
 
-    pub fn clear_fresh(&self, cid: &str, gateway: u16) {
+    /// Marks a gateway's sync as carried, unless it synced again since
+    /// `seen_sync_ms` (that newer one hasn't been carried yet).
+    pub fn clear_fresh(&self, cid: &str, gateway: u16, seen_sync_ms: i64) {
         if let Some(row) = self.mem.lock().unwrap().gateways.get_mut(&(cid.to_string(), gateway)) {
-            row.fresh = false;
+            if row.last_sync_ms == seen_sync_ms {
+                row.fresh = false;
+            }
         }
     }
 
@@ -348,8 +373,13 @@ impl Store {
         rows.map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
-    /// Forgets IDs with nothing stored and no sync for 30 days.
+    /// Drops punches nobody fetched for 30 days and expired frames, then
+    /// forgets IDs with nothing stored and no sync for 30 days.
     pub fn forget_idle(&self, now_ms: i64) -> usize {
+        let _ = self.db.lock().unwrap().execute("DELETE FROM punches WHERE received_ms < ?1", [now_ms - PUNCH_RETENTION_MS]);
+        for queue in self.mem.lock().unwrap().frames.values_mut() {
+            queue.retain(|f| now_ms - f.received_ms < FRAME_TTL_MS);
+        }
         let with_punches: HashSet<String> = {
             let db = self.db.lock().unwrap();
             let Ok(mut stmt) = db.prepare("SELECT DISTINCT cid FROM punches") else { return 0 };
@@ -400,7 +430,7 @@ mod tests {
     }
 
     fn tiny(per_id: usize, total: usize, ids: usize) -> Store {
-        Store::with_limits(Limits { per_id_punches: per_id, total_punches: total, ids, frames_per_id: 1000 })
+        Store::with_limits(Limits { per_id_punches: per_id, total_punches: total, ids, frames_per_id: 1000, ..Limits::default() })
     }
 
     fn temp_db(name: &str) -> std::path::PathBuf {
@@ -461,7 +491,7 @@ mod tests {
         assert_eq!(g.len(), 1);
         let row = &g[0].1;
         assert_eq!((g[0].0, row.queued, row.last_command, row.epoch, row.battery_pct, row.fresh), (1, 3, 3, Some(9), Some(80), true));
-        s.clear_fresh("c", 1);
+        s.clear_fresh("c", 1, NOW);
         assert!(!s.gateways_seen("c")[0].1.fresh);
         assert!(s.gateways_seen("other").is_empty());
     }
@@ -517,6 +547,7 @@ mod tests {
             unix_ms: NOW,
             utc_offset_s: 3600,
         };
+        s.touch_gateway("c", 1, &req(1, 0), NOW).unwrap();
         s.put_outbox("c", &entry(vec![GatewayCommand::Reboot]));
         s.put_outbox("c", &entry(vec![GatewayCommand::TxPower { dbm: 14 }]));
         let first = s.take_outbox("c", 1).unwrap();
@@ -548,6 +579,7 @@ mod tests {
         s.touch_gateway("busy", 1, &req(1, 0), NOW).unwrap();
         s.save_punches("busy", 1, &[punch(1, "01")], NOW);
         let later = NOW + 31 * 24 * 3600 * 1000;
+        s.save_punches("busy", 1, &[punch(2, "02")], later - 1000); // a recent punch keeps the ID
         assert_eq!(s.forget_idle(later), 1);
         assert!(s.gateways_seen("idle").is_empty());
         assert_eq!(s.gateways_seen("busy").len(), 1);
@@ -566,6 +598,69 @@ mod tests {
         assert_eq!(s.counts("x' OR '1'='1").0, 0);
         assert_eq!(s.clear("x' OR '1'='1"), 0);
         assert_eq!(s.counts("c").0, 1, "nothing else was touched");
+    }
+
+    #[test]
+    fn a_newer_sync_stays_fresh() {
+        let s = Store::open_memory();
+        s.touch_gateway("c", 1, &req(1, 0), NOW).unwrap();
+        s.touch_gateway("c", 1, &req(1, 0), NOW + 1000).unwrap(); // synced again while a pull was running
+        s.clear_fresh("c", 1, NOW); // the pull had seen the first sync only
+        assert!(s.gateways_seen("c")[0].1.fresh, "the newer sync hasn't been carried yet");
+        s.clear_fresh("c", 1, NOW + 1000);
+        assert!(!s.gateways_seen("c")[0].1.fresh);
+    }
+
+    #[test]
+    fn too_many_gateways_for_one_id_are_refused() {
+        let s = Store::with_limits(Limits { gateways_per_id: 2, ..Limits::default() });
+        assert!(s.touch_gateway("c", 1, &req(1, 0), NOW).is_ok());
+        assert!(s.touch_gateway("c", 2, &req(2, 0), NOW).is_ok());
+        assert_eq!(s.touch_gateway("c", 3, &req(3, 0), NOW), Err(Refused::Gateways));
+        assert!(s.touch_gateway("c", 1, &req(1, 0), NOW).is_ok(), "known ones keep syncing");
+        assert!(s.touch_gateway("d", 3, &req(3, 0), NOW).is_ok(), "another ID has its own room");
+    }
+
+    #[test]
+    fn an_outbox_is_only_kept_for_gateways_seen_and_is_capped() {
+        let s = Store::open_memory();
+        let entry = |gw: u16, n: usize| OutboxEntry {
+            gateway: gw,
+            commands: (0..300).map(|i| OutCommand { id: i, dest: 10, hex: "01".into() }).collect(),
+            gateway_cmds: vec![GatewayCommand::Reboot; n],
+            epoch: 5,
+            latest_command: 4,
+            unix_ms: NOW,
+            utc_offset_s: 0,
+        };
+        s.put_outbox("never-synced", &entry(1, 1));
+        assert!(s.take_outbox("never-synced", 1).is_none(), "a pull can't create state for an ID or gateway");
+        s.touch_gateway("c", 1, &req(1, 0), NOW).unwrap();
+        for _ in 0..50 {
+            s.put_outbox("c", &entry(1, 5));
+        }
+        let got = s.take_outbox("c", 1).unwrap();
+        assert_eq!(got.commands.len(), 100, "capped");
+        assert_eq!(got.gateway_cmds.len(), 16, "capped, repeated pushes don't pile up");
+    }
+
+    #[test]
+    fn old_punches_and_idle_ids_are_forgotten() {
+        let s = Store::open_memory();
+        s.save_punches("old", 1, &[punch(1, "01")], NOW);
+        s.save_punches("fresh", 1, &[punch(1, "01")], NOW + 29 * 24 * 3600 * 1000);
+        s.save_frames("frames-only", 1, &[RelayedFrame { src: 1, rssi: None, age_ms: 0, hex: "aa".into() }], NOW);
+        s.touch_gateway("frames-only", 1, &req(1, 0), NOW).unwrap();
+        let later = NOW + 31 * 24 * 3600 * 1000;
+        assert!(s.forget_idle(later) >= 2, "the old punches' ID and the frames-only ID go");
+        assert_eq!(s.counts("old").0, 0, "unfetched punches older than 30 days are dropped");
+        assert_eq!(s.counts("fresh").0, 1, "younger ones stay");
+        // The freed IDs can be used again at the ID limit.
+        let t = Store::with_limits(Limits { ids: 1, ..Limits::default() });
+        t.save_punches("a", 1, &[punch(1, "01")], NOW);
+        assert_eq!(t.touch_gateway("b", 1, &req(1, 0), NOW), Err(Refused::Ids));
+        t.forget_idle(later);
+        assert!(t.touch_gateway("b", 1, &req(1, 0), later).is_ok(), "no permanent lockout");
     }
 
     #[test]

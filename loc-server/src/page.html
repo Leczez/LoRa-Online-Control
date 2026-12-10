@@ -82,6 +82,7 @@ nav.pages a { margin-right: .25rem; }
   <div class="row" id="relaybox" hidden>
     <button id="relayclear" type="button">Clear relay punches</button>
     <span class="muted">Deletes this competition's punches still held by the relay (the ones this server hasn't fetched).</span>
+    <p id="relayerr" class="bad" hidden></p>
   </div>
 
   <h2>Nodes</h2>
@@ -339,6 +340,8 @@ function render(v) {
 
   renderGateways(v.gateways || []);
   $("relaybox").hidden = !v.relay;
+  $("relayerr").hidden = !v.relay_error;
+  $("relayerr").textContent = v.relay_error || "";
 
   const nodes = v.nodes || [];
   // Don't rebuild the cards while a "ping via" field is being typed in.

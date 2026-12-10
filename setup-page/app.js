@@ -150,7 +150,7 @@ function updateMode() {
   for (const k of ['local_url', 'gateway_key']) $(k).closest('label').hidden = !(gw && !vps);
   for (const k of ['vps_url', 'vps_key']) $(k).closest('label').hidden = !(gw && vps);
   for (const e of document.querySelectorAll('[data-err=local_url]')) e.hidden = !(gw && !vps);
-  for (const e of document.querySelectorAll('[data-err=vps_url]')) e.hidden = !(gw && vps);
+  for (const e of document.querySelectorAll('[data-err=vps_url], [data-err=vps_key]')) e.hidden = !(gw && vps);
 }
 
 const isInt = v => Number.isInteger(v);
@@ -180,6 +180,8 @@ function collect() {
     const urlOk = u => /^https?:\/\/\S+$/i.test(u);
     if (s.server_mode === 'local' && !urlOk(s.local_url)) errs.local_url = 'Must start with http:// or https://';
     if (s.server_mode === 'vps' && !urlOk(s.vps_url)) errs.vps_url = 'Must start with http:// or https://';
+    if (s.server_mode === 'vps' && s.vps_key !== MASK && !/^[A-Za-z0-9._-]{1,64}$/.test(s.vps_key))
+      errs.vps_key = 'Only letters, digits, . _ - (1-64 characters).';
   }
   const nets = [];
   for (const row of document.querySelectorAll('#wifi .net')) {

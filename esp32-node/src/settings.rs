@@ -3,6 +3,7 @@
 //! writes (ble_setup.rs, setup-page/). Pure: host-tested; saved in NVS by
 //! settings_store.rs.
 
+use loc_gateway_core::relay::valid_competition_id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -170,6 +171,9 @@ impl Settings {
             match self.server_mode {
                 ServerMode::Local if self.gateway_key.is_empty() => e.push("a gateway needs the server's gateway key".into()),
                 ServerMode::Vps if self.vps_key.is_empty() => e.push("a gateway sending over the internet needs the competition ID (its key on the internet server)".into()),
+                ServerMode::Vps if !valid_competition_id(&self.vps_key) => {
+                    e.push("the competition ID may only contain letters, digits, . _ - (1-64 characters): the relay refuses any other".into())
+                }
                 _ => {}
             }
         }
@@ -311,6 +315,17 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("32")), "{errs:?}");
         let errs = s.apply_json(&format!(r#"{{"wifi": [{{"ssid":"ok","pass":"{long_pass}"}}]}}"#)).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("64")), "{errs:?}");
+    }
+
+    #[test]
+    fn the_competition_id_must_be_one_the_relay_accepts() {
+        for bad in ["spring cup", "Vårcupen", &"x".repeat(65)] {
+            let json = format!(r#"{{"role": "gateway", "server_mode": "vps", "vps_key": {}}}"#, serde_json::to_string(bad).unwrap());
+            let errs = sample().apply_json(&json).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains("competition ID") && e.contains("letters")), "{bad}: {errs:?}");
+        }
+        assert!(sample().apply_json(r#"{"role": "gateway", "server_mode": "vps", "vps_key": "spring-cup-7f3a"}"#).is_ok());
+        assert!(sample().apply_json(r#"{"vps_key": "spring cup"}"#).is_ok(), "only checked when it is used (internet mode gateway)");
     }
 
     #[test]

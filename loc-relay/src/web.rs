@@ -34,9 +34,11 @@ fn text(status: u16, msg: &str) -> Reply {
 }
 
 fn relay_error(e: RelayError) -> Reply {
-    // A bad ID and an ID beyond the relay's limit look the same to the caller.
-    let _ = e;
-    text(401, "wrong competition ID")
+    match e {
+        // A bad ID and an ID beyond the relay's limit look the same to the caller.
+        RelayError::BadKey | RelayError::TooManyCompetitions => text(401, "wrong competition ID"),
+        RelayError::BadRequest(why) => text(400, &why),
+    }
 }
 
 /// One request. `key` is the `X-Gateway-Key` header (the competition ID).

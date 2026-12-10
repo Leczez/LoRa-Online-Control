@@ -454,9 +454,18 @@ punches and the gateways' last sync, type it again, Clear); `POST /clear` and
 a **Clear relay punches** button (`POST /relayclear`). No admin key.
 
 **Limits** (a public relay can't be filled): 20 000 stored punches per ID,
-200 000 in total, 1000 IDs, 1000 buffered frames per ID (10 min), request
-bodies ≤ 256 KB, 200 punches per pull; IDs with nothing stored and no sync for
-30 days are forgotten. A new ID beyond the limit looks like a wrong key (401).
+200 000 in total, 1000 IDs, 64 gateways per ID, 1000 buffered frames per ID
+(10 min), request bodies ≤ 256 KB, 200 punches per pull. A sync must look like a
+real gateway's (400 otherwise): punches and frames are hex of at most 255
+bytes, at most 100 punches and 200 frames, a version of at most 32 characters.
+A pull can't create state: an outbox is kept only for a gateway that has
+synced under that ID, capped at 100 commands and 16 gateway-only commands.
+**Retention:** punches nobody fetched for 30 days are dropped, and IDs with
+nothing stored and no sync for 30 days are forgotten (so junk IDs free
+themselves; the relay logs a warning when it is at its ID limit). A new ID
+beyond the limit looks like a wrong key (401). The local server and the
+gateways' setup refuse a competition ID the relay would refuse (the page shows
+why when the relay link has a problem).
 Gateway health, frames and queued commands are in memory (lost on a relay
 restart, rebuilt by the next syncs); only punches are in SQLite. Measured
 (release build): ~21 000 punches/s saved in batches of 50, ~36 000 pull

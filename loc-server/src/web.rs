@@ -194,6 +194,8 @@ struct StatusView {
     gateways: Vec<crate::gateways::GatewayStatus>,
     /// A relay is configured (the page shows its Clear button).
     relay: bool,
+    /// What is wrong with the relay link now, if anything.
+    relay_error: Option<String>,
     /// The Monitor's warnings and alarms, alarms first.
     problems: Vec<monitor_rules::rules::Problem>,
 }
@@ -238,6 +240,8 @@ pub struct WebContext {
     pub gateways: Option<Arc<crate::gateways::GatewayHub>>,
     /// The relay on the VPS ("" = none).
     pub relay_url: String,
+    /// What is wrong with the relay link now (None = fine), for the page.
+    pub relay_status: crate::relay_client::RelayStatus,
     /// Limits for the Monitor's problems.
     pub thresholds: monitor_rules::rules::Thresholds,
     pub heartbeat_interval_secs: u64,
@@ -396,6 +400,7 @@ fn build_status_without_problems(ctx: &WebContext) -> StatusView {
         meos,
         gateways: ctx.gateways.as_ref().map(|h| h.status()).unwrap_or_default(),
         relay: !ctx.relay_url.is_empty(),
+        relay_error: ctx.relay_status.lock().unwrap().clone(),
         problems: Vec::new(),
     }
 }
@@ -602,6 +607,23 @@ pub fn spawn_servers(listen: String, legacy: Option<String>, ctx: WebContext) ->
     Ok(())
 }
 
+/// `POST /relayclear`: clears this competition's punches held by the relay.
+fn relay_clear(mut request: tiny_http::Request, ctx: &WebContext) {
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    let response = if ctx.relay_url.is_empty() {
+        Response::from_string("no relay configured").with_status_code(503)
+    } else {
+        let cid = ctx.competition_id.lock().unwrap().clone();
+        let mut link = crate::relay_client::HttpRelay { url: ctx.relay_url.clone() };
+        match crate::relay_client::RelayLink::clear(&mut link, &cid) {
+            Ok(done) => json_response(serde_json::to_string(&done).unwrap_or_default()),
+            Err(e) => Response::from_string(format!("the relay didn't clear: {e}")).with_status_code(502),
+        }
+    };
+    let _ = request.respond(response);
+}
+
 /// `POST /gateway/sync`: answers one gateway's sync.
 fn gateway_sync(mut request: tiny_http::Request, ctx: &WebContext) {
     let key = request
@@ -644,24 +666,16 @@ fn run_listener(listen: String, server: Server, ctx: Arc<WebContext>) {
                     std::thread::spawn(move || gateway_sync(request, &ctx));
                     continue;
                 }
+                // Clearing the relay's punches waits for the relay (up to its
+                // timeout): not on the listener either.
+                if method == Method::Post && path == "/relayclear" {
+                    let ctx = Arc::clone(&ctx);
+                    std::thread::spawn(move || relay_clear(request, &ctx));
+                    continue;
+                }
 
                 let response = match (&method, path.as_str()) {
                     (Method::Get, "/health") => Response::from_string("ok"),
-                    // Clear this competition's punches held by the relay.
-                    (Method::Post, "/relayclear") => {
-                        let mut body = String::new();
-                        let _ = request.as_reader().read_to_string(&mut body);
-                        if ctx.relay_url.is_empty() {
-                            Response::from_string("no relay configured").with_status_code(503)
-                        } else {
-                            let cid = competition_id.lock().unwrap().clone();
-                            let mut link = crate::relay_client::HttpRelay { url: ctx.relay_url.clone() };
-                            match crate::relay_client::RelayLink::clear(&mut link, &cid) {
-                                Ok(done) => json_response(serde_json::to_string(&done).unwrap_or_default()),
-                                Err(e) => Response::from_string(format!("the relay didn't clear: {e}")).with_status_code(502),
-                            }
-                        }
-                    }
                     // Update or restart a gateway (applied at its next sync).
                     (Method::Post, route @ ("/gatewayupdate" | "/gatewayreboot")) => {
                         let mut body = String::new();
@@ -1049,6 +1063,7 @@ pub(crate) fn test_context(own_addr: u16, state: SharedState, radio_ready: Radio
         activity: crate::meos::activity::new_shared(),
         gateways: None,
         relay_url: String::new(),
+        relay_status: Default::default(),
         thresholds: Default::default(),
         heartbeat_interval_secs: 60,
         settings: Default::default(),
@@ -1439,6 +1454,30 @@ mod tests {
         ureq::get(&format!("{base}/health")).call().unwrap();
         assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
         t.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_stuck_relay_doesnt_block_the_other_pages() {
+        // A relay that accepts the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = silent.incoming().filter_map(Result::ok).collect();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<String>();
+        let mut ctx = test_ctx(crate::daemon_state::new_shared(), Arc::new(AtomicBool::new(false)), cmd_tx);
+        ctx.relay_url = format!("http://{addr}");
+        let base = serve(ctx);
+        let b2 = base.clone();
+        std::thread::spawn(move || {
+            let _ = ureq::post(&format!("{b2}/relayclear")).send_string("");
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        ureq::get(&format!("{base}/health")).call().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}: the clear request is holding the listener", started.elapsed());
     }
 
     #[test]

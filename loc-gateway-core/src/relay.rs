@@ -4,6 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A competition ID the relay accepts as a key: 1-64 characters of
+/// `A-Za-z0-9._-`. The local server and the gateways' setup check it too, so a
+/// wrong ID is reported where it is typed, not as a silent 401 every second.
+pub fn valid_competition_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 use crate::sync::{GatewayCommand, OutCommand};
 
 /// Local server → relay, once a second.
@@ -134,6 +141,16 @@ mod tests {
         let status = ClearStatus { punches: 5, unfetched: 2, gateways: vec![GatewaySeen { gateway: 1, last_sync_secs_ago: 3 }] };
         assert_eq!(serde_json::from_str::<ClearStatus>(&serde_json::to_string(&status).unwrap()).unwrap(), status);
         assert_eq!(serde_json::from_str::<Cleared>(&serde_json::to_string(&Cleared { punches: 4 }).unwrap()).unwrap(), Cleared { punches: 4 });
+    }
+
+    #[test]
+    fn competition_id_rule_is_shared() {
+        for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64)] {
+            assert!(valid_competition_id(ok), "{ok}");
+        }
+        for bad in ["", &"x".repeat(65), "spring cup", "a/b", "Vårcupen", "a\n"] {
+            assert!(!valid_competition_id(bad), "{bad:?}");
+        }
     }
 
     #[test]

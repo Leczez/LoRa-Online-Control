@@ -648,3 +648,21 @@ def test_relay_compose_publishes_only_caddys_ports():
         assert port in text
     assert "8081:8081" not in text, "the relay itself is never published"
     assert "/etc/loc-relay/Caddyfile" in text and "lora-online-control.fingerprint" in text
+
+
+def test_loc_relay_url_is_a_local_server_setting_not_a_relay_one():
+    relay, rest = deploy.split_relay_sets(["LOC_RELAY_URL=https://relay.example.net", "LOC_RELAY_DOMAIN=r.example.net"])
+    assert relay == {"LOC_RELAY_DOMAIN": "r.example.net"}
+    assert rest == ["LOC_RELAY_URL=https://relay.example.net"]
+    deploy.check_relay_sets("loc-server", {}, rest)  # what docs/relay.md tells the user to run
+    server_sets, gw_sets = deploy.parse_sets(rest)
+    assert server_sets == {"LOC_RELAY_URL": "https://relay.example.net"} and gw_sets == {}
+
+
+@pytest.mark.parametrize("url,ok", [("", True), ("https://relay.example.net", True), ("http://10.0.0.5:8081", True),
+                                    ("relay.example.net", False), ("ftp://x", False)])
+def test_server_env_checks_the_relay_url(url, ok):
+    values = {**deploy.parse_env(deploy.LOC_ENV_TEMPLATE), "LOC_COMPETITION_ID": "spring-cup-7f3a", "LOC_GATEWAY_KEY": "k"}
+    values["LOC_RELAY_URL"] = url
+    errors, _ = deploy.validate_loc_env(values)
+    assert (not any("LOC_RELAY_URL" in e for e in errors)) == ok, errors

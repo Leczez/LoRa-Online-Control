@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use loc_gateway_core::relay::{Cleared, OutboxEntry, PullReply, PullRequest};
+use loc_gateway_core::relay::{valid_competition_id, Cleared, OutboxEntry, PullReply, PullRequest};
 use loc_gateway_core::sync::{QueuedPunch, RelayedFrame, SyncRequest};
 
 use crate::backend::SharedCompetitionId;
@@ -57,11 +57,31 @@ pub struct Puller {
     confirm_punches: Vec<u64>,
     confirm_frames: Vec<u64>,
     outbox: Vec<OutboxEntry>,
+    /// What is wrong with the relay link right now (None = fine). Logged when
+    /// it changes, not every second.
+    status: Option<String>,
 }
+
+/// Shared with the web server: what the page shows next to the relay button.
+pub type RelayStatus = Arc<std::sync::Mutex<Option<String>>>;
 
 impl Puller {
     pub fn new(hub: Arc<GatewayHub>) -> Self {
-        Self { hub, cid: None, confirm_punches: Vec::new(), confirm_frames: Vec::new(), outbox: Vec::new() }
+        Self { hub, cid: None, confirm_punches: Vec::new(), confirm_frames: Vec::new(), outbox: Vec::new(), status: None }
+    }
+
+    pub fn status(&self) -> Option<String> {
+        self.status.clone()
+    }
+
+    fn set_status(&mut self, new: Option<String>) {
+        if new != self.status {
+            match &new {
+                Some(msg) => log::warn!("relay: {msg}"),
+                None => log::info!("relay: working again"),
+            }
+            self.status = new;
+        }
     }
 
     pub fn has_carried_state(&self) -> bool {
@@ -71,6 +91,13 @@ impl Puller {
     /// One cycle for competition `cid`. On a link error nothing is lost: what
     /// was to be sent is sent again next time.
     pub fn tick(&mut self, cid: &str, link: &mut dyn RelayLink) {
+        if !valid_competition_id(cid) {
+            self.set_status(Some(format!(
+                "the competition ID \"{cid}\" can't be used with the relay: only letters, digits, . _ - and at most 64 characters. \
+                 Change the competition ID here and on the remote gateways."
+            )));
+            return;
+        }
         if self.cid.as_deref() != Some(cid) {
             // Items and epochs belong to the old competition's relay space.
             self.confirm_punches.clear();
@@ -86,10 +113,11 @@ impl Puller {
         let reply = match link.pull(cid, &req) {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("relay pull failed: {e}");
+                self.set_status(Some(format!("the relay can't be reached ({e}); remote gateways' punches wait there")));
                 return;
             }
         };
+        self.set_status(None);
         // The relay has them now.
         self.confirm_punches.clear();
         self.confirm_frames.clear();
@@ -129,7 +157,7 @@ impl Puller {
     }
 
     /// Pulls once a second, for whatever the competition ID is at the time.
-    pub fn spawn(hub: Arc<GatewayHub>, competition_id: SharedCompetitionId, url: String, interval: Duration) {
+    pub fn spawn(hub: Arc<GatewayHub>, competition_id: SharedCompetitionId, url: String, interval: Duration, shared: RelayStatus) {
         std::thread::Builder::new()
             .name("relay-puller".into())
             .spawn(move || {
@@ -138,6 +166,7 @@ impl Puller {
                 loop {
                     let cid = competition_id.lock().unwrap().clone();
                     puller.tick(&cid, &mut link);
+                    *shared.lock().unwrap() = puller.status();
                     std::thread::sleep(interval);
                 }
             })
@@ -325,6 +354,28 @@ mod tests {
         puller.tick("evt-1", &mut Canned(reply));
         assert!(!hub.any_connected(), "a gateway that stopped syncing ages on the Gateways card");
         assert!(GatewayRadio::new(Arc::clone(&hub)).accepts_punches_for(2));
+    }
+
+    #[test]
+    fn an_id_the_relay_would_refuse_is_reported_not_pulled_forever() {
+        let (_hub, mut puller, mut link, _daemon) = setup();
+        puller.tick("spring cup", &mut link);
+        assert!(link.requests.is_empty(), "no point asking the relay with a key it will refuse");
+        let msg = puller.status().expect("the operator is told");
+        assert!(msg.contains("spring cup") && msg.contains("letters"), "{msg}");
+        puller.tick("spring-cup", &mut link);
+        assert_eq!(puller.status(), None, "and it clears when the ID is fine");
+    }
+
+    #[test]
+    fn a_relay_outage_is_reported_and_clears_on_recovery() {
+        let (_hub, mut puller, mut link, _daemon) = setup();
+        link.down = true;
+        puller.tick("evt-1", &mut link);
+        assert!(puller.status().unwrap().contains("relay"), "{:?}", puller.status());
+        link.down = false;
+        puller.tick("evt-1", &mut link);
+        assert_eq!(puller.status(), None);
     }
 
     #[test]

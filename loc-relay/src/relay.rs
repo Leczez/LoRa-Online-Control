@@ -7,10 +7,44 @@ use std::path::Path;
 use loc_gateway_core::relay::{ClearStatus, Cleared, GatewaySeen, PullReply, PullRequest, RelayedGateway};
 use loc_gateway_core::sync::{SyncReply, SyncRequest};
 
-use crate::store::{valid_competition, GatewayRow, Saved, Store};
+use crate::store::{valid_competition, GatewayRow, Refused, Saved, Store};
 
 /// A pull returns at most this many punches.
 const PULL_PUNCHES: usize = 200;
+/// What a real gateway's sync never exceeds (it sends at most 50 punches).
+const MAX_PUNCHES_PER_SYNC: usize = 100;
+const MAX_FRAMES_PER_SYNC: usize = 200;
+/// A LoRa frame is at most 255 bytes: 510 hex characters.
+const MAX_HEX: usize = 510;
+const MAX_VERSION: usize = 32;
+
+fn valid_hex(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_HEX && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_sync(req: &SyncRequest) -> Result<(), RelayError> {
+    let bad = |what: &str| Err(RelayError::BadRequest(what.to_string()));
+    if req.version.len() > MAX_VERSION {
+        return bad("version too long");
+    }
+    if req.punches.len() > MAX_PUNCHES_PER_SYNC || req.frames.len() > MAX_FRAMES_PER_SYNC {
+        return bad("too many punches or frames in one sync");
+    }
+    if req.punches.iter().any(|p| !valid_hex(&p.hex)) || req.frames.iter().any(|f| !valid_hex(&f.hex)) {
+        return bad("a punch or frame isn't hex of a LoRa frame's size");
+    }
+    Ok(())
+}
+
+/// Logged at most every 10 minutes: the relay is at its limit of IDs.
+fn warn_id_limit(now_ms: i64) {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if last == i64::MIN || now_ms - last > 600_000 {
+        LAST.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        log::warn!("the relay is at its limit of competition IDs: new IDs are refused (IDs with nothing stored are forgotten after 30 days)");
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayError {
@@ -18,6 +52,8 @@ pub enum RelayError {
     BadKey,
     /// A new competition ID beyond the relay's limit.
     TooManyCompetitions,
+    /// A sync a real gateway never sends (bad hex, oversized fields, too many gateways).
+    BadRequest(String),
 }
 
 pub struct Relay {
@@ -66,8 +102,15 @@ impl Relay {
     /// for it.
     pub fn sync(&self, cid: &str, req: SyncRequest, now_ms: i64) -> Result<SyncReply, RelayError> {
         Self::key(cid)?;
+        check_sync(&req)?;
         let gw = req.gateway;
-        self.store.touch_gateway(cid, gw, &req, now_ms).map_err(|_| RelayError::TooManyCompetitions)?;
+        self.store.touch_gateway(cid, gw, &req, now_ms).map_err(|refused| match refused {
+            Refused::Ids => {
+                warn_id_limit(now_ms);
+                RelayError::TooManyCompetitions
+            }
+            Refused::Gateways => RelayError::BadRequest("too many gateways for this competition ID".into()),
+        })?;
         let saved = self.store.save_punches(cid, gw, &req.punches, now_ms);
         // A seq is confirmed only if every punch the gateway sent under it
         // is saved (or already was): it deletes its copy on this word.
@@ -131,6 +174,7 @@ impl Relay {
                 last_sync_ms: 0,
                 fresh: false,
             });
+            let row_seen_ms = row.last_sync_ms;
             gateways.push(RelayedGateway {
                 gateway: gw,
                 version: row.version,
@@ -138,12 +182,15 @@ impl Relay {
                 queued: row.queued,
                 last_command: row.last_command,
                 // The relay's own epoch isn't the server's: tell the hub nothing.
-                epoch: row.epoch.filter(|e| *e != self.epoch),
+                // Any relay epoch (this start's or an earlier one's) isn't the server's.
+                epoch: row.epoch.filter(|e| e & RELAY_EPOCH_BIT == 0),
                 fresh: row.fresh,
                 punches,
                 frames,
             });
-            self.store.clear_fresh(cid, gw);
+            if row_seen_ms != 0 {
+                self.store.clear_fresh(cid, gw, row_seen_ms);
+            }
         }
         Ok(PullReply { gateways })
     }
@@ -225,7 +272,7 @@ mod tests {
 
     #[test]
     fn unsaved_punch_is_not_confirmed() {
-        let r = Relay::with_store(Store::with_limits(Limits { per_id_punches: 1, total_punches: 10, ids: 10, frames_per_id: 10 }));
+        let r = Relay::with_store(Store::with_limits(Limits { per_id_punches: 1, total_punches: 10, ids: 10, frames_per_id: 10, ..Limits::default() }));
         let reply = r.sync("c", sync_req(1, &[(1, "01"), (2, "02")], 0, None), NOW).unwrap();
         assert_eq!(reply.stored, vec![1], "seq 2 didn't fit: the gateway keeps it");
         let pulled = r.pull("c", PullRequest::default(), NOW).unwrap();
@@ -234,13 +281,13 @@ mod tests {
 
     #[test]
     fn caps_refuse_without_confirming() {
-        let r = Relay::with_store(Store::with_limits(Limits { per_id_punches: 100, total_punches: 2, ids: 10, frames_per_id: 10 }));
+        let r = Relay::with_store(Store::with_limits(Limits { per_id_punches: 100, total_punches: 2, ids: 10, frames_per_id: 10, ..Limits::default() }));
         r.sync("a", sync_req(1, &[(1, "01")], 0, None), NOW).unwrap();
         r.sync("b", sync_req(1, &[(1, "01")], 0, None), NOW).unwrap();
         let reply = r.sync("c", sync_req(1, &[(1, "01")], 0, None), NOW).unwrap();
         assert!(reply.stored.is_empty());
         assert!(r.pull("c", PullRequest::default(), NOW).unwrap().gateways.iter().all(|g| g.punches.is_empty()));
-        let tiny = Relay::with_store(Store::with_limits(Limits { per_id_punches: 10, total_punches: 10, ids: 1, frames_per_id: 10 }));
+        let tiny = Relay::with_store(Store::with_limits(Limits { per_id_punches: 10, total_punches: 10, ids: 1, frames_per_id: 10, ..Limits::default() }));
         tiny.sync("a", sync_req(1, &[], 0, None), NOW).unwrap();
         assert_eq!(tiny.sync("b", sync_req(1, &[(1, "01")], 0, None), NOW).unwrap_err(), RelayError::TooManyCompetitions);
         assert_eq!(tiny.pull("b", PullRequest::default(), NOW).unwrap().gateways.len(), 0, "nothing was stored for the refused ID");
@@ -283,7 +330,7 @@ mod tests {
         let punches: Vec<(u64, String)> = (1..=50).map(|i| (i, format!("{i:02x}"))).collect();
         for batch in 0..6 {
             let list: Vec<(u64, &str)> = punches.iter().map(|(s, h)| (s + batch * 50, h.as_str())).collect();
-            let list: Vec<(u64, String)> = list.iter().map(|(s, h)| (*s, format!("{h}{batch}"))).collect();
+            let list: Vec<(u64, String)> = list.iter().map(|(s, h)| (*s, format!("{h}{batch:02x}"))).collect();
             let refs: Vec<(u64, &str)> = list.iter().map(|(s, h)| (*s, h.as_str())).collect();
             r.sync("c", sync_req(1, &refs, 0, None), NOW).unwrap();
         }
@@ -339,6 +386,58 @@ mod tests {
         r.sync("c", sync_req(1, &[], 4, Some(NOW as u64)), NOW + 1000).unwrap();
         let pulled = r.pull("c", PullRequest::default(), NOW + 1500).unwrap();
         assert_eq!(pulled.gateways[0].epoch, Some(NOW as u64), "the server's epoch is passed on");
+    }
+
+    #[test]
+    fn bad_input_is_refused_before_it_is_stored() {
+        let r = Relay::open_memory();
+        let punch_with = |hex: &str| sync_req(1, &[(1, hex)], 0, None);
+        for bad in ["zz", "abc", "", &"ab".repeat(256)] {
+            assert!(matches!(r.sync("c", punch_with(bad), NOW), Err(RelayError::BadRequest(_))), "{bad:?}");
+        }
+        let mut long_version = sync_req(1, &[], 0, None);
+        long_version.version = "v".repeat(33);
+        assert!(matches!(r.sync("c", long_version, NOW), Err(RelayError::BadRequest(_))));
+        let many: Vec<(u64, String)> = (0..101).map(|i| (i, format!("{i:02x}"))).collect();
+        let refs: Vec<(u64, &str)> = many.iter().map(|(s, h)| (*s, h.as_str())).collect();
+        assert!(matches!(r.sync("c", sync_req(1, &refs, 0, None), NOW), Err(RelayError::BadRequest(_))), "more punches than a gateway sends");
+        let mut frames = sync_req(1, &[], 0, None);
+        frames.frames = vec![RelayedFrame { src: 1, rssi: None, age_ms: 0, hex: "nothex".into() }];
+        assert!(matches!(r.sync("c", frames, NOW), Err(RelayError::BadRequest(_))));
+        let mut too_many = sync_req(1, &[], 0, None);
+        too_many.frames = (0..201).map(|_| RelayedFrame { src: 1, rssi: None, age_ms: 0, hex: "aa".into() }).collect();
+        assert!(matches!(r.sync("c", too_many, NOW), Err(RelayError::BadRequest(_))));
+        assert_eq!(r.clear_status("c", NOW).unwrap().punches, 0, "nothing was stored");
+        assert!(r.sync("c", punch_with("0a0b"), NOW).is_ok());
+        assert!(r.sync("c", punch_with(&"ab".repeat(255)), NOW).is_ok(), "a 255-byte frame is the largest LoRa frame");
+    }
+
+    #[test]
+    fn one_id_cannot_have_unlimited_gateways() {
+        let r = Relay::with_store(Store::with_limits(Limits { gateways_per_id: 2, ..Limits::default() }));
+        r.sync("c", sync_req(1, &[], 0, None), NOW).unwrap();
+        r.sync("c", sync_req(2, &[], 0, None), NOW).unwrap();
+        assert!(matches!(r.sync("c", sync_req(3, &[], 0, None), NOW), Err(RelayError::BadRequest(_))));
+    }
+
+    #[test]
+    fn a_pull_cannot_create_state() {
+        let r = Relay::with_store(Store::with_limits(Limits { ids: 1, ..Limits::default() }));
+        r.pull("ghost", PullRequest { outbox: vec![outbox(1, vec![GatewayCommand::Reboot])], ..Default::default() }, NOW).unwrap();
+        // The ID limit (1) is still free, and nothing was kept for the ghost.
+        assert!(r.sync("real", sync_req(1, &[], 0, None), NOW).is_ok());
+        r.pull("real", PullRequest { outbox: vec![outbox(7, vec![])], ..Default::default() }, NOW).unwrap();
+        let reply = r.sync("real", sync_req(7, &[], 0, None), NOW).unwrap();
+        assert!(reply.commands.is_empty(), "an outbox for a gateway that never synced is ignored");
+    }
+
+    #[test]
+    fn any_relay_epoch_is_hidden_from_the_hub_not_just_the_current_one() {
+        let r = Relay::open_memory();
+        let older_relay_epoch = (1u64 << 62) | 12345;
+        r.sync("c", sync_req(1, &[], 0, Some(older_relay_epoch)), NOW).unwrap();
+        let pulled = r.pull("c", PullRequest::default(), NOW).unwrap();
+        assert_eq!(pulled.gateways[0].epoch, None, "a previous relay start's epoch isn't a server's");
     }
 
     #[test]
