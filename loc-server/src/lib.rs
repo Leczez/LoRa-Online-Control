@@ -9,6 +9,7 @@ pub mod legacy_env;
 pub mod meos;
 pub mod meos_web;
 pub mod protocol;
+pub mod relay_client;
 pub mod settings;
 pub mod sportident;
 pub mod tui_view;

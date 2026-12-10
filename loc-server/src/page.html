@@ -79,6 +79,10 @@ nav.pages a { margin-right: .25rem; }
 
   <h2>Gateways</h2>
   <div class="nodes" id="gateways"></div>
+  <div class="row" id="relaybox" hidden>
+    <button id="relayclear" type="button">Clear relay punches</button>
+    <span class="muted">Deletes this competition's punches still held by the relay (the ones this server hasn't fetched).</span>
+  </div>
 
   <h2>Nodes</h2>
   <div class="nodes" id="nodes"></div>
@@ -188,6 +192,11 @@ document.querySelectorAll("form[data-action]").forEach((form) => {
   });
 });
 
+$("relayclear").addEventListener("click", () => {
+  if (confirm("Clear this competition's punches held by the relay? Punches the server hasn't fetched yet are lost."))
+    nodeAction("/relayclear", {}, "Relay punches cleared.");
+});
+
 // The LoRa gateways the server hears through (ESP32 or the Pi's loc-gateway).
 function renderGateways(gws) {
   $("gateways").replaceChildren(...(gws.length ? gws.map((g) => {
@@ -199,7 +208,8 @@ function renderGateways(gws) {
         ...fact("Last sync", ago(g.last_sync_secs_ago), late),
         ...fact("Battery", g.battery_pct == null ? "–" : g.battery_pct + " %"),
         ...fact("Punches waiting", String(g.queued), g.queued > 0 && late !== "good" ? "warn" : ""),
-        ...fact("Version", g.version)),
+        ...fact("Version", g.version),
+        ...(g.via_relay ? fact("Via", "relay") : [])),
       el("div", { class: "row" },
         el("button", { onclick: () => {
           if (confirm("Update gateway " + g.id + " to the published firmware?"))
@@ -328,6 +338,7 @@ function render(v) {
   );
 
   renderGateways(v.gateways || []);
+  $("relaybox").hidden = !v.relay;
 
   const nodes = v.nodes || [];
   // Don't rebuild the cards while a "ping via" field is being typed in.

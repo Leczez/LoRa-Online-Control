@@ -34,3 +34,6 @@ tiny_http = "0.12"
 # unconditionally rather than as an opt-in "rpi" feature.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+loc-relay = { path = "../loc-relay" }

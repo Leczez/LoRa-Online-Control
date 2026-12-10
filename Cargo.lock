@@ -860,6 +860,7 @@ dependencies = [
  "heapless",
  "libc",
  "loc-gateway-core",
+ "loc-relay",
  "log",
  "monitor-rules",
  "ratatui",

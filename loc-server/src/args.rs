@@ -37,6 +37,12 @@ pub struct Args {
     #[arg(long, env = "LOC_LORA_IMPORT_DB", default_value = "/var/lib/lora-server/punches.db")]
     pub lora_import_db: String,
 
+    /// The relay on the VPS (loc-relay), e.g. https://relay.example.org:
+    /// remote gateways sync to it and this server pulls their punches. The
+    /// relay key is the current competition ID. Empty = no relay.
+    #[arg(long, env = "LOC_RELAY_URL", default_value = "")]
+    pub relay_url: String,
+
     /// The current competition's ID — mandatory. Punches are stored under
     /// it and MeOS only gets punches of the ID it asks with. Only the
     /// starting value: one saved from a page wins (settings.rs).
