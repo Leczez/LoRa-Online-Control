@@ -36,7 +36,25 @@ Add `--dry-run` to see the settings first. It builds the relay, writes
 both and asks for `https://relay.yourdomain.org/health` (the certificate can
 take a minute). Deploy the relay **before** pointing the local server at it.
 
-### If a reverse proxy already uses ports 80 and 443
+### If a reverse proxy already uses ports 80 and 443 (your own VPS)
+
+On the author's VPS the proxy is a Caddy under Podman on the **host network**
+(it serves the calendar). Then the relay needs no private bridge address and no
+firewall rule at all: it listens on `127.0.0.1:8081` (host network) and Caddy
+forwards to it.
+
+```bash
+uv run scripts/deploy.py loc-relay my-vps \
+  --set LOC_RELAY_DOMAIN=relay.yourdomain.org \
+  --set LOC_RELAY_PROXY=existing --set LOC_RELAY_LISTEN=127.0.0.1:8081
+```
+
+Then add `relay.yourdomain.org { reverse_proxy 127.0.0.1:8081 }` to that
+Caddyfile with the procedure below (use `podman exec <caddy> caddy reload ...`
+instead of `docker exec`). Everything below describes the more general case of a
+proxy in *Docker*, where the relay has to listen on the Docker bridge address.
+
+### The same, with the proxy in Docker
 
 The bundled Caddy can't start when something else (for example a Caddy in
 Docker serving another site) already owns 80/443. Then the relay runs without
