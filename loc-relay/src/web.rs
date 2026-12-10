@@ -48,6 +48,9 @@ pub fn handle(relay: &Relay, method: &str, path: &str, key: Option<&str>, body: 
         ("GET", "/clear") => Reply { status: 200, content_type: "text/html; charset=utf-8".into(), body: CLEAR_PAGE.as_bytes().to_vec() },
         ("POST", "/gateway/sync" | "/relay/pull" | "/clear") | ("GET", "/clear/status") => {
             let Some(key) = key.filter(|k| !k.is_empty()) else { return text(401, "missing competition ID") };
+            // The ID arrives percent-encoded (a header is ASCII): å ä ö are fine, spaces aren't.
+            let Some(decoded) = loc_gateway_core::relay::decode_key(key) else { return relay_error(RelayError::BadKey) };
+            let key = decoded.as_str();
             if body.len() > MAX_BODY {
                 return text(413, "request too large");
             }
@@ -144,6 +147,23 @@ mod tests {
         assert_eq!(ok.status, 200);
         let reply: SyncReply = serde_json::from_slice(&ok.body).unwrap();
         assert_eq!(reply.stored, vec![1]);
+    }
+
+    #[test]
+    fn an_id_with_aao_travels_percent_encoded_and_is_one_id() {
+        let r = Relay::open_memory();
+        let ok = call(&r, "POST", "/gateway/sync", Some("V%C3%A5rcupen"), &sync_body(1, 1, "01"));
+        assert_eq!(ok.status, 200);
+        let status: ClearStatus = serde_json::from_slice(&call(&r, "GET", "/clear/status", Some("V%C3%A5rcupen"), "").body).unwrap();
+        assert_eq!(status.punches, 1, "stored under the decoded ID");
+        let other: ClearStatus = serde_json::from_slice(&call(&r, "GET", "/clear/status", Some("Varcupen"), "").body).unwrap();
+        assert_eq!(other.punches, 0, "å is not a");
+        let cleared: Cleared = serde_json::from_slice(&call(&r, "POST", "/clear", Some("V%C3%A5rcupen"), "").body).unwrap();
+        assert_eq!(cleared.punches, 1);
+        // Spaces and broken encodings are still refused.
+        for bad in ["spring%20cup", "%zz", "V%C3", "Vårcupen"] {
+            assert_eq!(call(&r, "POST", "/gateway/sync", Some(bad), &sync_body(1, 2, "01")).status, 401, "{bad}");
+        }
     }
 
     #[test]

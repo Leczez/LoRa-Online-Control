@@ -180,8 +180,8 @@ function collect() {
     const urlOk = u => /^https?:\/\/\S+$/i.test(u);
     if (s.server_mode === 'local' && !urlOk(s.local_url)) errs.local_url = 'Must start with http:// or https://';
     if (s.server_mode === 'vps' && !urlOk(s.vps_url)) errs.vps_url = 'Must start with http:// or https://';
-    if (s.server_mode === 'vps' && s.vps_key !== MASK && !/^[A-Za-z0-9._-]{1,64}$/.test(s.vps_key))
-      errs.vps_key = 'Only letters, digits, . _ - (1-64 characters).';
+    if (s.server_mode === 'vps' && s.vps_key !== MASK && !/^[A-Za-z0-9._åäöÅÄÖ-]{1,64}$/.test(s.vps_key))
+      errs.vps_key = 'Only letters (a-z, å, ä, ö), digits, . _ - and no spaces (1-64 characters).';
   }
   const nets = [];
   for (const row of document.querySelectorAll('#wifi .net')) {

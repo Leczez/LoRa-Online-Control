@@ -413,7 +413,11 @@ server.
 mode sends `POST /gateway/sync` (unchanged, `loc_gateway_core::sync`) to
 `https://<relay>` with `X-Gateway-Key: <competition ID>`; the relay keeps
 punches, commands and gateway health separately per ID. A valid ID is 1–64
-characters of `A-Za-z0-9._-` (anything else: 401). **Any ID is accepted** —
+characters of `A-Za-z0-9._-` and `åäöÅÄÖ` (precomposed; no spaces; anything
+else: 401). Because a header is ASCII, the ID is sent percent-encoded
+(`Vårcupen` → `V%C3%A5rcupen`; plain ASCII IDs are unchanged) and the relay
+decodes it; `loc_gateway_core::relay::{encode_key, decode_key,
+valid_competition_id}` are the one rule and encoding. **Any ID is accepted** —
 there is no registry. The ID is also the password: whoever knows it can sync,
 pull and clear that ID, so use a long unguessable one for events that matter
 (`spring-cup-7f3a91c2e4b8`, not `spring-cup`). The relay never lists IDs.

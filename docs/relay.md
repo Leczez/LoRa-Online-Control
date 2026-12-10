@@ -10,6 +10,11 @@ everything per ID, and your local server pulls with its current competition ID.
 Any ID is accepted. Treat it like a password: for an event that matters use a
 long unguessable one (`spring-cup-7f3a91c2e4b8`).
 
+**Allowed characters** in a competition ID: letters `a-z A-Z`, the Swedish
+letters `å ä ö Å Ä Ö`, digits, `.`, `_`, `-`; **no spaces**; 1-64 characters.
+Upper and lower case are different IDs (`Vårcupen` is not `vårcupen`). Other
+accented letters (é, ü) are refused.
+
 ## 1. What you need
 
 - A VPS you can `ssh` into, with `podman` and `podman-compose` (the deploy
@@ -65,13 +70,15 @@ punches**. Gateways keep working after a clear.
 - `journalctl CONTAINER_NAME=loc-relay` and `CONTAINER_NAME=loc-relay-caddy` on
   the VPS (the second shows the certificate request).
 - A gateway answered 401: the competition ID has a space or other character
-  outside `A-Za-z0-9._-`, or the relay is at its limit of 1000 IDs.
+  outside the allowed set (below; a space is the usual one), or the relay is at
+  its limit of 1000 IDs.
 - Punches wait on the relay while your local server is off: they are fetched
   when it is back (up to 20 000 per ID, for up to 30 days; older ones are
   dropped).
 - The local server's page shows a red line under "Clear relay punches" when the
   relay can't be reached or the competition ID has characters the relay refuses
-  (only letters, digits, `.`, `_`, `-`, at most 64): change the ID here and on
+  (only letters a-z, `å ä ö Å Ä Ö`, digits, `.`, `_`, `-`, no spaces, at most
+  64 characters): change the ID here and on
   the remote gateways.
 - The relay has no rate limiting of its own. It is public: if it ever gets
   hammered, limit connections in front of it (Caddy or the VPS firewall).

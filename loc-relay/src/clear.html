@@ -40,7 +40,8 @@
 <script>
 const $ = id => document.getElementById(id);
 async function call(method, path) {
-  const res = await fetch(path, { method, headers: { 'X-Gateway-Key': $('cid').value.trim() } });
+  // A header is ASCII: å ä ö go percent-encoded, which the relay decodes.
+  const res = await fetch(path, { method, headers: { 'X-Gateway-Key': encodeURIComponent($('cid').value.trim()) } });
   if (!res.ok) throw new Error(res.status === 401 ? 'That is not a valid competition ID.' : 'The relay answered ' + res.status + '.');
   return res.json();
 }

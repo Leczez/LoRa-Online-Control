@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use loc_gateway_core::relay::{valid_competition_id, Cleared, OutboxEntry, PullReply, PullRequest};
+use loc_gateway_core::relay::{encode_key, valid_competition_id, Cleared, OutboxEntry, PullReply, PullRequest};
 use loc_gateway_core::sync::{QueuedPunch, RelayedFrame, SyncRequest};
 
 use crate::backend::SharedCompetitionId;
@@ -31,7 +31,7 @@ impl HttpRelay {
 impl RelayLink for HttpRelay {
     fn pull(&mut self, cid: &str, req: &PullRequest) -> Result<PullReply, String> {
         ureq::post(&self.endpoint("/relay/pull"))
-            .set("X-Gateway-Key", cid)
+            .set("X-Gateway-Key", &encode_key(cid))
             .timeout(Duration::from_secs(5))
             .send_json(req)
             .map_err(|e| e.to_string())?
@@ -41,7 +41,7 @@ impl RelayLink for HttpRelay {
 
     fn clear(&mut self, cid: &str) -> Result<Cleared, String> {
         ureq::post(&self.endpoint("/clear"))
-            .set("X-Gateway-Key", cid)
+            .set("X-Gateway-Key", &encode_key(cid))
             .timeout(Duration::from_secs(5))
             .call()
             .map_err(|e| e.to_string())?
@@ -93,7 +93,7 @@ impl Puller {
     pub fn tick(&mut self, cid: &str, link: &mut dyn RelayLink) {
         if !valid_competition_id(cid) {
             self.set_status(Some(format!(
-                "the competition ID \"{cid}\" can't be used with the relay: only letters, digits, . _ - and at most 64 characters. \
+                "the competition ID \"{cid}\" can't be used with the relay: only letters (a-z, å, ä, ö), digits, . _ - and at most 64 characters. \
                  Change the competition ID here and on the remote gateways."
             )));
             return;
@@ -376,6 +376,31 @@ mod tests {
         link.down = false;
         puller.tick("evt-1", &mut link);
         assert_eq!(puller.status(), None);
+    }
+
+    #[test]
+    fn http_relay_sends_an_id_with_aao_encoded() {
+        use loc_gateway_core::sync::{QueuedPunch, SyncRequest};
+        let relay = Arc::new(loc_relay::relay::Relay::open_memory());
+        let req = SyncRequest {
+            gateway: 1,
+            version: "x".into(),
+            battery_pct: None,
+            punches: vec![QueuedPunch { seq: 1, src: 10, rssi: None, age_ms: 0, hex: "01".into() }],
+            frames: vec![],
+            last_command: 0,
+            epoch: None,
+        };
+        relay.sync("Vårcupen", req, NOW).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let r2 = Arc::clone(&relay);
+        std::thread::spawn(move || loc_relay::web::serve_on(server, r2));
+        let mut link = HttpRelay { url: format!("http://{addr}") };
+        let pulled = link.pull("Vårcupen", &PullRequest::default()).unwrap();
+        assert_eq!(pulled.gateways[0].punches.len(), 1, "the relay found the punches under the decoded ID");
+        assert_eq!(link.clear("Vårcupen").unwrap(), Cleared { punches: 1 });
+        assert_eq!(relay.clear_status("Vårcupen", NOW).unwrap().punches, 0);
     }
 
     #[test]

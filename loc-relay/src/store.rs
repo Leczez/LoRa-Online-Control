@@ -665,10 +665,10 @@ mod tests {
 
     #[test]
     fn valid_competition_rules() {
-        for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64)] {
+        for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64), "Vårcupen", "ä"] {
             assert!(valid_competition(ok), "{ok}");
         }
-        for bad in ["", &"x".repeat(65), "a b", "a/b", "ä", "a\n"] {
+        for bad in ["", &"x".repeat(65), "a b", "a/b", "é", "a\n"] {
             assert!(!valid_competition(bad), "{bad:?}");
         }
     }

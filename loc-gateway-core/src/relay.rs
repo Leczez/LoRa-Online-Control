@@ -5,10 +5,51 @@
 use serde::{Deserialize, Serialize};
 
 /// A competition ID the relay accepts as a key: 1-64 characters of
-/// `A-Za-z0-9._-`. The local server and the gateways' setup check it too, so a
-/// wrong ID is reported where it is typed, not as a silent 401 every second.
+/// `A-Za-z0-9._-` and the Swedish letters `åäöÅÄÖ` (precomposed; no spaces).
+/// The local server and the gateways' setup check it too, so a wrong ID is
+/// reported where it is typed, not as a silent 401 every second.
 pub fn valid_competition_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    (1..=64).contains(&id.chars().count())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | 'å' | 'ä' | 'ö' | 'Å' | 'Ä' | 'Ö'))
+}
+
+/// The ID as an `X-Gateway-Key` header value: a header is plain ASCII, so
+/// every byte outside `A-Za-z0-9._-` is percent-encoded (`Vårcupen` →
+/// `V%C3%A5rcupen`). A plain ASCII ID is sent unchanged.
+pub fn encode_key(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The ID from a header value; None for a broken encoding, bytes that aren't
+/// ASCII on the wire, or text that isn't UTF-8. (The result still has to pass
+/// `valid_competition_id`.)
+pub fn decode_key(header: &str) -> Option<String> {
+    let bytes = header.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b if b < 0x80 => {
+                out.push(b);
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 use crate::sync::{GatewayCommand, OutCommand};
@@ -145,12 +186,32 @@ mod tests {
 
     #[test]
     fn competition_id_rule_is_shared() {
-        for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64)] {
+        for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64), "Vårcupen-2026", "åäöÅÄÖ", "Älvsjö.natt_3", &"å".repeat(64)] {
             assert!(valid_competition_id(ok), "{ok}");
         }
-        for bad in ["", &"x".repeat(65), "spring cup", "a/b", "Vårcupen", "a\n"] {
+        for bad in ["", &"x".repeat(65), &"å".repeat(65), "spring cup", "a/b", "a\n", "é", "Vår cupen", "ß", "a\u{30a}", "日本", "a%20b"] {
             assert!(!valid_competition_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_id_travels_in_a_header_percent_encoded() {
+        assert_eq!(encode_key("spring-cup"), "spring-cup", "plain IDs look the same on the wire as before");
+        assert_eq!(encode_key("Vårcupen"), "V%C3%A5rcupen");
+        assert_eq!(encode_key("åäöÅÄÖ"), "%C3%A5%C3%A4%C3%B6%C3%85%C3%84%C3%96");
+        for id in ["spring-cup", "Vårcupen-2026", "åäöÅÄÖ", "a.b_c-1"] {
+            assert_eq!(decode_key(&encode_key(id)).as_deref(), Some(id), "{id}");
+        }
+        assert!(encode_key("Vårcupen").is_ascii(), "a header value must be ASCII");
+    }
+
+    #[test]
+    fn a_bad_header_value_doesnt_decode() {
+        for bad in ["%zz", "%C3", "%C3%28", "%", "%4", "V\u{e5}rcupen"] {
+            assert_eq!(decode_key(bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_key("spring%20cup").as_deref(), Some("spring cup"), "decodes, but isn't a valid ID afterwards");
+        assert!(!valid_competition_id(&decode_key("spring%20cup").unwrap()));
     }
 
     #[test]
