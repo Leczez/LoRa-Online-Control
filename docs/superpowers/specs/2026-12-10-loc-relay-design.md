@@ -156,9 +156,13 @@ confirm (gateways keep their punches).
 
 ### Storage
 
-SQLite (`LOC_RELAY_DB`, default `/var/lib/loc-relay/relay.db`): tables
-`punches`, `frames`, `gateways` (latest request + fresh flag), `outbox`.
-Items have a monotonic `item_id`. Every change is its own transaction.
+Only punches are durable: SQLite (`LOC_RELAY_DB`, default
+`/var/lib/loc-relay/relay.db`, WAL journal, full sync, index on
+(competition, item)), saved in one transaction per sync. Gateway health,
+buffered frames and the command outbox are kept in memory: a sync without
+punches does no disk work, and after a relay restart health reappears with
+the gateways' next sync and unsent commands (60 s lifetime anyway) are
+re-sent by the local server's next pull. Items have a monotonic `item_id`.
 
 ### Deploy
 
@@ -181,8 +185,9 @@ network only). Needs a domain pointing at the VPS and ports 80/443 open.
   and resume; the local server logs and retries each second.
 - Local server down: punches wait on the relay up to the caps; commands
   can't be sent (obviously).
-- Relay restart: nothing lost (SQLite); outboxes survive; gateways see the
-  relay epoch change if no local server has pushed yet.
+- Relay restart: no punch lost (SQLite); health and queued commands are
+  rebuilt by the next syncs and pulls; gateways see the relay epoch change if
+  no local server has pushed yet.
 - Wrong/missing key → 401; malformed JSON → 400.
 
 ## Review Focus (for the plan)
