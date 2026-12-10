@@ -7,4 +7,5 @@
 pub mod frames;
 pub mod gateway;
 pub mod queue;
+pub mod relay;
 pub mod sync;
