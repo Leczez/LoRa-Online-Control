@@ -36,6 +36,54 @@ Add `--dry-run` to see the settings first. It builds the relay, writes
 both and asks for `https://relay.yourdomain.org/health` (the certificate can
 take a minute). Deploy the relay **before** pointing the local server at it.
 
+### If a reverse proxy already uses ports 80 and 443
+
+The bundled Caddy can't start when something else (for example a Caddy in
+Docker serving another site) already owns 80/443. Then the relay runs without
+Caddy, under Podman, **on the host network and listening only on a private
+address** that your existing proxy can reach, e.g. the host's address on the
+proxy's Docker network (`docker network inspect <network>` shows its
+gateway, such as `172.18.0.1`). A normally published Podman port would not work
+here: Docker's firewall rules drop traffic forwarded from a Docker network into
+a Podman one.
+
+```bash
+uv run scripts/deploy.py loc-relay my-vps \
+  --set LOC_RELAY_DOMAIN=relay.yourdomain.org \
+  --set LOC_RELAY_PROXY=existing --set LOC_RELAY_LISTEN=172.18.0.1:8081
+```
+
+The deploy starts only the relay (`compose/loc-relay-behind-proxy.yml`) and
+checks it answers on that private address. **It does not touch your proxy or
+your firewall**; it prints what is left to do:
+
+1. **Add one site to your proxy.** For a Caddy whose Caddyfile is mounted into
+   its container as a single file, overwrite the file in place (replacing it
+   with a new file leaves the container looking at the old one):
+
+   ```bash
+   cd /opt/<your-proxy-stack>
+   cp Caddyfile backups/Caddyfile.before-relay        # keep a copy
+   cp Caddyfile /tmp/Caddyfile.new
+   printf '\nrelay.yourdomain.org {\n\treverse_proxy 172.18.0.1:8081\n}\n' >> /tmp/Caddyfile.new
+   docker run --rm -v /tmp/Caddyfile.new:/etc/caddy/Caddyfile:ro caddy:2 caddy validate --config /etc/caddy/Caddyfile
+   cat /tmp/Caddyfile.new > Caddyfile                 # in place, same file
+   docker exec <caddy-container> caddy reload --config /etc/caddy/Caddyfile
+   ```
+
+   Check your other sites answer before and after. Caddy keeps the running
+   configuration if a reload fails. To undo: `cat backups/Caddyfile.before-relay > Caddyfile`
+   and reload again. The DNS record for the relay's name must exist first, or
+   Caddy can't get its certificate (other sites are unaffected).
+2. **Let the proxy's network reach the relay** if `ufw` is on:
+   `sudo ufw allow from 172.18.0.0/16 to 172.18.0.1 port 8081 proto tcp`.
+3. **Check from the proxy's container:**
+   `docker exec <caddy-container> wget -qO- http://172.18.0.1:8081/health` → `ok`.
+
+If the proxy's Docker network is ever recreated with another address, change
+`LOC_RELAY_LISTEN` and the Caddy line to match. After a reboot the relay keeps
+retrying until Docker has created that network.
+
 ## 3. Point the local server at it
 
 On the machine running `loc-server`, in `/etc/loc-server/env`:

@@ -61,6 +61,7 @@ import argparse
 import difflib
 import getpass
 import hashlib
+import ipaddress
 import os
 import re
 import shlex
@@ -417,7 +418,12 @@ RELAY_ENV_TEMPLATE = f"""\
 # The domain Caddy gets a certificate for; its DNS must point at this host
 # and ports 80/443 must be reachable.
 LOC_RELAY_DOMAIN={PLACEHOLDER_RELAY_DOMAIN}
-# Where the relay listens inside the compose network (Caddy proxies to it).
+# bundled = Caddy comes with the relay (compose/loc-relay.yml, needs ports 80/443);
+# existing = a reverse proxy you already run forwards to the relay
+# (compose/loc-relay-behind-proxy.yml): then LOC_RELAY_LISTEN must be a private
+# address that proxy can reach, e.g. 172.18.0.1:8081.
+LOC_RELAY_PROXY=bundled
+# Where the relay listens (bundled: inside the compose network, Caddy proxies to it).
 LOC_RELAY_LISTEN=0.0.0.0:8081
 # Punches not yet fetched by a local server.
 LOC_RELAY_DB=/var/lib/loc-relay/relay.db
@@ -435,14 +441,39 @@ def validate_relay_env(values: dict[str, str]) -> tuple[list[str], list[str]]:
         errors.append(f"LOC_RELAY_DOMAIN={domain} isn't a domain name (no https://, port or path; Let's Encrypt can't "
                       "issue certificates for bare IP addresses)")
     _check_listen(values, "LOC_RELAY_LISTEN", errors, may_be_empty=False)
+    proxy = values.get("LOC_RELAY_PROXY", "bundled")
+    if proxy not in ("bundled", "existing"):
+        errors.append(f"LOC_RELAY_PROXY={proxy} must be bundled or existing")
+    elif proxy == "existing":
+        # Plain HTTP: only ever on a private address the existing proxy can reach.
+        host, _, port = values.get("LOC_RELAY_LISTEN", "").rpartition(":")
+        try:
+            addr = ipaddress.ip_address(host)
+            private = addr.version == 4 and (addr.is_private or addr.is_loopback) and not addr.is_unspecified
+            port_ok = port.isdigit() and 0 < int(port) < 65536
+        except ValueError:
+            private = port_ok = False
+        if not (private and port_ok):
+            errors.append(f"LOC_RELAY_LISTEN={values.get('LOC_RELAY_LISTEN', '')} must be a private address and port "
+                          "(e.g. 172.18.0.1:8081) when LOC_RELAY_PROXY=existing: the relay speaks plain HTTP there")
     if not values.get("LOC_RELAY_DB", "").startswith("/"):
         errors.append("LOC_RELAY_DB must be an absolute path")
     return errors, []
 
 
+def relay_compose_file(values: dict[str, str]) -> str:
+    """The compose file for the relay's proxy mode."""
+    return "loc-relay-behind-proxy.yml" if values.get("LOC_RELAY_PROXY", "bundled") == "existing" else "loc-relay.yml"
+
+
+def relay_caddy_block(domain: str, upstream: str) -> str:
+    """The site block an existing Caddy needs to forward the relay's hostname."""
+    return f"{domain} {{\n\treverse_proxy {upstream}\n}}\n"
+
+
 RELAY_ENV = EnvSpec(
     "/etc/loc-relay/env", RELAY_ENV_TEMPLATE,
-    ("LOC_RELAY_DOMAIN", "LOC_RELAY_LISTEN", "LOC_RELAY_DB"),
+    ("LOC_RELAY_DOMAIN", "LOC_RELAY_LISTEN", "LOC_RELAY_DB", "LOC_RELAY_PROXY"),
     validate_relay_env,
 )
 
@@ -1008,8 +1039,9 @@ def compose_command(compose_file: str, args: str, sha: str, fingerprint: str | N
             f"podman-compose {build_net}-f {compose_file} {args}")
 
 
-def compose(remote: Remote, name: str, args: str, sha: str, fingerprint: str | None = None) -> None:
-    remote.sudo(compose_command(SERVICES[name].compose_file, args, sha, fingerprint), stream=True)
+def compose(remote: Remote, name: str, args: str, sha: str, fingerprint: str | None = None,
+            compose_file: str | None = None) -> None:
+    remote.sudo(compose_command(compose_file or SERVICES[name].compose_file, args, sha, fingerprint), stream=True)
 
 
 # Removes the 0.4.x containers (their volumes, env files and databases stay).
@@ -1161,10 +1193,13 @@ def deploy(remote: Remote, plans: dict[str, EnvPlan], rust_target: str, sha: str
         verify_gateway(remote, since)
 
 
-def verify_relay(remote: Remote, since_epoch: str, domain: str, timeout_s: int = 60) -> None:
-    """Waits for the relay (journal) and Caddy; then asks for https://domain/health
-    — which fails until DNS points here and Caddy has its certificate, so that
-    part only warns."""
+def verify_relay(remote: Remote, since_epoch: str, values: dict[str, str], timeout_s: int = 60) -> None:
+    """Waits for the relay (journal). Bundled mode: then Caddy and
+    https://domain/health, which fails until DNS points here and Caddy has its
+    certificate, so that part only warns. Behind an existing proxy: the relay
+    must answer on its private address (the proxy's side is the operator's)."""
+    domain = values["LOC_RELAY_DOMAIN"]
+    bundled = values.get("LOC_RELAY_PROXY", "bundled") == "bundled"
     info("waiting for the relay")
     deadline = time.monotonic() + timeout_s
     up = False
@@ -1178,7 +1213,16 @@ def verify_relay(remote: Remote, since_epoch: str, domain: str, timeout_s: int =
             up = True
             break
     if not up:
-        raise DeployError(f"loc-relay didn't report listening within {timeout_s}s — check `journalctl CONTAINER_NAME=loc-relay`")
+        hint = ("" if bundled else f" (is {values['LOC_RELAY_LISTEN'].rpartition(':')[0]} an address of this host? the "
+                                   "proxy's Docker network must exist)")
+        raise DeployError(f"loc-relay didn't report listening within {timeout_s}s{hint} — check "
+                          "`journalctl CONTAINER_NAME=loc-relay`")
+    if not bundled:
+        listen = values["LOC_RELAY_LISTEN"]
+        if remote.run(f"curl -fsS --max-time 5 http://{listen}/health", check=False).returncode != 0:
+            raise DeployError(f"the relay is up but doesn't answer on http://{listen}/health")
+        info(f"the relay answers on http://{listen}/health (private address; your proxy is not changed)")
+        return
     caddy = remote.sudo("podman ps --format '{{.Names}}'", check=False).stdout.split()
     if "loc-relay-caddy" not in caddy:
         raise DeployError("Caddy (loc-relay-caddy) isn't running — check `journalctl CONTAINER_NAME=loc-relay-caddy`")
@@ -1198,8 +1242,10 @@ def deploy_relay(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> N
     ensure_podman_compose(remote)
     fingerprint = service_fingerprint("loc-relay")
     image = parse_remote_image(remote.sudo(remote_image_script("loc-relay"), check=False).stdout)
+    bundled = plan.values.get("LOC_RELAY_PROXY", "bundled") == "bundled"
+    compose_file = relay_compose_file(plan.values)
     caddyfile = (WORKSPACE_ROOT / "loc-relay" / "Caddyfile").read_text()
-    remote_caddyfile = read_remote_file(remote, "/etc/loc-relay/Caddyfile")
+    remote_caddyfile = read_remote_file(remote, "/etc/loc-relay/Caddyfile") if bundled else caddyfile
     action = decide_action(fingerprint, image, plan.changed or remote_caddyfile != caddyfile)
     info({"build": "loc-relay: changed — building",
           "restart": "loc-relay: code unchanged, restarting (settings changed or not running)",
@@ -1211,17 +1257,18 @@ def deploy_relay(remote: Remote, plan: EnvPlan, rust_target: str, sha: str) -> N
     sync_sources(remote)
     remote.sudo("mkdir -p /var/lib/loc-relay /etc/loc-relay")
     write_env(remote, plan)
-    tmp = "/tmp/loc-relay-Caddyfile.new"
-    remote.write_file(caddyfile, tmp)
-    remote.sudo(f"install -m 644 {tmp} /etc/loc-relay/Caddyfile && rm -f {tmp}")
+    if bundled:
+        tmp = "/tmp/loc-relay-Caddyfile.new"
+        remote.write_file(caddyfile, tmp)
+        remote.sudo(f"install -m 644 {tmp} /etc/loc-relay/Caddyfile && rm -f {tmp}")
     if action == "build":
         info("building the loc-relay image")
-        compose(remote, "loc-relay", "build", sha, fingerprint)
+        compose(remote, "loc-relay", "build", sha, fingerprint, compose_file)
     since = remote.run("date +%s").stdout.strip()
-    info("starting loc-relay and Caddy")
-    compose(remote, "loc-relay", "up -d --no-build --force-recreate", sha)
+    info("starting loc-relay" + (" and Caddy" if bundled else " (behind your existing proxy)"))
+    compose(remote, "loc-relay", "up -d --no-build --force-recreate", sha, None, compose_file)
     remote.sudo("podman image prune -f >/dev/null", check=False)
-    verify_relay(remote, since, plan.values["LOC_RELAY_DOMAIN"])
+    verify_relay(remote, since, plan.values)
 
 
 def deploy_relay_main(remote: Remote, relay_sets: dict[str, str], dry_run: bool) -> int:
@@ -1242,6 +1289,19 @@ def deploy_relay_main(remote: Remote, relay_sets: dict[str, str], dry_run: bool)
     deploy_relay(remote, plan, rust_target, sha)
     domain = plan.values["LOC_RELAY_DOMAIN"]
     info(f"deploy complete: loc-relay {sha} on {remote.host}")
+    if plan.values.get("LOC_RELAY_PROXY", "bundled") == "existing":
+        listen = plan.values["LOC_RELAY_LISTEN"]
+        host_ip, _, port = listen.rpartition(":")
+        print("    NOT done (nothing of your existing proxy or firewall was touched). To publish the relay:")
+        print("    1. add this site to your proxy's Caddyfile (back it up, `caddy validate`, then a graceful reload;")
+        print("       a Caddyfile mounted as a single file must be overwritten in place, not replaced):")
+        for line in relay_caddy_block(domain, listen).splitlines():
+            print(f"         {line}")
+        print("    2. let that proxy's Docker network reach the relay (if ufw is on):")
+        print(f"         sudo ufw allow from {host_ip.rsplit('.', 1)[0]}.0/16 to {host_ip} port {port} proto tcp")
+        print(f"    3. check from the proxy's container: docker exec <caddy-container> wget -qO- http://{listen}/health")
+        print(f"    4. DNS: {domain} must point at this host (A record).")
+        print("    docs/relay.md has the step-by-step.")
     print(f"    remote gateways: internet server address https://{domain}, key = the competition ID")
     print(f"    local server:    LOC_RELAY_URL=https://{domain}")
     print(f"    clear punches:   https://{domain}/clear")

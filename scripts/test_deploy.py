@@ -666,3 +666,46 @@ def test_server_env_checks_the_relay_url(url, ok):
     values["LOC_RELAY_URL"] = url
     errors, _ = deploy.validate_loc_env(values)
     assert (not any("LOC_RELAY_URL" in e for e in errors)) == ok, errors
+
+
+# ---- the relay behind an existing reverse proxy (Docker Caddy, relay under Podman) ----
+
+def _relay_values(**over):
+    base = {"LOC_RELAY_DOMAIN": "relay.orienteering.example", "LOC_RELAY_LISTEN": "0.0.0.0:8081",
+            "LOC_RELAY_DB": "/var/lib/loc-relay/relay.db", "LOC_RELAY_PROXY": "bundled"}
+    base.update(over)
+    return base
+
+
+def test_relay_proxy_defaults_to_bundled_caddy():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {"LOC_RELAY_DOMAIN": "relay.orienteering.example"}, {})
+    assert plan.errors == [] and plan.values["LOC_RELAY_PROXY"] == "bundled"
+    assert deploy.relay_compose_file(plan.values) == "loc-relay.yml"
+
+
+def test_relay_behind_an_existing_proxy_listens_only_on_a_private_address():
+    ok = _relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN="172.18.0.1:8081")
+    assert deploy.validate_relay_env(ok)[0] == []
+    assert deploy.relay_compose_file(ok) == "loc-relay-behind-proxy.yml"
+    for listen in ("0.0.0.0:8081", "[::]:8081", "8.8.8.8:8081", "93.184.216.34:8081", "8081", "172.18.0.1", "172.18.0.1:99999"):
+        errors, _ = deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN=listen))
+        assert any("LOC_RELAY_LISTEN" in e for e in errors), listen
+    for listen in ("10.0.0.5:8081", "192.168.1.2:9000", "127.0.0.1:8081"):
+        assert deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN=listen))[0] == [], listen
+
+
+def test_relay_proxy_must_be_a_known_mode():
+    errors, _ = deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="nginx"))
+    assert any("LOC_RELAY_PROXY" in e for e in errors)
+
+
+def test_relay_caddy_block():
+    block = deploy.relay_caddy_block("relay.orienteering.example", "172.18.0.1:8081")
+    assert block == "relay.orienteering.example {\n\treverse_proxy 172.18.0.1:8081\n}\n"
+
+
+def test_behind_proxy_compose_uses_the_host_network_and_publishes_nothing():
+    text = (deploy.WORKSPACE_ROOT / "compose" / "loc-relay-behind-proxy.yml").read_text()
+    assert "network_mode: host" in text and "container_name: loc-relay" in text
+    assert "ports:" not in text, "Docker's firewall drops forwarded traffic into a Podman network: host network instead"
+    assert "image: docker.io/library/caddy" not in text, "the proxy is the one that already exists"
