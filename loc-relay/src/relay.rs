@@ -27,8 +27,12 @@ pub struct Relay {
     epoch: u64,
 }
 
+/// A server's epoch is milliseconds at its start (far below 2^62); the
+/// relay's own epoch is in the range above, so the two are never equal.
+const RELAY_EPOCH_BIT: u64 = 1 << 62;
+
 fn now_epoch(now_ms: i64) -> u64 {
-    now_ms.max(1) as u64
+    now_ms.max(1) as u64 | RELAY_EPOCH_BIT
 }
 
 impl Relay {
@@ -316,6 +320,25 @@ mod tests {
         r.sync("c", sync_req(1, &[], 4, Some(77)), NOW + 2000).unwrap();
         let pulled = r.pull("c", PullRequest::default(), NOW + 2500).unwrap();
         assert_eq!((pulled.gateways[0].epoch, pulled.gateways[0].last_command), (Some(77), 4));
+    }
+
+    #[test]
+    fn the_relays_epoch_can_never_equal_a_servers() {
+        // A server's epoch is milliseconds at its start (< 2^62); the relay's
+        // own epoch lives in a range above that, so the relay can always tell
+        // "the gateway still holds my epoch" from "it holds the server's".
+        let r = Relay::open_memory();
+        let reply = r.sync("c", sync_req(1, &[], 0, None), NOW).unwrap();
+        assert!(reply.epoch >= 1 << 62, "{}", reply.epoch);
+        let path = temp_db("epochrange");
+        let reply = Relay::open_at(&path, NOW).unwrap().sync("c", sync_req(1, &[], 0, None), NOW).unwrap();
+        assert!(reply.epoch >= 1 << 62);
+        // Even if the server's epoch equals the relay's start time in ms:
+        let r = Relay::open_at(&temp_db("same"), NOW).unwrap();
+        r.sync("c", sync_req(1, &[], 0, None), NOW).unwrap();
+        r.sync("c", sync_req(1, &[], 4, Some(NOW as u64)), NOW + 1000).unwrap();
+        let pulled = r.pull("c", PullRequest::default(), NOW + 1500).unwrap();
+        assert_eq!(pulled.gateways[0].epoch, Some(NOW as u64), "the server's epoch is passed on");
     }
 
     #[test]
