@@ -583,3 +583,164 @@ def test_dry_run_all_on_a_05_host(monkeypatch, capsys):
     assert "/etc/loc-server/env will change" in out and "-LOC_SF=11" in out
     assert "/etc/loc-gateway/env doesn't exist yet" in out
     assert "would deploy loc-server, loc-gateway" in out
+
+
+# ---- loc-relay (the VPS relay) ------------------------------------------------
+
+def test_relay_is_a_target_but_not_part_of_all():
+    assert "loc-relay" in deploy.TARGETS
+    assert deploy.targets("loc-relay") == ["loc-relay"]
+    assert deploy.targets("all") == ["loc-server", "loc-gateway"], "the relay is a different host"
+
+
+def test_relay_service_builds_the_relay():
+    s = deploy.SERVICES["loc-relay"]
+    assert (s.package, s.binaries, s.compose_file) == ("loc-relay", ("loc-relay",), "loc-relay.yml")
+    assert "loc-gateway-core" in s.inputs and "loc-relay" in s.inputs
+    assert "loc-relay/container" in deploy.SYNC_PATHS
+
+
+@pytest.mark.parametrize("domain", ["", "relay.example.org", "not a host", "https://relay.org", "relay.org:443",
+                                    "relay.org/x", "203.0.113.7", "-bad.org", "nodots"])
+def test_relay_env_rejects_bad_domains(domain):
+    errors, _ = deploy.validate_relay_env({"LOC_RELAY_DOMAIN": domain, "LOC_RELAY_LISTEN": "0.0.0.0:8081"})
+    assert any("LOC_RELAY_DOMAIN" in e for e in errors), domain
+
+
+def test_relay_env_accepts_a_real_domain_and_has_defaults():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {"LOC_RELAY_DOMAIN": "relay.orienteering.example"}, {})
+    assert plan.errors == []
+    assert plan.values["LOC_RELAY_LISTEN"] == "0.0.0.0:8081"
+    assert plan.values["LOC_RELAY_DB"] == "/var/lib/loc-relay/relay.db"
+    assert plan.spec.path == "/etc/loc-relay/env"
+
+
+def test_relay_env_without_a_domain_is_an_error_not_a_placeholder_deploy():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {}, {})
+    assert any("LOC_RELAY_DOMAIN" in e for e in plan.errors)
+
+
+def test_split_relay_sets():
+    relay, rest = deploy.split_relay_sets(["LOC_RELAY_DOMAIN=r.example.org", "LOC_GW_POWER=10", "LOC_ADDR=1"])
+    assert relay == {"LOC_RELAY_DOMAIN": "r.example.org"}
+    assert rest == ["LOC_GW_POWER=10", "LOC_ADDR=1"]
+
+
+def test_relay_settings_are_refused_for_other_targets_and_vice_versa():
+    with pytest.raises(deploy.DeployError, match="relay"):
+        deploy.check_relay_sets("loc-server", {"LOC_RELAY_DOMAIN": "x.org"}, [])
+    with pytest.raises(deploy.DeployError, match="loc-relay"):
+        deploy.check_relay_sets("loc-relay", {}, ["LOC_ADDR=1"])
+    deploy.check_relay_sets("loc-relay", {"LOC_RELAY_DOMAIN": "x.org"}, [])
+    deploy.check_relay_sets("loc-server", {}, ["LOC_ADDR=1"])
+
+
+def test_relay_caddyfile_proxies_to_the_relay():
+    text = (deploy.WORKSPACE_ROOT / "loc-relay" / "Caddyfile").read_text()
+    assert "{$LOC_RELAY_DOMAIN}" in text
+    assert "reverse_proxy loc-relay:8081" in text
+
+
+def test_relay_compose_publishes_only_caddys_ports():
+    text = (deploy.WORKSPACE_ROOT / "compose" / "loc-relay.yml").read_text()
+    assert "container_name: loc-relay" in text and "caddy" in text
+    for port in ('"80:80"', '"443:443"'):
+        assert port in text
+    assert "8081:8081" not in text, "the relay itself is never published"
+    assert "/etc/loc-relay/Caddyfile" in text and "lora-online-control.fingerprint" in text
+
+
+def test_loc_relay_url_is_a_local_server_setting_not_a_relay_one():
+    relay, rest = deploy.split_relay_sets(["LOC_RELAY_URL=https://relay.example.net", "LOC_RELAY_DOMAIN=r.example.net"])
+    assert relay == {"LOC_RELAY_DOMAIN": "r.example.net"}
+    assert rest == ["LOC_RELAY_URL=https://relay.example.net"]
+    deploy.check_relay_sets("loc-server", {}, rest)  # what docs/relay.md tells the user to run
+    server_sets, gw_sets = deploy.parse_sets(rest)
+    assert server_sets == {"LOC_RELAY_URL": "https://relay.example.net"} and gw_sets == {}
+
+
+@pytest.mark.parametrize("url,ok", [("", True), ("https://relay.example.net", True), ("http://10.0.0.5:8081", True),
+                                    ("relay.example.net", False), ("ftp://x", False)])
+def test_server_env_checks_the_relay_url(url, ok):
+    values = {**deploy.parse_env(deploy.LOC_ENV_TEMPLATE), "LOC_COMPETITION_ID": "spring-cup-7f3a", "LOC_GATEWAY_KEY": "k"}
+    values["LOC_RELAY_URL"] = url
+    errors, _ = deploy.validate_loc_env(values)
+    assert (not any("LOC_RELAY_URL" in e for e in errors)) == ok, errors
+
+
+# ---- the relay behind an existing reverse proxy (Docker Caddy, relay under Podman) ----
+
+def _relay_values(**over):
+    base = {"LOC_RELAY_DOMAIN": "relay.orienteering.example", "LOC_RELAY_LISTEN": "0.0.0.0:8081",
+            "LOC_RELAY_DB": "/var/lib/loc-relay/relay.db", "LOC_RELAY_PROXY": "bundled"}
+    base.update(over)
+    return base
+
+
+def test_relay_proxy_defaults_to_bundled_caddy():
+    plan = deploy.plan_env(deploy.RELAY_ENV, None, {"LOC_RELAY_DOMAIN": "relay.orienteering.example"}, {})
+    assert plan.errors == [] and plan.values["LOC_RELAY_PROXY"] == "bundled"
+    assert deploy.relay_compose_file(plan.values) == "loc-relay.yml"
+
+
+def test_relay_behind_an_existing_proxy_listens_only_on_a_private_address():
+    ok = _relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN="172.18.0.1:8081")
+    assert deploy.validate_relay_env(ok)[0] == []
+    assert deploy.relay_compose_file(ok) == "loc-relay-behind-proxy.yml"
+    for listen in ("0.0.0.0:8081", "[::]:8081", "8.8.8.8:8081", "93.184.216.34:8081", "8081", "172.18.0.1", "172.18.0.1:99999"):
+        errors, _ = deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN=listen))
+        assert any("LOC_RELAY_LISTEN" in e for e in errors), listen
+    for listen in ("10.0.0.5:8081", "192.168.1.2:9000", "127.0.0.1:8081"):
+        assert deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="existing", LOC_RELAY_LISTEN=listen))[0] == [], listen
+
+
+def test_relay_proxy_must_be_a_known_mode():
+    errors, _ = deploy.validate_relay_env(_relay_values(LOC_RELAY_PROXY="nginx"))
+    assert any("LOC_RELAY_PROXY" in e for e in errors)
+
+
+def test_relay_caddy_block():
+    block = deploy.relay_caddy_block("relay.orienteering.example", "172.18.0.1:8081")
+    assert block == "relay.orienteering.example {\n\treverse_proxy 172.18.0.1:8081\n}\n"
+
+
+def test_behind_proxy_compose_uses_the_host_network_and_publishes_nothing():
+    text = (deploy.WORKSPACE_ROOT / "compose" / "loc-relay-behind-proxy.yml").read_text()
+    assert "network_mode: host" in text and "container_name: loc-relay" in text
+    assert "ports:" not in text, "Docker's firewall drops forwarded traffic into a Podman network: host network instead"
+    assert "image: docker.io/library/caddy" not in text, "the proxy is the one that already exists"
+
+
+def test_verify_relay_reads_the_journal_with_sudo():
+    # On a VPS the ssh user usually isn't in the journal group: journalctl must run through sudo.
+    import subprocess
+
+    calls = []
+
+    def done(stdout="", code=0):
+        return subprocess.CompletedProcess(args="", returncode=code, stdout=stdout, stderr="")
+
+    class FakeRemote:
+        host = "vps"
+
+        def run(self, command, **kw):
+            calls.append(("run", command))
+            if "journalctl" in command:
+                return done("")  # a plain user sees nothing
+            return done("ok")
+
+        def sudo(self, script, **kw):
+            calls.append(("sudo", script))
+            if "journalctl" in script:
+                return done("[INFO  loc_relay::web] loc-relay listening on 127.0.0.1:8081\n")
+            return done("")
+
+    values = {"LOC_RELAY_DOMAIN": "relay.example.net", "LOC_RELAY_PROXY": "existing", "LOC_RELAY_LISTEN": "127.0.0.1:8081"}
+    original_sleep = deploy.time.sleep
+    deploy.time.sleep = lambda s: None
+    try:
+        deploy.verify_relay(FakeRemote(), "0", values, timeout_s=5)
+    finally:
+        deploy.time.sleep = original_sleep
+    assert any(kind == "sudo" and "journalctl" in cmd for kind, cmd in calls)
+    assert not any(kind == "run" and "journalctl" in cmd for kind, cmd in calls)

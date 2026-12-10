@@ -71,7 +71,8 @@ pub fn run(settings: Settings, hw: Hardware, version: &'static str) -> ! {
     net.ensure_connected();
     let (url, key) = match settings.server_mode {
         ServerMode::Local => (settings.local_url.clone(), settings.gateway_key.clone()),
-        ServerMode::Vps => (settings.vps_url.clone(), settings.vps_key.clone()),
+        // The relay's key is the competition ID, which can have å ä ö: a header is ASCII.
+        ServerMode::Vps => (settings.vps_url.clone(), loc_gateway_core::relay::encode_key(&settings.vps_key)),
     };
     let mut radio = BoardRadio { radio, config: radio_config, nvs: Arc::clone(&nvs) };
     // The queue of acked-but-unconfirmed punches is kept in PSRAM (psram_queue.rs).

@@ -400,6 +400,90 @@ the server: its radio, SI reader and beacon, the radio settings
 `LOC_SYNC_WORD`, `LOC_FREQ`, `LOC_POWER`, `LOC_BEACON_INTERVAL`) and
 lora-tui's direct-hardware mode.
 
+## The relay (loc-relay)
+
+Design: `docs/superpowers/specs/2026-12-10-loc-relay-design.md`; how to set it
+up: `docs/relay.md`. For a remote gateway (an ESP32 on 4G in the forest) that
+can't reach a server behind a router: a small program on a VPS, `loc-relay`,
+sits between the gateways and the local server. It stores and forwards; it has
+no pages and no node logic. Every node and gateway still shows up on the local
+server.
+
+**The competition ID is the key and the namespace.** A gateway in internet
+mode sends `POST /gateway/sync` (unchanged, `loc_gateway_core::sync`) to
+`https://<relay>` with `X-Gateway-Key: <competition ID>`; the relay keeps
+punches, commands and gateway health separately per ID. A valid ID is 1–64
+characters of `A-Za-z0-9._-` and `åäöÅÄÖ` (precomposed; no spaces; anything
+else: 401). Because a header is ASCII, the ID is sent percent-encoded
+(`Vårcupen` → `V%C3%A5rcupen`; plain ASCII IDs are unchanged) and the relay
+decodes it; `loc_gateway_core::relay::{encode_key, decode_key,
+valid_competition_id}` are the one rule and encoding. **Any ID is accepted** —
+there is no registry. The ID is also the password: whoever knows it can sync,
+pull and clear that ID, so use a long unguessable one for events that matter
+(`spring-cup-7f3a91c2e4b8`, not `spring-cup`). The relay never lists IDs.
+
+**Gateway side.** The relay saves a sync's punches (SQLite, WAL, full sync, one
+transaction) before the reply confirms them (`stored`), so a gateway deletes a
+punch only once it is durable on the relay; a resend after a lost reply is
+confirmed again and stored once. Over a cap (below) it neither saves nor
+confirms. The rest of the reply (`commands`, `gateway`, `epoch`,
+`latest_command`, clock) is what the local server left for that gateway.
+
+**Local server side.** With `LOC_RELAY_URL` set, `loc-server` pulls once a
+second: `POST /relay/pull` with `X-Gateway-Key` = its **current competition ID**
+(switching the ID on the page changes which space it pulls; remote gateways
+must be set to the new ID over Bluetooth). Body (`loc_gateway_core::relay`):
+`confirm_punches`, `confirm_frames` (item numbers the server has stored/handled
+— only then does the relay delete them) and `outbox` (per gateway: `commands`,
+`gateway_cmds`, `epoch`, `latest_command`, clock — the `GatewayHub`'s reply).
+The reply lists, per gateway, its latest sync (`version`, `battery_pct`,
+`queued`, `last_command`, `epoch`, `fresh` = synced since the last pull) and
+up to 200 unconfirmed punches plus undelivered frames. The server feeds each
+through the same `GatewayHub::sync_trusted`, so node handling, health,
+confirmations and command ids are the ones of a local gateway; a gateway that
+stops syncing keeps ageing on the Gateways card (marked "Via relay") and trips
+the Monitor rule. A relay punch pulled twice (the server crashed before
+confirming) is stored once (the hub's seq state).
+
+**Epochs.** Command ids restart at 1 when the server restarts, so every reply
+carries a server `epoch`. Until the local server has pushed its own, the relay
+answers with its own epoch, which lives above 2^62 (a server's is milliseconds
+at start): the relay never passes its own epoch on to the hub as if it were the
+server's. A command takes about one pull plus one sync (≈ 2–3 s) to reach a
+gateway; the first contact needs a few rounds for the epoch handshake.
+
+**Clearing.** `GET /clear` is a page (type an ID, see stored / not-yet-fetched
+punches and the gateways' last sync, type it again, Clear); `POST /clear` and
+`GET /clear/status` take the ID in `X-Gateway-Key`. The local server's page has
+a **Clear relay punches** button (`POST /relayclear`). No admin key.
+
+**Limits** (a public relay can't be filled): 20 000 stored punches per ID,
+200 000 in total, 1000 IDs, 64 gateways per ID, 1000 buffered frames per ID
+(10 min), request bodies ≤ 256 KB, 200 punches per pull. A sync must look like a
+real gateway's (400 otherwise): punches and frames are hex of at most 255
+bytes, at most 100 punches and 200 frames, a version of at most 32 characters.
+A pull can't create state: an outbox is kept only for a gateway that has
+synced under that ID, capped at 100 commands and 16 gateway-only commands.
+**Retention:** punches nobody fetched for 30 days are dropped, and IDs with
+nothing stored and no sync for 30 days are forgotten (so junk IDs free
+themselves; the relay logs a warning when it is at its ID limit). A new ID
+beyond the limit looks like a wrong key (401). The local server and the
+gateways' setup refuse a competition ID the relay would refuse (the page shows
+why when the relay link has a problem).
+Gateway health, frames and queued commands are in memory (lost on a relay
+restart, rebuilt by the next syncs); only punches are in SQLite. Measured
+(release build): ~21 000 punches/s saved in batches of 50, ~36 000 pull
+lookups/s on 100 000 rows. All SQL uses bound parameters.
+
+**Settings.** Relay (`/etc/loc-relay/env`): `LOC_RELAY_DOMAIN` (Caddy's
+certificate), `LOC_RELAY_LISTEN` (default `0.0.0.0:8081`), `LOC_RELAY_DB`
+(default `/var/lib/loc-relay/relay.db`). Local server: `LOC_RELAY_URL` (empty =
+no relay). Gateways: server mode "Internet", the relay's address and the
+competition ID, over Bluetooth. **Deploy order:** the relay first
+(`scripts/deploy.py loc-relay <vps>`), then the local server with
+`LOC_RELAY_URL`. An internet-mode gateway still downloads firmware updates
+from its `local_url` (not from the relay).
+
 ## Heartbeats
 
 **Heartbeat format (binary, tag `0x03`).** Five base bytes `[0x03][flags]

@@ -174,6 +174,7 @@ pub fn run(args: Args) -> Result<()> {
         anyhow::bail!("LOC_GATEWAY_KEY is empty: gateways couldn't sync");
     }
     let hub = crate::gateways::GatewayHub::new(args.gateway_key.clone());
+    let relay_status: crate::relay_client::RelayStatus = Default::default();
     crate::web::spawn_servers(
         args.listen.clone(),
         Some(args.legacy_listen.clone()).filter(|l| !l.trim().is_empty()),
@@ -186,6 +187,8 @@ pub fn run(args: Args) -> Result<()> {
             store: Some(Arc::clone(&store)),
             activity: crate::meos::activity::new_shared(),
             gateways: Some(Arc::clone(&hub)),
+            relay_url: args.relay_url.trim().to_string(),
+            relay_status: Arc::clone(&relay_status),
             thresholds: args.monitor.thresholds(),
             heartbeat_interval_secs: args.heartbeat_interval,
             settings: Arc::clone(&settings),
@@ -193,6 +196,16 @@ pub fn run(args: Args) -> Result<()> {
             firmware_dir: Some(std::path::PathBuf::from(&args.firmware_dir)),
         },
     )?;
+    if !args.relay_url.trim().is_empty() {
+        log::info!("pulling remote gateways' punches from the relay {} (key = the competition ID)", args.relay_url.trim());
+        crate::relay_client::Puller::spawn(
+            Arc::clone(&hub),
+            Arc::clone(&competition_id),
+            args.relay_url.trim().to_string(),
+            std::time::Duration::from_secs(1),
+            Arc::clone(&relay_status),
+        );
+    }
     // Local SI punches: none any more (the SI reader went with the radio).
     let (_no_si, si_rx) = std::sync::mpsc::channel();
     run_daemon_loop(

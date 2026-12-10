@@ -1,0 +1,6 @@
+# Caddy in front of loc-relay: automatic HTTPS (Let's Encrypt) for the domain
+# in /etc/loc-relay/env. Written to /etc/loc-relay/Caddyfile by
+# scripts/deploy.py. The relay itself is only reachable through this.
+{$LOC_RELAY_DOMAIN} {
+	reverse_proxy loc-relay:8081
+}

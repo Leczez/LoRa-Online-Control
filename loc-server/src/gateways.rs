@@ -41,6 +41,8 @@ pub struct GatewayStatus {
     pub battery_pct: Option<u8>,
     /// Punches it holds that the server hasn't confirmed yet.
     pub queued: usize,
+    /// It reaches this server through the relay, not directly.
+    pub via_relay: bool,
 }
 
 enum PunchState {
@@ -63,6 +65,7 @@ struct GatewayInfo {
     battery_pct: Option<u8>,
     queued: usize,
     last_sync: Instant,
+    via_relay: bool,
 }
 
 #[derive(Default)]
@@ -117,15 +120,35 @@ impl GatewayHub {
         if self.key.is_empty() || key != self.key {
             return Err(SyncError::Unauthorized);
         }
+        Ok(self.sync_trusted(req, true, false))
+    }
+
+    /// A sync that is already authenticated: a gateway's own (`sync`), or one
+    /// the relay carried (`fresh` = the gateway really synced since the last
+    /// pull; when false only its leftover punches/frames are handled and its
+    /// last-sync time is not refreshed, so a silent gateway keeps ageing).
+    pub fn sync_trusted(&self, req: SyncRequest, fresh: bool, via_relay: bool) -> SyncReply {
         let gw = req.gateway;
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
-        inner.gateways.insert(gw, GatewayInfo {
-            version: req.version.clone(),
-            battery_pct: req.battery_pct,
-            queued: req.punches.len(),
-            last_sync: now,
-        });
+        if fresh {
+            inner.gateways.insert(gw, GatewayInfo {
+                version: req.version.clone(),
+                battery_pct: req.battery_pct,
+                queued: req.punches.len(),
+                last_sync: now,
+                via_relay,
+            });
+        } else if !inner.gateways.contains_key(&gw) {
+            // Known (its punches are ours) but not connected: no live sync seen.
+            inner.gateways.insert(gw, GatewayInfo {
+                version: req.version.clone(),
+                battery_pct: req.battery_pct,
+                queued: req.punches.len(),
+                last_sync: now.checked_sub(Duration::from_secs(3600)).unwrap_or(now),
+                via_relay,
+            });
+        }
         for f in &req.frames {
             let Some(bytes) = from_hex(&f.hex) else { continue };
             // A punch addressed to another gateway was overheard: that
@@ -204,7 +227,7 @@ impl GatewayHub {
         };
         let gateway = inner.for_gateway.remove(&gw).unwrap_or_default();
         let local = chrono::Local::now();
-        Ok(SyncReply {
+        SyncReply {
             stored,
             commands,
             gateway,
@@ -212,7 +235,7 @@ impl GatewayHub {
             utc_offset_s: local.offset().local_minus_utc(),
             epoch,
             latest_command,
-        })
+        }
     }
 
     /// Something for one gateway itself (update, reboot, TX power).
@@ -232,6 +255,7 @@ impl GatewayHub {
                 last_sync_secs_ago: g.last_sync.elapsed().as_secs(),
                 battery_pct: g.battery_pct,
                 queued: g.queued,
+                via_relay: g.via_relay,
             })
             .collect()
     }
@@ -486,6 +510,38 @@ mod tests {
         hub.sync("k", req(vec![], vec![RelayedFrame { src: 11, rssi: Some(-80), age_ms: 3, hex: "03".into() }], 0)).ok().unwrap();
         let p = radio.receive().unwrap().unwrap();
         assert_eq!((p.src_addr, p.rssi, p.payload.as_slice()), (11, Some(-80), &[3u8][..]));
+    }
+
+    #[test]
+    fn sync_trusted_skips_the_key_and_marks_via_relay() {
+        let hub = GatewayHub::new("secret".into());
+        let reply = hub.sync_trusted(req(vec![], vec![], 0), true, true);
+        assert_eq!(reply.stored, Vec::<u64>::new());
+        let s = &hub.status()[0];
+        assert!(s.via_relay && s.last_sync_secs_ago < 2);
+        hub.sync("secret", req(vec![], vec![], 0)).ok().unwrap();
+        assert!(!hub.status()[0].via_relay, "a direct sync clears it");
+    }
+
+    #[test]
+    fn a_stale_relayed_entry_does_not_refresh_last_sync() {
+        let hub = GatewayHub::new("k".into());
+        hub.sync_trusted(req(vec![], vec![], 0), true, true);
+        hub.inner.lock().unwrap().gateways.get_mut(&1).unwrap().last_sync = Instant::now() - Duration::from_secs(100);
+        hub.sync_trusted(req(vec![], vec![], 0), false, true);
+        assert!(hub.status()[0].last_sync_secs_ago >= 100, "not fresh: the gateway is still silent");
+        hub.sync_trusted(req(vec![], vec![], 0), true, true);
+        assert!(hub.status()[0].last_sync_secs_ago < 2);
+    }
+
+    #[test]
+    fn an_unknown_relayed_gateway_is_known_but_not_connected() {
+        let hub = GatewayHub::new("k".into());
+        let radio = GatewayRadio::new(Arc::clone(&hub));
+        hub.sync_trusted(req(vec![], vec![], 0), false, true);
+        assert!(radio.accepts_punches_for(1), "its punches are ours (after a local server restart)");
+        assert!(!hub.any_connected());
+        assert!(hub.status()[0].last_sync_secs_ago >= 3600);
     }
 
     #[test]

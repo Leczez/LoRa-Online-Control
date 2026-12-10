@@ -832,6 +832,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "loc-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "loc-gateway-core",
+ "log",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+]
+
+[[package]]
 name = "loc-server"
 version = "0.1.0"
 dependencies = [
@@ -844,6 +860,7 @@ dependencies = [
  "heapless",
  "libc",
  "loc-gateway-core",
+ "loc-relay",
  "log",
  "monitor-rules",
  "ratatui",

@@ -1,0 +1,46 @@
+# loc-relay for a VPS that already has a reverse proxy on 80/443 (e.g. a
+# Caddy in Docker serving another site). Only the relay runs here: the
+# existing proxy forwards the relay's hostname to it.
+#
+# The relay uses the HOST network and listens on one private address (set
+# LOC_RELAY_LISTEN, e.g. 172.18.0.1:8081: the host's address on the Docker
+# network the proxy is on), so it is not reachable from the internet and
+# nothing is forwarded between Docker's and Podman's networks (Docker's
+# firewall rules drop that).
+#
+# The proxy then needs, for the relay's hostname:
+#   relay.example.org {
+#       reverse_proxy 172.18.0.1:8081
+#   }
+# and the host firewall must let the proxy's network reach that port, e.g.
+#   sudo ufw allow from 172.18.0.0/16 to 172.18.0.1 port 8081 proto tcp
+# scripts/deploy.py prints both with your values.
+#
+# Deployed by scripts/deploy.py (`deploy.py loc-relay <host> --set
+# LOC_RELAY_PROXY=existing --set LOC_RELAY_LISTEN=172.18.0.1:8081 --set
+# LOC_RELAY_DOMAIN=relay.example.org`). By hand, from /opt/lora-online-control/compose:
+#   sudo podman-compose -f loc-relay-behind-proxy.yml up -d --build
+name: lora-online-control-relay
+
+x-podman:
+  in_pod: false
+
+services:
+  loc-relay:
+    build:
+      context: ../loc-relay/container
+      labels:
+        - "lora-online-control.fingerprint=${LOC_FP:-}"
+    image: localhost/loc-relay:latest
+    container_name: loc-relay
+    init: true
+    # Until the proxy's Docker network exists (after a reboot) the address
+    # can't be bound: keep trying.
+    restart: always
+    network_mode: host
+    env_file: /etc/loc-relay/env
+    volumes:
+      # The punches not yet fetched by a local server.
+      - /var/lib/loc-relay:/var/lib/loc-relay
+    logging:
+      driver: journald

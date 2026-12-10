@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clear relay punches</title>
+<style>
+  :root { --bg:#f5f6f4; --fg:#1d2420; --muted:#5b665f; --card:#fff; --line:#cfd6d1; --accent:#1f6f4a; --danger:#a3261a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161a17; --fg:#e7ece8; --muted:#95a39a; --card:#1f2521; --line:#36403a; --accent:#58b88a; --danger:#e0786c; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:32rem; margin:0 auto; padding:1.5rem 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:1rem; margin:1rem 0; }
+  label { display:block; margin:.5rem 0 .25rem; color:var(--muted); }
+  input { width:100%; box-sizing:border-box; padding:.6rem; font:inherit; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  button { margin-top:.75rem; padding:.6rem 1rem; font:inherit; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.danger { background:var(--danger); }
+  button:disabled { opacity:.5; cursor:default; }
+  .muted { color:var(--muted); }
+  #msg { min-height:1.5rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Clear relay punches</h1>
+  <p class="muted">Type a competition ID to see what the relay holds for it and to clear it. The ID is the key: nothing else is needed, and this page never lists other IDs.</p>
+  <div class="card">
+    <label for="cid">Competition ID</label>
+    <input id="cid" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <button id="look">Look up</button>
+  </div>
+  <div class="card" id="status" hidden>
+    <p><strong id="stored"></strong> punches stored, <strong id="unfetched"></strong> not yet fetched by the local server.</p>
+    <p class="muted" id="gateways"></p>
+    <label for="confirm">To clear them, type the competition ID again</label>
+    <input id="confirm" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <button id="clear" class="danger" disabled>Clear punches</button>
+  </div>
+  <p id="msg" role="status"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+async function call(method, path) {
+  // A header is ASCII: å ä ö go percent-encoded, which the relay decodes.
+  const res = await fetch(path, { method, headers: { 'X-Gateway-Key': encodeURIComponent($('cid').value.trim()) } });
+  if (!res.ok) throw new Error(res.status === 401 ? 'That is not a valid competition ID.' : 'The relay answered ' + res.status + '.');
+  return res.json();
+}
+$('look').onclick = async () => {
+  $('msg').textContent = '';
+  try {
+    const s = await call('GET', '/clear/status');
+    $('stored').textContent = s.punches;
+    $('unfetched').textContent = s.unfetched;
+    $('gateways').textContent = s.gateways.length
+      ? s.gateways.map(g => 'Gateway ' + g.gateway + ' last synced ' + g.last_sync_secs_ago + ' s ago').join('; ')
+      : 'No gateway has synced with this ID since the relay started.';
+    $('confirm').value = '';
+    $('clear').disabled = true;
+    $('status').hidden = false;
+  } catch (e) { $('status').hidden = true; $('msg').textContent = e.message; }
+};
+$('confirm').oninput = () => { $('clear').disabled = $('confirm').value.trim() !== $('cid').value.trim() || !$('cid').value.trim(); };
+$('clear').onclick = async () => {
+  try {
+    const r = await call('POST', '/clear');
+    $('msg').textContent = 'Cleared ' + r.punches + ' punches.';
+    $('look').onclick();
+  } catch (e) { $('msg').textContent = e.message; }
+};
+</script>
+</body>
+</html>
