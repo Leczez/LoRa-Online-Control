@@ -169,7 +169,7 @@ impl Settings {
         if self.role == Role::Gateway {
             match self.server_mode {
                 ServerMode::Local if self.gateway_key.is_empty() => e.push("a gateway needs the server's gateway key".into()),
-                ServerMode::Vps if self.vps_key.is_empty() => e.push("a gateway sending over the internet needs the internet server's key".into()),
+                ServerMode::Vps if self.vps_key.is_empty() => e.push("a gateway sending over the internet needs the competition ID (its key on the internet server)".into()),
                 _ => {}
             }
         }
@@ -311,6 +311,12 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("32")), "{errs:?}");
         let errs = s.apply_json(&format!(r#"{{"wifi": [{{"ssid":"ok","pass":"{long_pass}"}}]}}"#)).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("64")), "{errs:?}");
+    }
+
+    #[test]
+    fn internet_mode_asks_for_the_competition_id() {
+        let errs = sample().apply_json(r#"{"role": "gateway", "server_mode": "vps", "vps_key": ""}"#).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("competition ID")), "{errs:?}");
     }
 
     #[test]

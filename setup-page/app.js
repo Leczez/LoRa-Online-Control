@@ -147,7 +147,7 @@ function updateRole() {
 }
 function updateMode() {
   const gw = $('role').value === 'gateway', vps = $('server_mode').value === 'vps';
-  for (const k of ['local_url']) $(k).closest('label').hidden = !(gw && !vps);
+  for (const k of ['local_url', 'gateway_key']) $(k).closest('label').hidden = !(gw && !vps);
   for (const k of ['vps_url', 'vps_key']) $(k).closest('label').hidden = !(gw && vps);
   for (const e of document.querySelectorAll('[data-err=local_url]')) e.hidden = !(gw && !vps);
   for (const e of document.querySelectorAll('[data-err=vps_url]')) e.hidden = !(gw && vps);

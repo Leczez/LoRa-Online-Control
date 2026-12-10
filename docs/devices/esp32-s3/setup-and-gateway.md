@@ -29,7 +29,7 @@ What you can set:
   sends to** (default 1).
 - Gateway: **server** — local (the LoRa Online Control server's address,
   default `http://lora-base-station.local:8080`, and the **gateway key**)
-  or internet (the internet server's address and key; that server comes later).
+  or internet (the relay on your VPS: its address and the **competition ID**, which is the key — see `docs/relay.md`).
 - **Wi-Fi:** up to two networks (nodes use it for firmware updates, gateways
   all the time).
 - **Advanced — radio:** frequency, SF, bandwidth, coding rate, sync word, TX
