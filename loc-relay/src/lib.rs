@@ -3,6 +3,7 @@
 //! (SQLite) and forwards; no pages, no node logic. The competition ID is the
 //! key and the namespace. See docs/superpowers/specs/2026-12-10-loc-relay-design.md.
 
+pub mod relay;
 pub mod store;
 
 pub const VERSION: &str = concat!(env!("SEMVER"), "+", env!("GIT_SHA"));

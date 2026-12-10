@@ -555,6 +555,20 @@ mod tests {
     }
 
     #[test]
+    fn hostile_strings_are_data_not_sql() {
+        let s = Store::open_memory();
+        let evil = "'); DROP TABLE punches; --";
+        assert_eq!(s.save_punches("c", 1, &[punch(1, evil)], NOW), vec![Saved::New]);
+        assert_eq!(s.save_punches("c", 1, &[punch(1, evil)], NOW), vec![Saved::Already]);
+        let got = s.pending("c", 10, NOW);
+        assert_eq!(got[0].1.hex, evil, "stored and returned literally");
+        // Even an ID that would never pass validation can't alter the query.
+        assert_eq!(s.counts("x' OR '1'='1").0, 0);
+        assert_eq!(s.clear("x' OR '1'='1"), 0);
+        assert_eq!(s.counts("c").0, 1, "nothing else was touched");
+    }
+
+    #[test]
     fn valid_competition_rules() {
         for ok in ["spring-cup", "a.b_c-1", &"x".repeat(64)] {
             assert!(valid_competition(ok), "{ok}");
