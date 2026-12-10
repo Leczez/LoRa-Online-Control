@@ -225,3 +225,4 @@ fp-info-cache
 *-backups/
 /loc-server/container/lora-server
 /loc-gateway/container/loc-gateway
+/loc-relay/container/loc-relay
