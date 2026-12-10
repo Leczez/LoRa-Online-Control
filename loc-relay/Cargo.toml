@@ -1,0 +1,14 @@
+[package]
+name = "loc-relay"
+# The version shown is the repo-root VERSION (build.rs), not this.
+version = "0.1.0"
+edition = "2021"
+description = "The LoRa Online Control relay: stores and forwards remote LoRa gateways' punches and commands per competition ID."
+
+[dependencies]
+loc-gateway-core = { path = "../loc-gateway-core" }
+anyhow = "1"
+log = "0.4"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
